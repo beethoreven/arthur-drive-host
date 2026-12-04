@@ -10,6 +10,7 @@ import pytest
 from arthur_drive_host.api_web import create_web_app
 from arthur_drive_host.auth_google import LoginUnavailable
 from arthur_drive_host.core import rules
+from test_api_admin import make_caller as make_admin_caller
 
 ORIGIN = "https://someone.github.io"
 OWNER = "me@example.com"
@@ -66,6 +67,7 @@ def test_ping_tells_the_page_how_to_log_in(web):
     reply = web.get("/web/v1/ping").json
     assert reply["service"] == "arthur-drive" and reply["login_ready"] is True
     assert reply["google_client_id"] == "123-abc.apps.googleusercontent.com"
+    assert web.get("/web/v1/ping").headers["Content-Type"] == "application/json; charset=utf-8", "手機直接打開時中文不會變亂碼"
 
 
 def test_public_switch_off_answers_every_request_the_same(web, configured):
@@ -435,3 +437,39 @@ def test_disabled_expired_and_guessed_links(web, configured, clock, photos):
     clock.advance(hours=2)
     assert web.get("/web/v1/link", headers=headers).json["error"] == "link_invalid", "到期了"
     assert web.get("/web/v1/link", headers={"X-Arthur-Link": "guess"}).json["error"] == "link_invalid"
+
+
+
+def test_a_ticket_stops_working_once_its_session_is_revoked(web, configured, photos):
+    """「登出所有裝置」之後，已經發出、還沒用的下載票也一起失效（不留 60 秒的空窗）。"""
+    headers = login(web, OWNER)
+    url = download(web, "drive", "相片/a.jpg", headers)
+    configured.sessions.revoke_all(OWNER)
+    reply = web.get(url, buffered=True)
+    assert reply.status_code == 404 and reply.json["error"] == "ticket_invalid", reply.json
+
+
+def test_an_address_taken_over_by_another_google_account_cannot_sign_in(web, configured, photos):
+    """同一個電子郵件換了人（Google 帳號刪除後重建、網域換手）：Google 的身分編號對不上，不能繼承分享。"""
+    share(configured, "相片")
+    login(web, FRIEND)
+    reply = web.post("/web/v1/auth/login", json={"credential": f"good:{FRIEND}#someone-else"})
+    assert reply.status_code == 403 and reply.json["error"] == "no_access"
+    assert events(configured, "rejected", actor=f"web:{FRIEND}")[0]["detail"]["reason"] == "identity_changed"
+
+    caller = make_admin_caller(configured)
+    assert caller("DELETE", f"/admin/v1/people/{FRIEND}/identity").status_code == 200
+    reply = web.post("/web/v1/auth/login", json={"credential": f"good:{FRIEND}#someone-else"})
+    assert reply.status_code == 200, "擁有者重設之後，下一次登入的帳號重新記下"
+    assert web.post("/web/v1/auth/login", json={"credential": f"good:{FRIEND}"}).status_code == 403
+
+
+def test_changing_the_owner_signs_out_both_addresses(web, configured, photos):
+    """換擁有者：新地址原本的登入會突然變成擁有者、舊地址的會降成一般人，兩邊都收回。"""
+    share(configured, "相片")
+    owner_headers = login(web, OWNER)
+    friend_headers = login(web, FRIEND)
+    caller = make_admin_caller(configured)
+    assert caller("PATCH", "/admin/v1/settings", json={"owner_email": FRIEND}).status_code == 200
+    assert web.get("/web/v1/me", headers=friend_headers).status_code == 401
+    assert web.get("/web/v1/me", headers=owner_headers).status_code == 401

@@ -6,6 +6,8 @@ import datetime as dt
 import os
 import sqlite3
 
+import pytest
+
 from arthur_drive_host.api_admin import create_admin_app
 from arthur_drive_host.awake import ThreadPower
 from arthur_drive_host.backup import DAILY_KEEP, Backups
@@ -137,3 +139,51 @@ def test_restore_from_the_command_line_setup(tmp_path, data_dir):
         assert Settings(db).data_root
     finally:
         db.close()
+
+
+def test_setting_up_a_wiped_database_keeps_the_good_backup(tmp_path, data_dir, clock, disk, verifier):
+    """資料庫被清空後在設定頁按了「開始」而不是「還原」：新資料庫存的備份不能蓋掉舊資料庫的。"""
+    home = Home(tmp_path / "home")
+    home.ensure()
+    first = Service(home, power=ThreadPower(), clock=clock, disk_free=disk, google_verifier=verifier)
+    first._requested_ports = (0, 0)
+    try:
+        call = make_caller(first)
+        assert call("POST", "/admin/v1/setup", json={"data_root": str(data_dir)}).status_code == 200
+        assert call("POST", "/admin/v1/apps", json={"name": "diary"}).status_code in (200, 201)
+    finally:
+        first.stop()
+
+    wipe(home)
+    second = Service(home, power=ThreadPower(), clock=clock, disk_free=disk, google_verifier=verifier)
+    second._requested_ports = (0, 0)
+    try:
+        call = make_caller(second)
+        assert call("POST", "/admin/v1/setup", json={"data_root": str(data_dir)}).status_code == 200
+        names = os.listdir(backup_folder(second))
+        kept = [name for name in names if name.startswith("kept-")]
+        assert len(kept) == 1, names
+        summary = {item["name"]: item for item in second.backups.candidates()}
+        assert summary[kept[0]]["apps"] == 1, "舊資料庫的備份改名留著，還列得出來"
+        assert summary["latest.db"]["apps"] == 0
+
+        assert call("POST", "/admin/v1/apps", json={"name": "other"}).status_code in (200, 201)
+        assert [name for name in os.listdir(backup_folder(second)) if name.startswith("kept-")] == kept, (
+            "同一個資料庫之後的備份照常覆蓋 latest.db"
+        )
+    finally:
+        second.stop()
+
+
+def test_a_backup_from_a_newer_version_is_refused_before_anything_is_written(service, tmp_path):
+    service.save_backup()
+    latest = os.path.join(backup_folder(service), "latest.db")
+    conn = sqlite3.connect(latest)
+    conn.execute("UPDATE meta SET value = '999' WHERE key = 'schema_version'")
+    conn.commit()
+    conn.close()
+    before = service.db.connection().execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+    with pytest.raises(ValueError, match="較新版本"):
+        service.backups.restore_into("latest.db")
+    after = service.db.connection().execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+    assert after == before, "拒絕之前不能先把備份寫進目前的資料庫"

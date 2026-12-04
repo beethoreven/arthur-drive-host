@@ -72,6 +72,9 @@ DEFAULT_PUBLIC_PORT = SETTING_LIMITS["public_port"][2]
 
 SESSION_IDLE_EXPIRY = dt.timedelta(days=90)
 """登入憑證閒置這麼久沒用才過期；每用一次就重新起算。"""
+SESSION_MAX_AGE = dt.timedelta(days=180)
+"""不論用得多勤，登入憑證發出這麼久之後一定過期（被偷走的憑證不能靠偶爾用一次永遠有效）。
+網頁遇到 401 會請人重新登入並重送原本的請求，所以一年大約重新登入兩次。"""
 SESSION_TOUCH_INTERVAL = dt.timedelta(hours=1)
 """「最後使用時間」最多每小時寫一次資料庫（過期是以 90 天計，一小時的誤差無關緊要）。"""
 TICKET_TTL = dt.timedelta(seconds=60)
@@ -80,9 +83,19 @@ LINK_DEFAULT_DAYS = 30
 """公開連結預設多久後到期。"""
 LINK_OPEN_TOUCH = dt.timedelta(minutes=1)
 """公開連結的「最後被打開的時間」最多每分鐘寫一次。"""
+LINK_QUOTA_MIN_BYTES = 10 * 1024**2
+LINK_QUOTA_MAX_BYTES = 1000 * 1024**3
+LINK_QUOTA_DEFAULT_BYTES = 1024**3
+"""可以編輯的公開連結一定要有資料夾的上限（拿到連結的人不用登入，不設上限就能把空間灌滿）：10 MB 到 1000 GB，預設 1 GB。"""
+FOLDER_USAGE_TTL = dt.timedelta(seconds=60)
+"""資料夾的用量算一次要整個走過資料夾：算好後這麼久之內直接用（經過阿舍雲的上傳即時加上去），
+直接用檔案總管放進去的最晚這麼久之後算進來。"""
 
 ANONYMOUS_PER_MINUTE = 120
 """公開入口上，沒帶有效登入憑證或連結的請求，全部加起來每分鐘最多處理幾個（超過回 429）。"""
+LINK_PER_MINUTE = 600
+"""拿著有效公開連結的請求，每一條連結每分鐘最多處理幾個（超過回 429）。連結會被轉貼，不能讓拿到的人
+一直送請求、讓服務一直讀磁碟、寫資料庫。網頁一次上傳一百個檔案大約兩三百個請求，一次用得完。"""
 LOGIN_PER_MINUTE = 20
 """登入（要向 Google 驗證）全部加起來每分鐘最多幾次。"""
 REJECTION_EVENTS_PER_MINUTE = 30
@@ -123,6 +136,35 @@ def validate_role(value: object) -> str:
     if value not in SHARE_ROLES:
         raise ValueError(f"權限要是 viewer（檢視）或 editor（編輯）：{value!r}")
     return str(value)
+
+
+BLOCKED_FOR_OTHERS_EXTENSIONS = frozenset(
+    """
+    url lnk library-ms searchconnector-ms scf website appref-ms settingcontent-ms theme themepack
+    desktopthemepackfile diagcab appinstaller application
+    exe com bat cmd scr pif cpl msi msp mst msc hta js jse vbs vbe wsf wsh ps1 psm1 reg inf jar dll sys gadget xll
+    """.split()
+)
+"""被分享的人與拿連結的人不能上傳的檔案類型。前兩行是 Windows 檔案總管打開資料夾時就會自己去讀的
+（捷徑、網際網路捷徑、程式庫、搜尋連接器這類可以把圖示指到別人的電腦，不用點就會把這台電腦的
+登入雜湊送出去），後面是打開就會執行的。擁有者與程式不受限制。"""
+BLOCKED_FOR_OTHERS_NAMES = frozenset({"desktop.ini", "autorun.inf", "folder.htt"})
+
+
+def blocked_for_others(name: str) -> bool:
+    lowered = name.lower()
+    if lowered in BLOCKED_FOR_OTHERS_NAMES:
+        return True
+    _, dot, extension = lowered.rpartition(".")
+    return bool(dot) and extension in BLOCKED_FOR_OTHERS_EXTENSIONS
+
+
+def validate_link_quota(value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not LINK_QUOTA_MIN_BYTES <= value <= LINK_QUOTA_MAX_BYTES:
+        raise ValueError(
+            f"資料夾的上限要在 {format_bytes(LINK_QUOTA_MIN_BYTES)} 到 {format_bytes(LINK_QUOTA_MAX_BYTES)} 之間：{value!r}"
+        )
+    return value
 
 
 def _web_parts(value: object, label: str):

@@ -3,6 +3,8 @@
 放在設定資料夾的 backups\\ 裡，兩種：
 - latest.db：每次改了設定、程式、分享、人員、公開連結之後存一份（覆蓋上一份）。
 - daily-YYYY-MM-DD.db：每天第一次有機會時存一份，留最近 DAILY_KEEP 天。
+- kept-<時間>.db：latest.db 是另一個資料庫存的（資料庫被清空、重新設定過）時，不蓋掉它，改名留著，
+  留最近 KEPT_KEEP 份。分辨的依據是資料庫建立時產生的 db_id（meta 資料表）。
 
 用 SQLite 的備份 API 複製，拿到的是一致的快照，不會複製到寫了一半的狀態，也不必停服務。
 資料庫裡沒有雲端資料夾的位置（還沒設定，或已經被清空）時不存：被清空的資料庫不能把好的備份蓋掉。
@@ -18,14 +20,35 @@ import re
 import sqlite3
 import threading
 
-from arthur_drive_host.db import Database
+from arthur_drive_host.db import SCHEMA_VERSION, Database
 from arthur_drive_host.timeutil import to_iso
 
 log = logging.getLogger(__name__)
 
 DAILY_KEEP = 7
+KEPT_KEEP = 5
 LATEST_NAME = "latest.db"
 _DAILY_PATTERN = re.compile(r"^daily-(\d{4}-\d{2}-\d{2})\.db$")
+_KEPT_PATTERN = re.compile(r"^kept-(\d{8}T\d{6}Z)(-\d+)?\.db$")
+
+
+def _meta(conn: sqlite3.Connection, key: str) -> str | None:
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    except sqlite3.DatabaseError:
+        return None
+    return None if row is None else str(row[0])
+
+
+def _file_meta(path: str, key: str) -> str | None:
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        return _meta(conn, key)
+    finally:
+        conn.close()
 
 
 def _has_data_root(conn: sqlite3.Connection) -> bool:
@@ -52,7 +75,10 @@ class Backups:
                 if not _has_data_root(source):
                     return
                 os.makedirs(self.folder, exist_ok=True)
-                self._copy(source, os.path.join(self.folder, LATEST_NAME))
+                latest = os.path.join(self.folder, LATEST_NAME)
+                if os.path.exists(latest) and _file_meta(latest, "db_id") != _meta(source, "db_id"):
+                    self._keep(latest)
+                self._copy(source, latest)
                 daily = os.path.join(self.folder, f"daily-{today.isoformat()}.db")
                 if not os.path.exists(daily):
                     self._copy(source, daily)
@@ -74,6 +100,22 @@ class Backups:
             target.close()
         os.replace(temporary, destination)
 
+    def _keep(self, latest: str) -> None:
+        """latest.db 是另一個資料庫存的：改名留著，例如資料庫被清空後在設定頁按了「開始」而不是「還原」。"""
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        name, n = f"kept-{stamp}.db", 1
+        while os.path.exists(os.path.join(self.folder, name)):
+            n += 1
+            name = f"kept-{stamp}-{n}.db"
+        os.replace(latest, os.path.join(self.folder, name))
+        log.warning("最新的備份是另一個資料庫存的，沒有蓋掉，改名留著：%s", name)
+        kept = sorted(entry for entry in os.listdir(self.folder) if _KEPT_PATTERN.match(entry))
+        for entry in kept[:-KEPT_KEEP]:
+            try:
+                os.remove(os.path.join(self.folder, entry))
+            except OSError:
+                log.warning("刪不掉舊的備份：%s", entry)
+
     def _prune(self) -> None:
         dailies = sorted(name for name in os.listdir(self.folder) if _DAILY_PATTERN.match(name))
         for name in dailies[:-DAILY_KEEP]:
@@ -89,7 +131,8 @@ class Backups:
         if not os.path.isdir(self.folder):
             return []
         names = [LATEST_NAME] + sorted(
-            (name for name in os.listdir(self.folder) if _DAILY_PATTERN.match(name)), reverse=True
+            (name for name in os.listdir(self.folder) if _DAILY_PATTERN.match(name) or _KEPT_PATTERN.match(name)),
+            reverse=True,
         )
         found = []
         for name in names:
@@ -131,7 +174,7 @@ class Backups:
 
     def path_of(self, name: str) -> str:
         """只接受 candidates() 列得出來的名稱，不接受路徑。"""
-        if name != LATEST_NAME and not _DAILY_PATTERN.match(name):
+        if name != LATEST_NAME and not _DAILY_PATTERN.match(name) and not _KEPT_PATTERN.match(name):
             raise ValueError(f"不認得的備份：{name}")
         path = os.path.join(self.folder, name)
         if not os.path.isfile(path):
@@ -146,6 +189,10 @@ class Backups:
             try:
                 if not _has_data_root(source):
                     raise ValueError(f"這份備份裡沒有雲端資料夾的位置：{name}")
+                # 先檢查版本再寫入：寫進去之後才發現是較新版的備份，目前的資料庫已經被換掉了。
+                version = _meta(source, "schema_version")
+                if version is None or not version.isdigit() or int(version) > SCHEMA_VERSION:
+                    raise ValueError(f"這份備份是由較新版本的阿舍雲建立的，請先更新阿舍雲服務：{name}")
                 source.backup(self.db.connection())
             finally:
                 source.close()

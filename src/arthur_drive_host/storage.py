@@ -109,6 +109,12 @@ class Forbidden(StorageError):
     status, code = 403, "forbidden"
 
 
+class BlockedType(StorageError):
+    """這種檔案只有擁有者能放（見 rules.BLOCKED_FOR_OTHERS_EXTENSIONS）。"""
+
+    status, code = 415, "blocked_type"
+
+
 class NotFound(StorageError):
     status, code = 404, "not_found"
 
@@ -128,6 +134,12 @@ class Busy(StorageError):
 
 class QuotaExceeded(StorageError):
     status, code = 507, "quota_exceeded"
+
+
+class FolderFull(StorageError):
+    """可以編輯的公開連結：那個資料夾（含從那裡刪掉、還在垃圾桶裡的）用到了連結的上限。"""
+
+    status, code = 507, "folder_full"
 
 
 class DiskFull(StorageError):
@@ -154,6 +166,14 @@ class Listener:
         return None
 
     def restored(self, segments: tuple[str, ...]) -> None:
+        return None
+
+    def uploaded(self, segments: tuple[str, ...], size: int) -> None:
+        """經過阿舍雲的上傳存好了（內容跟原本一樣、沒有變動的不算）。"""
+        return None
+
+    def trash_purged(self) -> None:
+        """垃圾桶裡的項目被永久刪掉（清掉一項、清空、過期）。"""
         return None
 
 
@@ -357,6 +377,8 @@ class Storage:
         self._clock = clock
         self._space_lock = threading.Lock()
         self._scan_lock = threading.Lock()
+        # 掃描期間經手的增減：掃完覆蓋計數時加回去，不會被掃描結果蓋掉。
+        self._scan_delta: int | None = None
         self._reserved = 0
         self._active_tmp: set[str] = set()
         self._locks = PathLocks()
@@ -551,9 +573,12 @@ class Storage:
             if not target.exists:
                 raise NotFound(f"找不到：{target.display}")
             kind = "dir" if target.is_dir else "file"
+            # 資料夾的大小在寫紀錄之前先算好：搬進垃圾桶的那一刻，資料夾的上限看到的是「垃圾桶裡多了這麼多」，
+            # 不會有一段時間資料夾裡的東西不見了、垃圾桶卻記 0（那段時間可以多放一份進來）。
+            size = tree_size(target.path) if kind == "dir" else target.size
             trash_id, slot = self._new_trash_slot()
             destination = os.path.join(slot, segments[-1])
-            self._insert_trash_row(trash_id, segments, kind, target.size, actor, "delete")
+            self._insert_trash_row(trash_id, segments, kind, size, actor, "delete")
             try:
                 os.mkdir(slot)
                 os.rename(target.path, destination)
@@ -563,10 +588,11 @@ class Storage:
                 if isinstance(exc, FileNotFoundError):
                     raise NotFound(f"找不到：{target.display}") from None
                 raise Busy("有檔案正在被其他程式使用，稍後再試") from exc
-            size = target.size
             if kind == "dir":
-                size = tree_size(destination)
-                self.db.connection().execute("UPDATE trash SET size = ? WHERE id = ?", (size, trash_id))
+                moved = tree_size(destination)
+                if moved != size:  # 算完到搬走之間，資料夾裡又有變動
+                    size = moved
+                    self.db.connection().execute("UPDATE trash SET size = ? WHERE id = ?", (size, trash_id))
             self._forget_hashes(segments)
         self.events.record(actor, "delete", target.display, kind=kind, size=size, trash_id=trash_id)
         self._notify("deleted", segments)
@@ -682,7 +708,9 @@ class Storage:
                 st = os.stat(target.path)
                 self._remember_hash(upload.segments, st, digest)
                 if state != "unchanged":
-                    self.settings.add_usage(upload.size)
+                    self._add_usage(upload.size)
+                    # 還拿著這個位置的鎖、上傳的預留還沒放掉：資料夾的上限看到的用量沒有空檔。
+                    self._notify("uploaded", upload.segments, upload.size)
         finally:
             upload._release()
         display = join_path(upload.segments)
@@ -898,13 +926,17 @@ class Storage:
     def trash_purge_expired(self) -> int:
         cutoff = to_iso(self._clock() - self.settings.trash_retention)
         rows = self.db.connection().execute("SELECT id FROM trash WHERE deleted_at < ?", (cutoff,)).fetchall()
-        return sum(1 for row in rows if self._remove_trash_item(row["id"]))
+        removed = sum(1 for row in rows if self._remove_trash_item(row["id"]))
+        if removed:
+            self._notify("trash_purged")
+        return removed
 
     def trash_remove(self, trash_id: str, *, actor: str) -> dict[str, object]:
         """永久刪掉垃圾桶裡的一項。"""
         row = self._trash_row(trash_id)
         if row is None or not self._remove_trash_item(trash_id):
             raise NotFound(f"垃圾桶裡沒有 {trash_id}（或刪不掉，詳情在服務紀錄裡）")
+        self._notify("trash_purged")
         self.events.record(actor, "purge", row["original_path"], trash_id=trash_id, size=row["size"])
         return {"trash_id": trash_id, "size": row["size"]}
 
@@ -912,6 +944,8 @@ class Storage:
         rows = self.db.connection().execute("SELECT id FROM trash").fetchall()
         removed = sum(1 for row in rows if self._remove_trash_item(row["id"]))
         self.events.record(actor, "empty_trash", None, removed=removed)
+        if removed:
+            self._notify("trash_purged")
         return removed
 
     def _trash_row(self, trash_id: str):
@@ -936,7 +970,7 @@ class Storage:
                 return False
             if not self._delete_trash_row(trash_id):
                 return False
-            self.settings.add_usage(-int(row["size"]))
+            self._add_usage(-int(row["size"]))
             return True
 
     def reconcile_trash(self, *, grace: dt.timedelta = RECONCILE_GRACE) -> None:
@@ -993,18 +1027,43 @@ class Storage:
     def scan_usage(self) -> int:
         """把整個雲端資料夾（含垃圾桶，不含正在上傳的暫存檔）掃一次，結果寫回資料庫。
 
-        掃描期間發生的寫入可能被算到或沒被算到，下一次掃描會校正。
+        掃描期間經過阿舍雲的寫入與清垃圾桶，掃完後加回去，不會被掃描結果蓋掉；
+        掃描已經算到的那幾筆會多算一次（寧可多算），下一次掃描校正。
         掃了幾個檔案、花了多久寫進服務紀錄：資料夾很大時，實際要掃多久看紀錄就知道。
         """
         skip = frozenset({os.path.normcase(extended(self.root.tmp_dir))})
         with self._scan_lock:  # 維護工作與「重新計算」同時按下時，一次只掃一份
             started = time.monotonic()
-            total, files = tree_stats(extended(self.root.path), skip=skip)
-            self.settings.set_usage(total, self._clock())
+            with self._space_lock:
+                self._scan_delta = 0
+            try:
+                total, files = tree_stats(extended(self.root.path), skip=skip)
+            except BaseException:
+                with self._space_lock:
+                    self._scan_delta = None
+                raise
+            with self._space_lock:
+                # 在同一把鎖裡覆蓋：覆蓋之後的增減照常加在新的值上。
+                total += self._scan_delta or 0
+                self._scan_delta = None
+                self.settings.set_usage(max(0, total), self._clock())
         log.info(
             "用量掃描完成：%d 個檔案，%s，花了 %.1f 秒", files, rules.format_bytes(total), time.monotonic() - started
         )
         return total
+
+    def _add_usage(self, delta: int) -> None:
+        with self._space_lock:
+            self.settings.add_usage(delta)
+            if self._scan_delta is not None:
+                self._scan_delta += delta
+
+    def is_identical(self, segments: Sequence[str], size: int, sha256: str) -> bool:
+        """位置上已經是內容完全一樣的檔案（存了也不會有變動）。"""
+        with contextlib.suppress(PathError):
+            target = self.root.resolve(segments)
+            return target.is_file and target.size == size and self._hash_or_none(target) == sha256
+        return False
 
     def usage_report(self, *, with_trash: bool = False) -> dict[str, object]:
         used = self.settings.usage_bytes

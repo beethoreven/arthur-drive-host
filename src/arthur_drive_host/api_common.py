@@ -87,6 +87,8 @@ def install_common(app: Flask) -> None:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         if response.mimetype == "application/json":
             response.headers["Cache-Control"] = "no-store"
+            # 照規格 JSON 一律是 UTF-8，但手機上的瀏覽器直接打開時不一定照這個讀（iPhone 的 Chrome 會把中文顯示成亂碼）。
+            response.headers["Content-Type"] = "application/json; charset=utf-8"
         if request_has_body() and not g.get("body_consumed", False):
             # 內容沒讀完就回應了（例如拒絕上傳）：關掉這條連線，伺服器不會先把內容收完。
             response.headers["Connection"] = "close"

@@ -1,0 +1,170 @@
+"""可以編輯的公開連結的資料夾上限：用量、正在傳的預留、上傳前的檢查。
+
+用量＝資料夾現在的總大小＋原本在那個資料夾裡、現在在垃圾桶的項目（擋「一直上傳再刪除」）。
+算一次要整個走過資料夾，所以照資料夾記下來（`rules.FOLDER_USAGE_TTL` 內直接用），
+經過阿舍雲的上傳即時加上去；移動、救回、清垃圾桶之後整份重算。直接用檔案總管放進去的，
+最晚 `FOLDER_USAGE_TTL` 之後算進來。
+
+檢查的是「涵蓋這個位置的每一條可以編輯的連結」：同一個資料夾開了兩條連結、或資料夾裡面
+又開了一條連結，每一條的上限都要守住，換一條連結繞不過去。預留照資料夾記，不照連結記。
+
+整個資料夾走一次是在鎖外面做的（同一個資料夾一次只算一份）；鎖裡只有查表與加減。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
+
+from arthur_drive_host.access import Link, Links, _under
+from arthur_drive_host.core import rules
+from arthur_drive_host.core.paths import DataRoot, path_key, split_path
+from arthur_drive_host.db import Database
+from arthur_drive_host.storage import FolderFull, Listener, tree_size
+
+
+class FolderQuotas(Listener):
+    def __init__(
+        self,
+        links: Links,
+        root: DataRoot,
+        db: Database,
+        *,
+        ttl: float = rules.FOLDER_USAGE_TTL.total_seconds(),
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.links = links
+        self.root = root
+        self.db = db
+        self._ttl = ttl
+        self._monotonic = monotonic
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[tuple[str, ...], int, float]] = {}
+        self._reserved: dict[str, int] = {}
+        self._measuring: dict[str, int] = {}  # 正在算的資料夾：算的期間經手的增減
+        self._key_locks: dict[str, threading.Lock] = {}
+        self._generation = 0
+
+    # ------------------------------------------------------------ 用量
+
+    def usage(self, segments: Sequence[str]) -> int:
+        """資料夾用了多少（含垃圾桶裡原本在那裡的項目）。"""
+        segments = tuple(segments)
+        key = path_key(segments)
+        with self._lock:
+            fresh = self._fresh_locked(key)
+            if fresh is not None:
+                return fresh
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+        with key_lock:
+            with self._lock:
+                fresh = self._fresh_locked(key)  # 等鎖的時候別人已經算好
+                if fresh is not None:
+                    return fresh
+                self._measuring[key] = 0
+                generation = self._generation
+            try:
+                value = self._measure(segments)
+            except BaseException:
+                with self._lock:
+                    self._measuring.pop(key, None)
+                raise
+            with self._lock:
+                # 算的期間經手的上傳加回去（掃描已經算到的會多算一次，寧可多算；過期後重算校正）。
+                value += self._measuring.pop(key, 0)
+                if generation == self._generation:
+                    self._cache[key] = (segments, value, self._monotonic())
+            return value
+
+    def _fresh_locked(self, key: str) -> int | None:
+        hit = self._cache.get(key)
+        if hit is not None and self._monotonic() - hit[2] < self._ttl:
+            return hit[1]
+        return None
+
+    def _measure(self, segments: tuple[str, ...]) -> int:
+        target = self.root.resolve(segments)
+        used = tree_size(target.path) if target.is_dir else 0
+        for row in self.db.connection().execute("SELECT original_path, size FROM trash"):
+            if _under(split_path(row["original_path"]), segments):
+                used += int(row["size"])
+        return used
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._cache.clear()
+            self._generation += 1
+
+    # ------------------------------------------------------------ 檢查與預留
+
+    def check(self, segments: Sequence[str], size: int) -> None:
+        """要在 segments 放 size 位元組：涵蓋它的每一條可以編輯的連結都還放得下，否則 FolderFull。"""
+        self._check(tuple(segments), size, reserve=False)
+
+    @contextlib.contextmanager
+    def reservation(self, segments: Sequence[str], size: int) -> Iterator[None]:
+        """檢查並預留，離開時放掉。上傳存好時（`uploaded`）用量已經加上去，之後才放掉預留，不會有空檔。"""
+        keys = self._check(tuple(segments), size, reserve=True)
+        try:
+            yield
+        finally:
+            with self._lock:
+                for key in keys:
+                    left = self._reserved.get(key, 0) - size
+                    if left > 0:
+                        self._reserved[key] = left
+                    else:
+                        self._reserved.pop(key, None)
+
+    def _check(self, segments: tuple[str, ...], size: int, *, reserve: bool) -> list[str]:
+        covering = self.links.editable_covering(segments)
+        measured = {path_key(link.segments): self.usage(link.segments) for link in covering}
+        with self._lock:
+            for link in covering:
+                key = path_key(link.segments)
+                hit = self._cache.get(key)
+                used = (hit[1] if hit is not None else measured[key]) + self._reserved.get(key, 0)
+                assert link.quota_bytes is not None
+                if used + size > link.quota_bytes:
+                    raise _full(link, used)
+            if reserve:
+                for key in measured:
+                    self._reserved[key] = self._reserved.get(key, 0) + size
+        return list(measured)
+
+    # ------------------------------------------------------------ 存放的通知
+
+    def uploaded(self, segments: tuple[str, ...], size: int) -> None:
+        with self._lock:
+            for key, (base, value, at) in list(self._cache.items()):
+                if _under(segments, base):
+                    self._cache[key] = (base, value + size, at)
+            for key in self._measuring:
+                if self._covers(key, segments):
+                    self._measuring[key] += size
+
+    def _covers(self, key: str, segments: tuple[str, ...]) -> bool:
+        return any(path_key(segments[:n]) == key for n in range(len(segments) + 1))
+
+    def moved(self, old: tuple[str, ...], new: tuple[str, ...]) -> None:
+        self.invalidate()
+
+    def restored(self, segments: tuple[str, ...]) -> None:
+        self.invalidate()
+
+    def trash_purged(self) -> None:
+        self.invalidate()
+
+    # 刪除不用處理：東西從資料夾搬進垃圾桶，垃圾桶記的是原本的位置，用量不變。
+
+
+def _full(link: Link, used: int) -> FolderFull:
+    assert link.quota_bytes is not None
+    return FolderFull(
+        f"這個資料夾的空間已滿：上限 {rules.format_bytes(link.quota_bytes)}，已經用了 {rules.format_bytes(used)}"
+        "（刪掉的檔案在垃圾桶清掉之前也算在內）",
+        limit=link.quota_bytes,
+        used=used,
+    )

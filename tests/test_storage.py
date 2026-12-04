@@ -327,6 +327,26 @@ def test_scan_logs_file_count_and_duration(storage, data_dir, caplog):
     assert re.search(r"用量掃描完成：2 個檔案，15 bytes，花了 \d+\.\d 秒", caplog.text), caplog.text
 
 
+def test_uploads_during_a_scan_are_not_overwritten_by_its_result(storage, data_dir, settings, monkeypatch):
+    """掃描要整個走過資料夾，期間經過阿舍雲的上傳不能被掃完的結果蓋掉（不然用量少算，上限就擋不住）。"""
+    from arthur_drive_host import storage as storage_module
+
+    (data_dir / "a.bin").write_bytes(b"x" * 10)
+    real = storage_module.tree_stats
+
+    def slow_scan(*args, **kwargs):
+        result = real(*args, **kwargs)
+        put(storage, "during.txt", b"12345")  # 掃描已經走過、還沒寫回之前存進來的
+        return result
+
+    monkeypatch.setattr(storage_module, "tree_stats", slow_scan)
+    storage.scan_usage()
+    assert settings.usage_bytes == 10 + 5
+    monkeypatch.setattr(storage_module, "tree_stats", real)
+    put(storage, "after.txt", b"123")
+    assert settings.usage_bytes == 18, "掃描結束之後的增減照常加上去"
+
+
 # ---------------------------------------------------------------- 刪除與垃圾桶
 
 
@@ -687,3 +707,22 @@ def test_usage_report_with_trash(storage):
     report = storage.usage_report(with_trash=True)
     assert (report["trash_count"], report["trash_size"]) == (1, 5)
     assert report["min_free"] == rules.MIN_FREE_DISK_BYTES
+
+
+def test_deleted_folder_is_counted_in_trash_before_it_leaves(storage, data_dir, db, monkeypatch):
+    """刪資料夾時，垃圾桶的紀錄在搬走之前就記好大小：搬到一半的那一刻，資料夾的上限不會少算。"""
+    from arthur_drive_host import storage as storage_module
+
+    put(storage, "box/a.bin", b"a" * 100)
+    put(storage, "box/sub/b.bin", b"b" * 20)
+    seen = []
+    real_rename = storage_module.os.rename
+
+    def spy(src, dst):
+        seen.append([row["size"] for row in db.connection().execute("SELECT size FROM trash")])
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(storage_module.os, "rename", spy)
+    result = storage.delete(("box",), "test")
+    assert seen and seen[0] == [120], seen
+    assert result["size"] == 120

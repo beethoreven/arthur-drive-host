@@ -371,3 +371,24 @@ def test_checks_page(admin, monkeypatch):
     assert items["網頁登入的設定"]["ok"] is False and "你的 Google 帳號" in items["網頁登入的設定"]["detail"]
     assert items["Windows 更新後自動登入"]["ok"] is None, "查不到這台的設定，只提醒"
     assert admin("GET", "/admin/v1/overview").json["last_checks"] == result, "總覽頁顯示最近一次的檢查結果"
+
+
+def test_checking_a_new_programs_folder_before_creating_it(admin, data_dir):
+    """新增程式前先看：資料夾裡已經有東西（例如刪掉的程式留下的）、或跟別的程式重疊時，阿舍雲管理會先問。"""
+    fresh = admin("GET", "/admin/v1/apps/check?name=diary").json
+    assert fresh == {"root": "apps/diary", "items": 0, "overlaps": []}
+
+    assert admin("POST", "/admin/v1/apps", json={"name": "diary"}).status_code == 201
+    (data_dir / "apps" / "diary").mkdir(parents=True, exist_ok=True)
+    (data_dir / "apps" / "diary" / "old.txt").write_bytes(b"x")
+    admin("DELETE", "/admin/v1/apps/diary")
+    again = admin("GET", "/admin/v1/apps/check?name=diary").json
+    assert again["items"] == 1 and again["overlaps"] == [], "刪掉的程式留下的檔案，新的程式會讀得到"
+
+    assert admin("POST", "/admin/v1/apps", json={"name": "photos", "root": "Apps/Photos"}).status_code == 201
+    inside = admin("GET", "/admin/v1/apps/check?name=x&root=apps/photos/sub").json
+    assert inside["overlaps"] == [{"name": "photos", "root": "Apps/Photos"}], "不分大小寫"
+    whole = admin("GET", "/admin/v1/apps/check?name=x&root=").json
+    assert [item["name"] for item in whole["overlaps"]] == ["photos"], "根資料夾是整個雲端硬碟的話包住所有程式"
+    assert admin("GET", "/admin/v1/apps/check?name=x&root=../x").status_code == 400
+    assert admin("GET", "/admin/v1/apps/check?name=x&root=apps/other").json["overlaps"] == []

@@ -114,6 +114,19 @@ class Apps:
         self._lock = threading.Lock()
         self._touched: dict[int, tuple[dt.datetime, str | None]] = {}
 
+    def overlapping(self, segments: Sequence[str], *, exclude: str | None = None) -> list[App]:
+        """根資料夾跟 segments 是同一個、在它裡面、或包住它的其他程式（看得到彼此的檔案）。"""
+        mine = tuple(segment.casefold() for segment in segments)
+        found = []
+        for app in self.list():
+            if exclude is not None and app.name.casefold() == exclude.casefold():
+                continue
+            theirs = tuple(segment.casefold() for segment in app.root)
+            shorter = min(len(mine), len(theirs))
+            if mine[:shorter] == theirs[:shorter]:
+                found.append(app)
+        return found
+
     def create(self, name: str, root: str | None = None) -> tuple[App, str]:
         """建立程式，回傳 (程式, 金鑰)。金鑰只有這一次拿得到。"""
         name = validate_app_name(name)

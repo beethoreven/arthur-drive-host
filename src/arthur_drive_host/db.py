@@ -10,17 +10,29 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
 import json
+import secrets
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
 
+from arthur_drive_host.protect import protect
 from arthur_drive_host.timeutil import to_iso, utcnow
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 """1：第一階段。2：加上人員、分享、公開連結、登入憑證（只新增資料表，舊的資料庫直接升級）。
-3：程式加上「允許從網際網路連」（apps.public_at，舊的資料庫補欄位，預設不允許）。"""
+3：程式加上「允許從網際網路連」（apps.public_at，舊的資料庫補欄位，預設不允許）。
+4：公開連結加上權限與資料夾的上限（links.role、links.quota_bytes，舊的連結是檢視、沒有上限）。
+5：公開連結的隨機碼改存雜湊與加密過的值（links.code_secret，舊的連結在升級時轉換）；Google 帳號的
+   身分編號（identities，第一次登入時記下）。"""
+
+
+def link_code_hash(code: str) -> str:
+    """公開連結的隨機碼存進資料庫的樣子（SHA-256）。隨機碼有 256 位元，不用加鹽。"""
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
 
 LOCK_TIMEOUT = 10.0
 """等別的連線（同一個行程的其他執行緒、或另一個行程）放開資料庫最多等幾秒。"""
@@ -106,7 +118,15 @@ CREATE TABLE IF NOT EXISTS links(
     expires_at TEXT,
     disabled_at TEXT,
     disabled_reason TEXT,
-    last_opened_at TEXT
+    last_opened_at TEXT,
+    role TEXT NOT NULL DEFAULT 'viewer',
+    quota_bytes INTEGER,
+    code_secret TEXT
+);
+CREATE TABLE IF NOT EXISTS identities(
+    email TEXT PRIMARY KEY,
+    google_sub TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions(
     id INTEGER PRIMARY KEY,
@@ -211,6 +231,9 @@ class Database:
             conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),)
             )
+            # 這個資料庫的身分：建立時產生一次，從備份還原時跟著備份換掉。備份靠它分辨
+            # 「同一個資料庫的新版本」與「被清空後重新建的另一個資料庫」（後者不能蓋掉前者的備份）。
+            conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('db_id', ?)", (secrets.token_hex(8),))
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             if int(row["value"]) > SCHEMA_VERSION:
                 raise RuntimeError("這個資料庫是由較新版本的阿舍雲建立的，請更新阿舍雲服務")
@@ -219,6 +242,19 @@ class Database:
                 columns = {column["name"] for column in conn.execute("PRAGMA table_info(apps)")}
                 if "public_at" not in columns:
                     conn.execute("ALTER TABLE apps ADD COLUMN public_at TEXT")
+                columns = {column["name"] for column in conn.execute("PRAGMA table_info(links)")}
+                if "role" not in columns:
+                    conn.execute("ALTER TABLE links ADD COLUMN role TEXT NOT NULL DEFAULT 'viewer'")
+                if "quota_bytes" not in columns:
+                    conn.execute("ALTER TABLE links ADD COLUMN quota_bytes INTEGER")
+                if "code_secret" not in columns:
+                    # 版本 5：連結的隨機碼不再明文存。code 欄改存雜湊（查詢用），隨機碼本身加密存在 code_secret。
+                    conn.execute("ALTER TABLE links ADD COLUMN code_secret TEXT")
+                    for row in conn.execute("SELECT id, code FROM links").fetchall():
+                        conn.execute(
+                            "UPDATE links SET code = ?, code_secret = ? WHERE id = ?",
+                            (link_code_hash(row["code"]), protect(row["code"]), row["id"]),
+                        )
                 conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),))
 
 

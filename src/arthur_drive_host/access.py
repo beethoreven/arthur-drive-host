@@ -4,7 +4,8 @@
 - 擁有者（設定裡的 Google 帳號）看得到、改得了全部，另外可以建資料夾、改名、移動。
 - 被分享的人只能從「某一筆分享＋底下的相對路徑」定址，寫不出分享範圍以外的路徑，
   連上層資料夾的名字都看不到。權限往下繼承；同一個人有好幾筆分享涵蓋同一個位置時取最高的。
-- 公開連結只能讀。
+- 公開連結預設只能讀；擁有者可以把資料夾的連結設成「編輯」（上傳、覆蓋、刪除），這時一定要有資料夾的上限，
+  算法見 Links.usage。拿到連結的人不用登入，跟被分享的人一樣不能改名、移動、建資料夾。
 - 權限每個請求都現查資料庫：在阿舍雲管理收回分享、停用連結或停用整個人，下一個請求就被拒絕。
 
 分享與公開連結記的是「路徑＋當時那個項目的身分」。路徑上的東西不見了、或換成另一個，
@@ -25,7 +26,8 @@ from collections.abc import Callable, Sequence
 
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import DataRoot, PathError, Resolved, join_path, path_key, split_path
-from arthur_drive_host.db import Database, Events
+from arthur_drive_host.db import Database, Events, link_code_hash
+from arthur_drive_host.protect import protect, unprotect
 from arthur_drive_host.settings import Settings
 from arthur_drive_host.storage import BadRequest, Forbidden, Listener, NotFound
 from arthur_drive_host.timeutil import from_iso, to_iso, utcnow
@@ -116,7 +118,7 @@ class Share:
 @dataclasses.dataclass(frozen=True)
 class Link:
     id: int
-    code: str
+    code: str | None  # 解不開（例如在別台電腦還原了備份）時是 None：連結照樣能用，只是顯示不出網址
     path: str
     kind: str
     item_id: str
@@ -125,6 +127,8 @@ class Link:
     disabled_at: str | None
     disabled_reason: str | None
     last_opened_at: str | None
+    role: str = rules.VIEWER
+    quota_bytes: int | None = None
 
     @property
     def segments(self) -> tuple[str, ...]:
@@ -133,6 +137,10 @@ class Link:
     @property
     def name(self) -> str:
         return self.segments[-1] if self.segments else "雲端硬碟"
+
+    @property
+    def editable(self) -> bool:
+        return self.role == rules.EDITOR
 
     def expired(self, now: dt.datetime) -> bool:
         expires = from_iso(self.expires_at)
@@ -155,6 +163,8 @@ class Link:
             "disabled_at": self.disabled_at,
             "disabled_reason": self.disabled_reason,
             "last_opened_at": self.last_opened_at,
+            "role": self.role,
+            "quota_bytes": self.quota_bytes,
         }
 
 
@@ -310,21 +320,50 @@ class Links(_Items):
     table = "links"
     label = "公開連結"
 
-    def create(self, segments: Sequence[str], *, expires_at: dt.datetime | None, actor: str) -> Link:
+    def create(
+        self,
+        segments: Sequence[str],
+        *,
+        expires_at: dt.datetime | None,
+        actor: str,
+        role: str = rules.VIEWER,
+        quota_bytes: int | None = None,
+    ) -> Link:
         """建立公開連結。隨機碼 256 位元，放在網址的 # 後面（不會送到 GitHub）。"""
         segments = tuple(segments)
         kind, identity = self._capture(segments)
+        role, quota_bytes = _link_permission(kind, role, quota_bytes)
         now = self._clock()
         if expires_at is not None and expires_at <= now:
             raise BadRequest("到期時間要在現在之後")
         code = secrets.token_urlsafe(32)
         path = join_path(segments)
-        cursor = self.db.connection().execute(
-            "INSERT INTO links(code, path, path_key, kind, item_id, created_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
-            (code, path, path_key(segments), kind, identity, to_iso(now), to_iso(expires_at)),
+        # 資料庫裡只有雜湊（查詢用）與加密過的隨機碼（阿舍雲管理顯示網址用）：資料庫或備份被複製走也不能直接用。
+        with self.db.transaction() as conn:
+            # 編號不重複使用（刪掉最新的一條再建，也不會拿到同一個編號）：活動紀錄用 link:<編號> 記拿到連結的人做的事，
+            # 重複的話兩條連結的紀錄會混在一起。資料表本身沒有 AUTOINCREMENT（舊的資料庫改不了），用計數器記用過的最大編號。
+            row = conn.execute(
+                "SELECT MAX(COALESCE((SELECT value FROM counters WHERE name = 'link_id'), 0), "
+                "COALESCE((SELECT MAX(id) FROM links), 0)) + 1"
+            ).fetchone()
+            link_id = int(row[0])
+            conn.execute(
+                "INSERT INTO links(id, code, code_secret, path, path_key, kind, item_id, created_at, expires_at, role, "
+                "quota_bytes) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    link_id, link_code_hash(code), protect(code), path, path_key(segments), kind, identity,
+                    to_iso(now), to_iso(expires_at), role, quota_bytes,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO counters(name, value) VALUES('link_id', ?) "
+                "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+                (link_id,),
+            )
+        self.events.record(
+            actor, "link_add", path, id=link_id, expires_at=to_iso(expires_at), role=role, quota_bytes=quota_bytes
         )
-        self.events.record(actor, "link_add", path, id=cursor.lastrowid, expires_at=to_iso(expires_at))
-        return self.get(int(cursor.lastrowid))
+        return self.get(link_id)
 
     def get(self, link_id: int) -> Link:
         return _link(self._verify(self._require(link_id)))
@@ -336,7 +375,7 @@ class Links(_Items):
         """拿隨機碼找連結：停用、到期、項目對不上的都回 None。"""
         if not code or len(code) > 100:
             return None
-        row = self.db.connection().execute("SELECT * FROM links WHERE code = ?", (code,)).fetchone()
+        row = self.db.connection().execute("SELECT * FROM links WHERE code = ?", (link_code_hash(code),)).fetchone()
         if row is None:
             return None
         link = _link(self._verify(row))
@@ -355,12 +394,54 @@ class Links(_Items):
         return self.get(link_id)
 
     def set_expiry(self, link_id: int, expires_at: dt.datetime | None, *, actor: str) -> Link:
+        return self.update(link_id, expiry=(expires_at,), actor=actor)
+
+    def set_permission(self, link_id: int, role: str, quota_bytes: int | None, *, actor: str) -> Link:
+        return self.update(link_id, permission=(role, quota_bytes), actor=actor)
+
+    def update(
+        self,
+        link_id: int,
+        *,
+        permission: tuple[str, int | None] | None = None,
+        expiry: tuple[dt.datetime | None] | None = None,
+        actor: str,
+    ) -> Link:
+        """改權限與（或）到期時間。全部先檢查完才寫，寫在同一個交易裡：不會只改到一半。
+
+        expiry 包成一個元素的 tuple，(None,) 是「不會到期」，None 是不改。
+        """
         row = self._require(link_id)
-        if expires_at is not None and expires_at <= self._clock():
+        if permission is not None:
+            role, quota_bytes = _link_permission(row["kind"], *permission)
+        if expiry is not None and expiry[0] is not None and expiry[0] <= self._clock():
             raise BadRequest("到期時間要在現在之後")
-        self.db.connection().execute("UPDATE links SET expires_at = ? WHERE id = ?", (to_iso(expires_at), link_id))
-        self.events.record(actor, "link_expiry", row["path"], id=link_id, expires_at=to_iso(expires_at))
+        with self.db.transaction() as conn:
+            if permission is not None:
+                conn.execute("UPDATE links SET role = ?, quota_bytes = ? WHERE id = ?", (role, quota_bytes, link_id))
+            if expiry is not None:
+                conn.execute("UPDATE links SET expires_at = ? WHERE id = ?", (to_iso(expiry[0]), link_id))
+        if permission is not None:
+            self.events.record(actor, "link_permission", row["path"], id=link_id, role=role, quota_bytes=quota_bytes)
+        if expiry is not None:
+            self.events.record(actor, "link_expiry", row["path"], id=link_id, expires_at=to_iso(expiry[0]))
         return self.get(link_id)
+
+    def editable_covering(self, segments: Sequence[str]) -> list[Link]:
+        """涵蓋這個位置（就是它或它的上層）、現在能用的可以編輯的連結。資料夾的上限要每一條都守住。"""
+        segments = tuple(segments)
+        now = self._clock()
+        rows = self.db.connection().execute(
+            "SELECT * FROM links WHERE role = ? AND disabled_at IS NULL", (rules.EDITOR,)
+        ).fetchall()
+        found = []
+        for row in rows:
+            if not _under(segments, split_path(row["path"])):
+                continue
+            link = _link(self._verify(row))
+            if link.usable(now) and link.quota_bytes is not None:
+                found.append(link)
+        return found
 
     def remove(self, link_id: int, *, actor: str) -> None:
         row = self._require(link_id)
@@ -401,7 +482,7 @@ def _share(row: sqlite3.Row) -> Share:
 def _link(row: sqlite3.Row) -> Link:
     return Link(
         id=row["id"],
-        code=row["code"],
+        code=unprotect(row["code_secret"]),
         path=row["path"],
         kind=row["kind"],
         item_id=row["item_id"],
@@ -410,7 +491,21 @@ def _link(row: sqlite3.Row) -> Link:
         disabled_at=row["disabled_at"],
         disabled_reason=row["disabled_reason"],
         last_opened_at=row["last_opened_at"],
+        role=row["role"],
+        quota_bytes=row["quota_bytes"],
     )
+
+
+def _link_permission(kind: str, role: object, quota_bytes: object) -> tuple[str, int | None]:
+    """連結的權限：檢視不帶上限；編輯只給資料夾，而且一定要有上限。"""
+    role = rules.validate_role(role)
+    if role == rules.VIEWER:
+        return role, None
+    if kind != "dir":
+        raise BadRequest("只有資料夾的公開連結可以設成編輯")
+    if quota_bytes is None:
+        raise BadRequest("可以編輯的公開連結一定要設資料夾的上限")
+    return role, rules.validate_link_quota(quota_bytes)
 
 
 # ---------------------------------------------------------------- 人員
@@ -447,6 +542,30 @@ class People:
 
     def rows(self) -> dict[str, sqlite3.Row]:
         return {row["email"]: row for row in self.db.connection().execute("SELECT * FROM people")}
+
+    def bind_identity(self, email: str, subject: str) -> bool:
+        """第一次登入時記下 Google 帳號的身分編號（sub），之後要對得上才放行。
+
+        身分與權限都照電子郵件，但同一個電子郵件可能換了人：Google 帳號被刪除後重建、公司網域換手時，
+        新的持有人會拿到同一個地址。sub 不會重複使用，對不上就是另一個帳號。真的是同一個人
+        （例如自己刪了帳號再建）時，擁有者在阿舍雲管理的人員頁重設。
+        """
+        if not subject:
+            return True
+        conn = self.db.connection()
+        conn.execute(
+            "INSERT OR IGNORE INTO identities(email, google_sub, first_seen_at) VALUES(?, ?, ?)",
+            (email, subject, to_iso(self._clock())),
+        )
+        row = conn.execute("SELECT google_sub FROM identities WHERE email = ?", (email,)).fetchone()
+        return row is not None and row["google_sub"] == subject
+
+    def forget_identity(self, email: str) -> bool:
+        cursor = self.db.connection().execute("DELETE FROM identities WHERE email = ?", (email,))
+        return cursor.rowcount > 0
+
+    def bound_emails(self) -> set[str]:
+        return {row["email"] for row in self.db.connection().execute("SELECT email FROM identities")}
 
 
 # ---------------------------------------------------------------- 身分與授權
@@ -546,7 +665,7 @@ class Access:
             link = principal.link
             if space != LINK_SPACE or link is None:
                 raise NoAccess("沒有權限")
-            return link.segments, link.kind, rules.VIEWER
+            return link.segments, link.kind, link.role
         if principal.kind == "user" and principal.email and space.startswith(SHARE_SPACE_PREFIX):
             if self.people.disabled(principal.email):
                 raise NoAccess("你的帳號已被停用")

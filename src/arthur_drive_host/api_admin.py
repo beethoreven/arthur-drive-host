@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hmac
 import logging
@@ -22,11 +23,12 @@ from arthur_drive_host import PROTOCOL_VERSION, __version__
 from arthur_drive_host.access import REASON_NAMES
 from arthur_drive_host.api_common import error, install_common, read_json
 from arthur_drive_host.api_program import receive_upload
+from arthur_drive_host.authz import DEFAULT_APPS_DIR, parse_root
 from arthur_drive_host.awake import awake_report, clear_manual, keep_awake_until, sleep_now
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import join_path, path_key, split_path
 from arthur_drive_host.limits import RejectionLog
-from arthur_drive_host.storage import SHA256_PATTERN, BadRequest, NotFound
+from arthur_drive_host.storage import SHA256_PATTERN, BadRequest, NotFound, StorageError
 from arthur_drive_host.timeutil import from_iso, to_iso
 
 if TYPE_CHECKING:
@@ -251,9 +253,16 @@ def create_admin_app(service: Service) -> Flask:
             if name in staged
             and staged[name] != settings.get(name, rules.SETTING_LIMITS[name][2] if name in rules.SETTING_LIMITS else None)
         ]
+        previous_owner = settings.owner_email
         for name, value in staged.items():
             settings.set(name, value)
         notes = []
+        if "owner_email" in staged and staged["owner_email"] != previous_owner:
+            # 換擁有者：新地址原本登入的裝置會變成擁有者、舊地址的會降成一般人，兩邊都收回，請他們重新登入。
+            for email in {previous_owner, staged["owner_email"]} - {None}:
+                removed = service.sessions.revoke_all(str(email))
+                if removed:
+                    service.events.record(ACTOR, "sessions_revoke", None, email=email, count=removed, reason="owner_changed")
         if "data_root" in restart:
             # 檢查碼的快取以位置為準，換了資料夾就不能沿用。
             service.db.connection().execute("DELETE FROM hashes")
@@ -272,6 +281,26 @@ def create_admin_app(service: Service) -> Flask:
     @app.get("/admin/v1/apps")
     def list_apps():
         return {"apps": [app_.to_dict() for app_ in service.apps.list()]}
+
+    @app.get("/admin/v1/apps/check")
+    def check_app_root():
+        """新增程式之前先看：根資料夾裡是不是已經有東西（例如刪掉的程式留下的檔案，新的程式會全部讀得到），
+        有沒有跟別的程式的根資料夾重疊（彼此讀得到、改得到對方的檔案）。只看，不改任何東西。"""
+        name = request.args.get("name", "")
+        root = request.args.get("root")
+        if root is None:
+            root = f"{DEFAULT_APPS_DIR}/{name}"
+        segments = parse_root(root)
+        items = 0
+        with contextlib.suppress(StorageError, OSError):
+            target = storage().resolve(segments)
+            if target.is_dir:
+                items = len(storage().list_dir(target))
+        return {
+            "root": join_path(segments),
+            "items": items,
+            "overlaps": [{"name": other.name, "root": join_path(other.root)} for other in service.apps.overlapping(segments)],
+        }
 
     @app.post("/admin/v1/apps")
     def add_app():
@@ -450,6 +479,7 @@ def create_admin_app(service: Service) -> Flask:
     def list_people():
         storage()
         owner = settings.owner_email
+        bound = service.people.bound_emails()
         people: dict[str, dict[str, object]] = {}
 
         def person(email: str) -> dict[str, object]:
@@ -463,6 +493,7 @@ def create_admin_app(service: Service) -> Flask:
                     "last_login_at": None,
                     "shares": [],
                     "sessions": [],
+                    "identity_bound": email in bound,
                 },
             )
 
@@ -491,6 +522,15 @@ def create_admin_app(service: Service) -> Flask:
         service.events.record(ACTOR, f"person_{action}", None, email=email)
         return {"email": email, "disabled": action == "disable"}
 
+    @app.delete("/admin/v1/people/<email>/identity")
+    def forget_identity(email: str):
+        """忘掉這個電子郵件第一次登入時記下的 Google 帳號：下一次用這個地址登入的帳號會重新記下。"""
+        email = rules.validate_email(email)
+        forgotten = service.people.forget_identity(email)
+        service.sessions.revoke_all(email)
+        service.events.record(ACTOR, "identity_reset", None, email=email)
+        return {"email": email, "forgotten": forgotten}
+
     @app.delete("/admin/v1/people/<email>/sessions")
     def sign_out_everywhere(email: str):
         email = rules.validate_email(email)
@@ -511,7 +551,9 @@ def create_admin_app(service: Service) -> Flask:
         item = link.to_dict(service.clock())
         item["disabled_reason_text"] = REASON_NAMES.get(link.disabled_reason or "", link.disabled_reason)
         web_url = settings.web_url
-        item["url"] = f"{web_url}#link={link.code}" if web_url else None
+        item["url"] = f"{web_url}#link={link.code}" if web_url and link.code else None
+        item["code_lost"] = link.code is None
+        item["used_bytes"] = service.require_folder_quotas().usage(link.segments) if link.editable else None
         return item
 
     def expiry_from(data: dict) -> dt.datetime | None:
@@ -535,7 +577,11 @@ def create_admin_app(service: Service) -> Flask:
         storage()
         data = body()
         link = service.links.create(
-            segments_of(data.get("path"), allow_root=False), expires_at=expiry_from(data), actor=ACTOR
+            segments_of(data.get("path"), allow_root=False),
+            expires_at=expiry_from(data),
+            actor=ACTOR,
+            role=data.get("role", rules.VIEWER),
+            quota_bytes=data.get("quota_bytes"),
         )
         return {"link": link_dict(link)}, 201
 
@@ -550,9 +596,18 @@ def create_admin_app(service: Service) -> Flask:
     def change_link(link_id: int):
         storage()
         data = body()
-        if "expires_at" not in data and "expires_days" not in data:
-            raise BadRequest("要給 expires_at 或 expires_days")
-        return {"link": link_dict(service.links.set_expiry(link_id, expiry_from(data), actor=ACTOR))}
+        expiry = "expires_at" in data or "expires_days" in data
+        permission = "role" in data
+        if not expiry and not permission:
+            raise BadRequest("要給 expires_at、expires_days 或 role（可以編輯時再加 quota_bytes）")
+        # 全部先檢查完才寫：到期時間填錯時，權限也不會先被改掉。
+        link = service.links.update(
+            link_id,
+            permission=(data["role"], data.get("quota_bytes")) if permission else None,
+            expiry=(expiry_from(data),) if expiry else None,
+            actor=ACTOR,
+        )
+        return {"link": link_dict(link)}
 
     @app.delete("/admin/v1/links/<int:link_id>")
     def remove_link(link_id: int):

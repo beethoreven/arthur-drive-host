@@ -161,20 +161,23 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 
 - 不用登入就碰得到的只有 ping、登入、登入狀態，以及拿著公開連結或一次性下載票的請求。其他請求沒帶有效的登入憑證就是 401，什麼都列不出來。
 - 公開入口有總開關，預設關著：關著時每個請求（包括程式的請求）都回 503 `public_disabled`。在阿舍雲管理的設定裡打開。
-- 沒帶有效登入憑證或連結的請求，全部加起來每分鐘最多 120 個（權杖桶，可以一次用完，應付網頁剛打開時的一小波請求），超過回 429；登入（每次都要向 Google 驗證）全部加起來每分鐘最多 20 次；登入請求的內容最多 16 KB。
+- 沒帶有效登入憑證或連結的請求，全部加起來每分鐘最多 120 個（權杖桶，可以一次用完，應付網頁剛打開時的一小波請求），超過回 429；登入（每次都要向 Google 驗證）全部加起來每分鐘最多 20 次；登入請求的內容最多 16 KB。拿著有效公開連結的請求，每一條連結各自每分鐘最多 600 個：連結會被轉貼，不能讓拿到的人一直送請求、讓服務一直讀磁碟、寫資料庫（網頁一次上傳一百個檔案大約兩三百個請求，一次用得完）。
 - 只有全域的上限，沒有「每個位址」的上限：Funnel 轉進來的請求帶不帶訪客的位址還沒確認，`X-Forwarded-For` 不信任。
 - 被拒絕的請求寫進活動紀錄，每分鐘最多 30 筆，超過的只計數、併進下一筆。私人入口每次拒絕都記一筆是因為前面有 Tailscale 擋著；這裡不設上限的話，任何人都能靠一直送請求讓這台電腦一直寫磁碟。
 - 踩到的坑：一開始 CORS 的預檢請求（OPTIONS）也算進沒登入的上限。網頁一次上傳幾百個檔案，每個網址各一次預檢，就把額度用光，已經登入的人每個動作都卡住；有人一直亂送請求也一樣。預檢與拿著有效下載票的請求都不碰資料庫，改成不算在內。
 - 只接受設定好的網頁來源（CORS）：網頁網址的來源，加上另外允許的來源（例如本機測試用的 `http://localhost:8000`）。不用 cookie，別的網站沒辦法借瀏覽器替你發請求；不信任任何轉送來的身分標頭。
 - 上傳跟私人入口一樣分兩步：`POST …/uploads` 先在送出任何內容之前回答權限、大小、空間、位置，同名的檔案回 `exists`，讓網頁先問要不要覆蓋；`PUT …/content/<路徑>` 再送內容，覆蓋要帶 `X-Arthur-Overwrite: 1`。瀏覽器的上傳送到一半被拒絕時常常只看得到「連線中斷」，先問過就不會開始送。被分享的人單檔上限 1 GB（你自己不受限），也不能順便建出上層資料夾。
+- 被分享的人與拿連結的人不能上傳捷徑與程式這類檔案（415 `blocked_type`）：`.url`、`.lnk`、`.library-ms`、`.searchConnector-ms` 這類檔案總管打開資料夾就會自己去讀，圖示可以指到別人的電腦，不用點就會把這台電腦的登入雜湊送出去；`.exe`、`.bat`、`.ps1`、`.hta` 這類打開就會執行，雲端資料夾裡的檔案又沒有「從網路下載」的標記擋著。清單在 `rules.BLOCKED_FOR_OTHERS_EXTENSIONS`，只看最後一個副檔名；你自己與程式不受限制。
 - 檔案回應一律 `nosniff` 與 `Content-Security-Policy: sandbox`。下載強制存檔；只有圖片、純文字、影音、PDF 允許在網頁裡預覽，類型照服務自己依副檔名的對照表，不採用上傳者說的類型，大小也有上限（圖片 50 MB、文字 2 MB、PDF 與音訊 100 MB、影片 200 MB）。
-- 下載用一次性的票：網頁先用登入憑證換一張 60 秒內有效、只能用一次、綁定單一檔案的票，再用票下載，登入憑證不會出現在網址裡。用票的時候再走一次權限檢查（發票之後權限可能剛被收回）。票只放在記憶體裡。
+- 下載用一次性的票：網頁先用登入憑證換一張 60 秒內有效、只能用一次、綁定單一檔案的票，再用票下載，登入憑證不會出現在網址裡。用票的時候再走一次權限檢查（發票之後權限可能剛被收回），登入的人的票也綁著發票時的那一個登入憑證：發票之後登出、被「登出所有裝置」或過期，票跟著失效。票只放在記憶體裡。
 
 ### 網頁登入：Google 的憑證只驗一次
 
 - Google 的 ID token 大約一小時就過期，拿它當每個請求的通行證，使用者會在工作中途被登出。所以它只在 `POST /web/v1/auth/login` 驗一次（google-auth 驗簽章、發行者、對象是你的 Google 用戶端 ID、到期時間，而且電子郵件要是驗證過的），之後改用服務發的登入憑證（[Google：驗證 ID token](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)）。
-- 登入憑證是不透明的隨機字串，資料庫只存 SHA-256；閒置 90 天才過期，每用一次重新起算。「最後使用時間」最多每小時寫一次資料庫；過期的在維護工作裡清掉。登出時刪掉；阿舍雲管理可以撤銷某個人的全部登入、或單一裝置。
+- 登入憑證是不透明的隨機字串，資料庫只存 SHA-256；閒置 90 天才過期，每用一次重新起算；不論用得多勤，發出 180 天一定過期（被偷走的憑證不能靠偶爾用一次永遠有效；網頁遇到 401 會請人重新登入並重送原本的請求）。「最後使用時間」最多每小時寫一次資料庫；過期的在維護工作裡清掉。登出時刪掉；阿舍雲管理可以撤銷某個人的全部登入、或單一裝置。
 - 不是擁有者、也沒有任何分享的帳號登入，回 403 `no_access`，不發憑證；整個人被停用的也一樣。
+- 身分與權限照電子郵件，但第一次登入時另外記下 Google 帳號的身分編號（`sub`），之後要對得上才放行：同一個地址可能換了人（Google 帳號刪除後被別人重建、公司網域換手），新的持有人不能繼承分享或擁有者的身分。真的是同一個人換了帳號時，擁有者在阿舍雲管理的人員頁按「重設 Google 帳號」。
+- 換擁有者的電子郵件時，新、舊兩個地址的登入憑證都收回：新地址原本登入的裝置會突然變成擁有者，舊地址的會降成一般人，兩邊都重新登入比較清楚。
 - 權限不靠登入憑證：每個請求都現查分享與人員是否停用，收回權限下一個請求就生效。
 - 抓 Google 公開憑證的那一段不用 google-auth 附的 requests，改用標準函式庫的 urllib：requests 用自帶的憑證包（certifi），不讀 Windows 的憑證庫；防毒軟體檢查 HTTPS 時換上的憑證只在 Windows 的憑證庫裡，用 certifi 會驗證失敗。Python 的 `ssl` 在 Windows 上會讀系統的憑證庫。公開憑證照回應的 Cache-Control 快取（最多 6 小時），鎖只包住讀寫快取的那一小段，不包住網路請求。
 
@@ -182,7 +185,7 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 
 - 擁有者（設定裡的 Google 帳號）看得到、改得了全部，另外可以建資料夾、改名、移動。
 - 被分享的人只能用「某一筆分享＋底下的相對路徑」定址，寫不出分享範圍以外的路徑，連上層資料夾的名字都看不到。權限往下繼承；同一個人有好幾筆分享涵蓋同一個位置時取最高的。檢視＝清單、預覽、下載；編輯＝再加上傳新檔、覆蓋、刪除（進垃圾桶）。不能改名、移動、建資料夾，也不能再分享。
-- 公開連結只能讀。網址帶 256 位元的隨機碼（放在網頁網址的 `#` 後面，不會送到 GitHub），預設 30 天到期；「最後被打開的時間」最多每分鐘寫一次。
+- 公開連結預設只能讀。資料夾的連結可以設成「編輯」（上傳、覆蓋、刪除；跟被分享的人一樣不能改名、移動、建資料夾），這時一定要設資料夾的上限（10 MB 到 1000 GB）：那個資料夾現在的總大小，加上原本在那裡、現在在垃圾桶的項目，都算在內，不然拿到連結的人可以一直上傳再刪除，把垃圾桶塞滿整個阿舍雲的空間；擁有者清掉垃圾桶就空出來。上傳前與上傳時各查一次，正在傳的先算進去，同時好幾個上傳也不會一起超過。檢查的是涵蓋那個位置的每一條可以編輯的連結：同一個資料夾開兩條連結、或資料夾裡面又開一條上限比較大的連結，每一條的上限都要守住，換一條連結繞不過去。資料夾的用量算一次要整個走過資料夾，所以照資料夾記下來 60 秒，經過阿舍雲的上傳即時加上去，移動、救回、清垃圾桶之後重算；走資料夾不在全服務共用的鎖裡做。資料夾在檔案總管裡改名或搬走後，舊位置的垃圾不再算進來。網址帶 256 位元的隨機碼（放在網頁網址的 `#` 後面，不會送到 GitHub），預設 30 天到期。資料庫裡只存隨機碼的 SHA-256（查詢用）與用 Windows DPAPI 加密過的隨機碼（阿舍雲管理顯示網址用，只有這台電腦的這個 Windows 使用者解得開）：資料庫或備份被複製走，裡面的連結不能直接用。在別台電腦或用別的使用者還原備份時，連結照樣能用，只是阿舍雲管理顯示不出網址，要再傳給別人就重新建一條；「最後被打開的時間」最多每分鐘寫一次。
 - 網頁入口的每一條路由都經過同一個授權函式（`Access.authorize`）。
 - 分享與連結記的是「路徑＋當時那個項目的身分」。路徑上的東西不見了、或換成另一個，就自動停用並在阿舍雲管理標出來，不會默默套到後來新建的同名資料夾上：
   - 資料夾：嚴格比對 NTFS 的檔案編號（改名、搬動都不變，刪掉再建同名的就不同）。
@@ -260,6 +263,8 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 - 做法（`backup.py`）：在設定資料夾的 `backups\` 存兩種備份。`latest.db` 在管理入口上每次改了設定、程式、清醒時段、分享、人員、登入憑證、公開連結之後存（檔案操作、垃圾桶不算：檔案本身在雲端資料夾裡）；服務啟動、停止，以及服務沒在執行時的 `setup` 也存。`daily-日期.db` 每天第一次有機會時存一份，留最近 7 天。
 - 用 SQLite 的備份 API 複製，拿到的是一致的快照，服務不用停；備份檔用一般的日誌模式，單一個檔案就是全部。
 - 資料庫裡沒有雲端資料夾的位置時不存：被清空的資料庫不能把好的備份蓋掉。
+- 被清空後重新設定過的資料庫也不能蓋掉：每個資料庫建立時產生一個 `db_id`（記在 `meta` 資料表，從備份還原時跟著換掉），`latest.db` 是另一個 `db_id` 存的就改名成 `kept-<時間>.db` 留著（留最近 5 份），也列在可以還原的備份裡。阿舍雲管理在設定頁有備份可以還原時按「開始」，會先問「確定不還原」（預設取消）。
+- 還原較新版留下的備份：先檢查備份的資料庫版本才寫入，不會寫進去之後才發現版本不合。
 - 還原：服務啟動時資料庫裡沒有雲端資料夾的位置、但有備份，管理入口的總覽會列出可以還原的備份（`restore_candidates`），阿舍雲管理在選資料夾的畫面上提供「從備份還原」（`POST /admin/v1/restore`）。只在資料庫裡沒有設定時提供，不會蓋掉正在用的設定；只接受列得出來的備份名稱，不接受路徑。
 
 ### 活動紀錄
@@ -319,6 +324,8 @@ arthur-drive-host/
 │   ├── api_web.py              公開入口 /web/v1
 │   ├── api_common.py           三個入口共用：錯誤格式、送出檔案
 │   ├── access.py               分享、公開連結、人員，以及唯一的授權函式
+│   ├── folder_quota.py         可以編輯的連結的資料夾上限：用量、預留、檢查
+│   ├── protect.py              公開連結隨機碼的加密（Windows DPAPI）
 │   ├── auth_google.py          驗證 Google 的 ID token
 │   ├── sessions.py             網頁的登入憑證
 │   ├── limits.py               公開入口的次數上限、被拒絕的紀錄上限、一次性下載票
@@ -349,11 +356,15 @@ arthur-drive-host/
 - 服務不把路徑轉成 NFC。用戶端模組與網頁送出前會轉（macOS 的檔名是 NFD）；阿舍雲管理跟檔案總管一樣保留磁碟上原本的名稱；直接呼叫 API 的程式要自己轉，不然同一個名字會有兩種寫法。
 - 覆蓋到一半當機（垃圾桶的硬連結建好了、新檔還沒換上去），用量會多算一次舊檔，直到下一次重新計算。
 - PUT 在讀內容之前被拒絕時，伺服器送出回應就關連線（cheroot 不會先把剩下的內容讀完再關），用戶端偶爾讀不到拒絕的回應、只看到連線中斷。上傳前的檢查已經擋掉絕大多數情況，這只會發生在兩步之間空間剛好被用完時。
-- 公開入口只有全域的次數上限：有人一直送登入請求時，所有人都暫時登入不了（已經登入的人不受影響），一直送其他沒登入的請求時，拿公開連結的人也會暫時被擋。等確認 Funnel 會帶訪客的位址再改成每個位址各自計算。
+- 公開入口沒登入的請求只有全域的次數上限：有人一直送登入請求時，所有人都暫時登入不了（已經登入的人不受影響），一直送其他沒登入的請求時，還沒登入的人也會暫時被擋（拿著有效連結的請求另外照連結各自計算，不受影響）。等確認 Funnel 會帶訪客的位址再改成每個位址各自計算。
 - 一次性下載票只放在記憶體裡，服務重新啟動後還沒用的票全部失效（本來就只有 60 秒）。
 - 直接在檔案總管搬動或改名分享中的項目，分享會停用，要到阿舍雲管理重新套用。
 - 經過 Funnel 傳大檔案的實際速度還沒量過。
 - `doctor` 解析 Tailscale 狀態的部分，是照 `tailscale status --json` 與 `tailscale serve status --json` 的欄位寫的，還沒有對過各版本的實際輸出。
+- 可以編輯的連結：上傳開始之後才停用連結、改成檢視、調低資料夾的上限、關掉公開入口的總開關，進行中的上傳照樣完成；之後的請求才照新的設定。程式的「允許從網際網路連」與空間上限也一樣。
+- 資料夾的上限：直接用檔案總管放進那個資料夾的檔案，最晚 60 秒後才算進來。內容跟位置上的檔案完全一樣的重傳，只有帶了檢查碼（`X-Arthur-Sha256`）才不算；網頁不在瀏覽器裡算檢查碼，所以接近上限時，從網頁重傳同一個檔案也會被擋。
+- 用量掃描期間經過阿舍雲的寫入，掃完後加回去；掃描已經算到的那幾筆會多算一次，直到下一次掃描。
+- 資料庫被清空後在設定頁按了「開始」而不是「還原」，舊的 `latest.db` 會改名成 `kept-<時間>.db` 留著（不會被新的資料庫蓋掉），但設定好之後阿舍雲管理不再提供還原：要還原的話，先停掉服務，把那份備份複製成設定資料夾裡的 `arthur-drive.db`（先刪掉 `-wal`、`-shm`）。
 - 雲端資料夾所在的硬碟沒有備援，重要的東西要另外有一份。
 
 ---
@@ -480,7 +491,7 @@ Google 用戶端、GitHub Pages、Funnel 怎麼準備，見專案外層 README �
 | `app disable <名稱>`／`app enable <名稱>` | 停用（下一個請求就被拒絕）／重新啟用 |
 | `app public-on <名稱>`／`app public-off <名稱>` | 允許／不允許這個程式從網際網路（公開入口）連 |
 | `app rotate-key <名稱> [--key-file <檔案>]` | 換新金鑰，舊的立刻失效 |
-| `app remove <名稱> --yes` | 刪掉程式的設定與金鑰（它存過的檔案不動） |
+| `app remove <名稱> --yes` | 刪掉程式的設定與金鑰（它存過的檔案不動：之後新增的程式用同一個資料夾，會讀得到這些檔案；阿舍雲管理新增程式時，資料夾裡已經有東西、或跟別的程式的資料夾重疊，會先問） |
 | `quota [<GB>]` | 看或改空間上限（100–1000，預設 500） |
 | `usage [--rescan]` | 看用量；`--rescan` 現在把整個雲端資料夾掃一次 |
 | `schedule [<時段> …] [--none]` | 看或改清醒時段，例如 `schedule 09:00-24:00`、`schedule 07:00-09:00 18:00-24:00` |
@@ -493,7 +504,7 @@ Google 用戶端、GitHub Pages、Funnel 怎麼準備，見專案外層 README �
 | `share add <位置> <Google 帳號> [--role viewer\|editor]` | 把檔案或資料夾開給某個 Google 帳號（預設檢視） |
 | `share list` | 列出分享（含已停用的與原因） |
 | `share remove <編號>` | 收回 |
-| `link add <位置> [--days <天數>] [--no-expiry]` | 建立公開連結（預設 30 天後到期） |
+| `link add <位置> [--days <天數>] [--no-expiry] [--edit [--quota-mb <MB>]]` | 建立公開連結（預設 30 天後到期、只能檢視；`--edit` 讓拿到連結的人可以上傳、刪除，只限資料夾，資料夾上限預設 1024 MB） |
 | `link list` | 列出公開連結 |
 | `link disable <編號>`／`link enable <編號>`／`link remove <編號>` | 停用／重新啟用／刪除公開連結 |
 | `events [--limit <筆數>] [--actor <身分>] [--action <動作>] [--search <文字>]` | 最近的活動紀錄（預設 30 筆）。身分例如 `admin`、`app:diary`、`web:someone@gmail.com` |
@@ -704,20 +715,23 @@ Funnel host names land in Certificate Transparency logs, so the public entrance'
 
 - Without signing in, only the ping, sign-in, sign-in status, and requests carrying a public link or a one-time download ticket get anywhere. Every other request without a valid session token gets 401, and nothing can be listed.
 - The public entrance has a master switch, off by default: while it is off, every request (programs' requests included) gets 503 `public_disabled`. Turn it on in the manager's settings.
-- Requests without a valid session token or link are limited to 120 per minute in total (a token bucket that can be spent at once, to absorb the small burst when the web app first opens), with 429 beyond that; sign-ins (each verified with Google) are limited to 20 per minute in total; a sign-in request body is at most 16 KB.
+- Requests without a valid session token or link are limited to 120 per minute in total (a token bucket that can be spent at once, to absorb the small burst when the web app first opens), with 429 beyond that; sign-ins (each verified with Google) are limited to 20 per minute in total; a sign-in request body is at most 16 KB. Requests carrying a valid public link are limited to 600 per minute for each link: links get passed around, and whoever has one must not be able to keep the service reading the disk and writing the database just by sending requests (a web upload of a hundred files is about two or three hundred requests, which fits at once).
 - The limits are global only, not per address: whether Funnel passes on the visitor's address is not confirmed yet, and `X-Forwarded-For` is not trusted.
 - Rejected requests are recorded in the activity log at most 30 per minute; the rest are counted and folded into the next record. The private entrance records every rejection because Tailscale stands in front of it; without a cap here, anyone could keep this PC writing to disk just by sending requests.
 - Bug hit: at first, CORS preflight requests (OPTIONS) counted toward the anonymous limit. A web upload of a few hundred files, one preflight per URL, used up the budget and every action of signed-in users stalled; anyone sending junk requests could do the same. Preflights and requests carrying a valid download ticket touch no database, so they no longer count.
 - Only the configured web origins are accepted (CORS): the origin of the web app's address, plus any additional origins (for example `http://localhost:8000` for local testing). No cookies, so other sites cannot borrow the browser to send requests on your behalf; no forwarded identity headers are trusted.
 - Uploads take two steps, as on the private entrance: `POST …/uploads` answers permission, size, space and location before any content is sent, and reports `exists` for a name clash so the web app can ask whether to overwrite; then `PUT …/content/<path>` sends the content, with `X-Arthur-Overwrite: 1` to overwrite. When a browser upload is refused halfway, the browser often only shows "connection lost"; asking first means a refused upload never starts. People you share with have a 1 GB per-file limit (you have none), and cannot create parent folders as a side effect.
+- People you share with and link holders cannot upload shortcuts and programs (415 `blocked_type`): File Explorer reads files such as `.url`, `.lnk`, `.library-ms` and `.searchConnector-ms` by itself as soon as the folder is opened, and their icon can point at someone else's computer, sending this PC's sign-in hash without a click; files such as `.exe`, `.bat`, `.ps1` and `.hta` run when opened, and files in the cloud folder carry no "downloaded from the internet" mark to stop them. The list is `rules.BLOCKED_FOR_OTHERS_EXTENSIONS`, and only the last extension counts; you and programs are not restricted.
 - File responses always carry `nosniff` and `Content-Security-Policy: sandbox`. Downloads are forced to save; only images, plain text, audio/video and PDF may be previewed in the web app, the type coming from the service's own table by file extension rather than the uploader's claim, with size limits (images 50 MB, text 2 MB, PDF and audio 100 MB, video 200 MB).
-- Downloads use one-time tickets: the web app first exchanges its session token for a ticket valid for 60 seconds, usable once and bound to one file, then downloads with the ticket, so the session token never appears in a URL. Permissions are checked again when the ticket is used (they may have been revoked since it was issued). Tickets live only in memory.
+- Downloads use one-time tickets: the web app first exchanges its session token for a ticket valid for 60 seconds, usable once and bound to one file, then downloads with the ticket, so the session token never appears in a URL. Permissions are checked again when the ticket is used (they may have been revoked since it was issued), and a signed-in person's ticket is also bound to the session token it was issued for: signing out, "sign out all devices" or expiry after issuing invalidates the ticket too. Tickets live only in memory.
 
 ### Web sign-in: Google's credential is verified once
 
 - Google's ID token expires in about an hour; using it as the pass for every request would sign users out mid-work. So it is verified only once, at `POST /web/v1/auth/login` (google-auth checks the signature, the issuer, that the audience is your Google client ID, the expiry, and that the email is verified), and a session token issued by the service is used after that ([Google: verify the ID token](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)).
-- The session token is an opaque random string, and the database stores only its SHA-256; it expires after 90 days unused, and every use restarts the clock. Its "last used" time is written at most once an hour; expired tokens are purged in maintenance. Signing out deletes it; the manager can revoke all of a person's sign-ins or a single device.
+- The session token is an opaque random string, and the database stores only its SHA-256; it expires after 90 days unused, and every use restarts the clock; however often it is used, it always expires 180 days after it was issued (a stolen token cannot stay valid forever by being used now and then; on a 401 the web app asks the person to sign in again and resends the original request). Its "last used" time is written at most once an hour; expired tokens are purged in maintenance. Signing out deletes it; the manager can revoke all of a person's sign-ins or a single device.
 - An account that is neither the owner nor has any share gets 403 `no_access` at sign-in and no token; so does a person who has been disabled entirely.
+- Identity and permissions go by email address, but the Google account's ID (`sub`) is also recorded at the first sign-in and must match afterwards: the same address can change hands (a Google account deleted and recreated by someone else, a company domain changing owners), and the new holder must not inherit shares or the owner's identity. When it really is the same person with a new account, the owner presses 「重設 Google 帳號」 (reset Google account) on the manager's People page.
+- Changing the owner's email address revokes the sign-ins of both the new and the old address: devices signed in with the new address would suddenly become the owner and those of the old one would drop to an ordinary person, so both sign in again.
 - Permissions don't ride on the session token: every request checks shares and whether the person is disabled, so a revocation takes effect on the next request.
 - Fetching Google's public certificates does not use the requests transport that comes with google-auth but the standard library's urllib: requests uses its own certificate bundle (certifi) and doesn't read the Windows certificate store, while the certificates antivirus software swaps in when it inspects HTTPS live only in the Windows store, so verification with certifi fails. Python's `ssl` reads the system store on Windows. The public certificates are cached per the response's Cache-Control (at most 6 hours), with the lock covering only the cache read and write, not the network request.
 
@@ -725,7 +739,7 @@ Funnel host names land in Certificate Transparency logs, so the public entrance'
 
 - The owner (the Google account in the settings) sees and can change everything, and can also create folders, rename and move.
 - People you share with can only address things as "one share + a path below it", so they cannot even write a path outside the share and cannot see the names of the folders above it. Permissions are inherited downward; when several of a person's shares cover the same place, the highest wins. Viewer = list, preview, download; editor = additionally upload new files, overwrite, and delete (into the trash). No renaming, moving, creating folders or resharing.
-- Public links can only read. The address carries a 256-bit random code (after the `#` in the web app's address, so it is never sent to GitHub) and expires after 30 days by default; the "last opened" time is written at most once a minute.
+- Public links read only by default. A folder's link can be set to "edit" (upload, overwrite, delete; like people it is shared with, it cannot rename, move or create folders), and then it must have a folder limit (10 MB to 1000 GB): the folder's current total size plus the items that were in it and are now in the trash all count, otherwise whoever has the link could keep uploading and deleting until the trash fills all of arthur-drive's space; emptying the trash frees it. The limit is checked before an upload and when it starts, counting uploads in progress, so several at once cannot jointly exceed it. Every editable link covering the location is checked: with two links to the same folder, or a link with a larger limit inside the folder, every link's limit holds, so switching links does not get around it. Measuring a folder means walking all of it, so the result is remembered per folder for 60 seconds, uploads through arthur-drive are added at once, and it is measured again after moves, restores and trash removal; the walk is not done under any lock the whole service shares. Once the folder is renamed or moved in File Explorer, trash from its old location no longer counts. The address carries a 256-bit random code (after the `#` in the web app's address, so it is never sent to GitHub) and expires after 30 days by default. The database stores only the code's SHA-256 (for lookups) and the code encrypted with Windows DPAPI (so the manager can show the address; only this Windows user on this PC can decrypt it): if the database or a backup is copied away, its links cannot be used directly. When a backup is restored on another PC or by another user, the links still work, but the manager cannot show their addresses; create a new link to pass one on again; the "last opened" time is written at most once a minute.
 - Every route of the web entrance goes through the same authorization function (`Access.authorize`).
 - Shares and links record "the path + the identity of the item at the time". When the item at the path disappears or is replaced by another, the share is disabled automatically and flagged in the manager, rather than silently applying to a same-named folder created later:
   - Folders: the NTFS file ID must match exactly (renaming and moving keep it; deleting and recreating a same-named folder changes it).
@@ -803,6 +817,8 @@ Werkzeug's `safe_join` is not used: one Windows bypass after another has been fo
 - How (`backup.py`): two kinds of backup in the settings folder's `backups\`. `latest.db` is saved after every change on the admin entrance to settings, programs, the awake schedule, shares, people, sessions and public links (file operations and the trash don't count: the files themselves are in the cloud folder), and also when the service starts and stops, and by `setup` when the service is not running. `daily-<date>.db` is saved at the first chance each day; the last 7 days are kept.
 - Copies use SQLite's backup API, which gives a consistent snapshot without stopping the service; backup files use the ordinary journal mode, so the single file is the whole backup.
 - Nothing is saved while the database has no cloud folder location: a wiped database must not overwrite a good backup.
+- Nor may a database set up again after a wipe: each database gets a `db_id` when it is created (in the `meta` table; restoring from a backup replaces it), and when `latest.db` was saved by a different `db_id` it is renamed to `kept-<time>.db` and kept (the last 5 are kept), and listed among the backups that can be restored. If a backup can be restored, pressing Start on the manager's setup page first asks to confirm not restoring (Cancel is the default).
+- Restoring a backup left by a newer version: the backup's database version is checked before anything is written, rather than discovered after it has already been written in.
 - Restoring: when the service starts with no cloud folder location in the database but with backups present, the admin overview lists the backups that can be restored (`restore_candidates`), and the manager offers 「從備份還原」 (restore from backup) on its folder-choosing screen (`POST /admin/v1/restore`). It is offered only while the database has no settings, so it never overwrites settings in use, and it accepts only listed backup names, never paths.
 
 ### Activity log
@@ -862,6 +878,8 @@ arthur-drive-host/
 │   ├── api_web.py              public entrance /web/v1
 │   ├── api_common.py           shared by the three entrances: error format, sending files
 │   ├── access.py               shares, public links, people, and the one authorization function
+│   ├── folder_quota.py         folder limits for editable links: usage, reservations, checks
+│   ├── protect.py              encryption of public link codes (Windows DPAPI)
 │   ├── auth_google.py          verifying Google ID tokens
 │   ├── sessions.py             the web app's session tokens
 │   ├── limits.py               the public entrance's rate limits, the cap on rejection records, one-time download tickets
@@ -892,16 +910,16 @@ arthur-drive-host/
 - The service doesn't convert paths to NFC. The client module and the web app do before sending (macOS file names are NFD); the manager keeps names as they are on disk, as File Explorer does; programs calling the API directly have to convert themselves, or one name can have two spellings.
 - A crash in the middle of an overwrite (the trash hard link made, the new file not yet swapped in) counts the old file twice in usage until the next recount.
 - When a PUT is rejected before its content is read, the server closes the connection right after the response (cheroot doesn't read the rest of the body before closing), so the client occasionally misses the rejection and only sees the connection drop. The pre-upload check catches almost every case; this only happens when the space runs out between the two steps.
-- The public entrance has only global rate limits: while someone keeps sending sign-in requests, nobody can sign in for the moment (people already signed in are unaffected), and while someone keeps sending other anonymous requests, public-link visitors are blocked for the moment too. Once it is confirmed that Funnel passes on the visitor's address, the limits can count per address.
+- Anonymous requests on the public entrance have only global rate limits: while someone keeps sending sign-in requests, nobody can sign in for the moment (people already signed in are unaffected), and while someone keeps sending other anonymous requests, people not yet signed in are blocked for the moment too (requests with a valid link are counted per link instead and are unaffected). Once it is confirmed that Funnel passes on the visitor's address, the limits can count per address.
 - One-time download tickets live only in memory, so a service restart invalidates every unused ticket (they only last 60 seconds anyway).
 - Moving or renaming a shared item directly in File Explorer disables the share; reapply it in the manager.
 - The real speed of large transfers through Funnel has not been measured.
 - The part of `doctor` that parses Tailscale's state was written from the fields of `tailscale status --json` and `tailscale serve status --json` and hasn't been checked against real output from every version.
+- Editable links: disabling a link, switching it to view-only, lowering the folder limit or turning off the public entrance's master switch after an upload has started lets that upload finish; later requests follow the new settings. The same goes for a program's "allow from the internet" and the space limit.
+- Folder limits: files put straight into the folder with File Explorer count after up to 60 seconds. A re-upload identical to the file already there is not counted only when it carries a checksum (`X-Arthur-Sha256`); the web app does not compute checksums in the browser, so near the limit, re-uploading the same file from the web app is refused too.
+- Writes through arthur-drive during a usage scan are added back after the scan; the few the scan already saw are counted twice until the next scan.
+- If, after the database was wiped, Start is pressed on the setup page instead of Restore, the old `latest.db` is renamed to `kept-<time>.db` and kept (the new database does not overwrite it), but once set up the manager no longer offers a restore: to restore, stop the service and copy that backup to `arthur-drive.db` in the settings folder (delete `-wal` and `-shm` first).
 - The disk holding the cloud folder has no redundancy; keep a separate copy of anything important.
-
----
-
-# Setup Guide
 
 ## Part A. How it normally runs: leave it to the manager
 
@@ -1023,7 +1041,7 @@ All are `arthur-drive-host <command>` (`.venv\Scripts\arthur-drive-host` when ru
 | `app disable <name>` / `app enable <name>` | Disable (the next request is rejected) / enable again |
 | `app public-on <name>` / `app public-off <name>` | Allow / stop allowing this program to connect from the internet (the public entrance) |
 | `app rotate-key <name> [--key-file <file>]` | Issue a new key; the old one stops working at once |
-| `app remove <name> --yes` | Delete the program's settings and key (the files it saved stay) |
+| `app remove <name> --yes` | Delete the program's settings and key (the files it saved stay: a program added later with the same folder can read them; when adding a program, the manager asks first if the folder already has items or overlaps another program's folder) |
 | `quota [<GB>]` | Show or change the storage quota (100–1000, default 500) |
 | `usage [--rescan]` | Show usage; `--rescan` counts the whole cloud folder now |
 | `schedule [<window> …] [--none]` | Show or change the awake windows, e.g. `schedule 09:00-24:00`, `schedule 07:00-09:00 18:00-24:00` |
@@ -1036,7 +1054,7 @@ All are `arthur-drive-host <command>` (`.venv\Scripts\arthur-drive-host` when ru
 | `share add <location> <Google account> [--role viewer\|editor]` | Share a file or folder with a Google account (viewer by default) |
 | `share list` | List shares (including disabled ones and why) |
 | `share remove <id>` | Revoke |
-| `link add <location> [--days <days>] [--no-expiry]` | Create a public link (expires after 30 days by default) |
+| `link add <location> [--days <days>] [--no-expiry] [--edit [--quota-mb <MB>]]` | Create a public link (expires after 30 days and is view-only by default; `--edit` lets whoever has it upload and delete, folders only, with a folder limit of 1024 MB by default) |
 | `link list` | List public links |
 | `link disable <id>` / `link enable <id>` / `link remove <id>` | Disable / enable again / delete a public link |
 | `events [--limit <n>] [--actor <identity>] [--action <action>] [--search <text>]` | Recent activity log entries (30 by default). Identities look like `admin`, `app:diary`, `web:someone@gmail.com` |

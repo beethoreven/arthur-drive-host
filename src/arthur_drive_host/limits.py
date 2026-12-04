@@ -70,10 +70,11 @@ class RejectionLog:
 
 @dataclasses.dataclass(frozen=True)
 class Ticket:
-    """一次性的下載票：60 秒內有效、只能用一次、綁定一個檔案與發票時的身分。"""
+    """一次性的下載票：60 秒內有效、只能用一次、綁定一個檔案與發票時的身分（登入的人綁那一個登入憑證）。"""
 
     principal_kind: str
     email: str | None
+    session_id: int | None
     link_id: int | None
     space: str
     relative: tuple[str, ...]
@@ -89,7 +90,16 @@ class Tickets:
         self._lock = threading.Lock()
         self._tickets: dict[str, Ticket] = {}
 
-    def issue(self, *, principal_kind: str, email: str | None, link_id: int | None, space: str, relative) -> str:
+    def issue(
+        self,
+        *,
+        principal_kind: str,
+        email: str | None,
+        link_id: int | None,
+        space: str,
+        relative,
+        session_id: int | None = None,
+    ) -> str:
         now = self._clock()
         code = secrets.token_urlsafe(24)
         with self._lock:
@@ -97,7 +107,9 @@ class Tickets:
                 self._tickets = {key: value for key, value in self._tickets.items() if value.expires > now}
                 if len(self._tickets) >= self.MAX_OUTSTANDING:
                     raise OverflowError("下載票太多了，稍後再試")
-            self._tickets[code] = Ticket(principal_kind, email, link_id, space, tuple(relative), now + self._ttl)
+            self._tickets[code] = Ticket(
+                principal_kind, email, session_id, link_id, space, tuple(relative), now + self._ttl
+            )
         return code
 
     def valid(self, code: str) -> bool:

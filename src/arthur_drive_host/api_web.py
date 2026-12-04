@@ -3,6 +3,7 @@
 這個入口裡只有網頁需要的路由，程式的金鑰與管理入口的路由根本不在這裡。假設網址
 人人知道：
 - 不用登入就碰得到的只有 ping、登入、登入狀態，以及拿著公開連結或一次性下載票的請求。
+  可以編輯的連結能上傳與刪除，受資料夾的上限限制（上傳前與上傳時各查一次，正在傳的先算進去）。
 - 沒帶有效登入憑證或連結的請求，全部加起來有每分鐘的上限；被拒絕的寫進活動紀錄也有上限。
   預檢（OPTIONS）與拿著有效下載票的請求不算在內：它們不碰資料庫，算進去的話，一次上傳幾百個檔案
   （每個網址各一次預檢）、或有人一直亂送請求用光額度，已經登入的人每個動作都會卡住。
@@ -15,7 +16,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import threading
 from typing import TYPE_CHECKING
 
 from flask import Flask, Response, g, request
@@ -42,6 +45,7 @@ from arthur_drive_host.limits import RateLimit, RejectionLog, Tickets
 from arthur_drive_host.storage import (
     SHA256_PATTERN,
     BadRequest,
+    BlockedType,
     Conflict,
     Forbidden,
     NotFound,
@@ -90,6 +94,7 @@ def create_web_app(
     service: Service,
     *,
     anonymous_per_minute: int = rules.ANONYMOUS_PER_MINUTE,
+    link_per_minute: int = rules.LINK_PER_MINUTE,
     login_per_minute: int = rules.LOGIN_PER_MINUTE,
     rejections_per_minute: int = rules.REJECTION_EVENTS_PER_MINUTE,
 ) -> Flask:
@@ -99,9 +104,12 @@ def create_web_app(
     access = service.require_access()
     settings = service.settings
     anonymous = RateLimit(anonymous_per_minute)
+    link_limits: dict[int, RateLimit] = {}
+    link_limits_lock = threading.Lock()
     logins = RateLimit(login_per_minute)
     rejections = RejectionLog(service.events, rejections_per_minute)
     tickets = Tickets(rules.TICKET_TTL.total_seconds())
+    folder_quotas = service.require_folder_quotas()
 
     # ------------------------------------------------------------ 每個請求的前後
 
@@ -141,6 +149,10 @@ def create_web_app(
             if link is None:
                 g.problem = "link_invalid"
             else:
+                with link_limits_lock:
+                    limit = link_limits.setdefault(link.id, RateLimit(link_per_minute))
+                if not limit.allow():
+                    return error(429, "rate_limited", "這條連結的請求太多，稍後再試", retry_after=limit.retry_after())
                 g.principal = Principal("link", link=link)
                 return None
         elif request.endpoint == "download" and tickets.valid(str((request.view_args or {}).get("code", ""))):
@@ -213,6 +225,12 @@ def create_web_app(
         )
         return entry
 
+    def folder_quota(principal: Principal) -> dict[str, int] | None:
+        link = principal.link
+        if link is None or not link.editable or link.quota_bytes is None:
+            return None
+        return {"limit": link.quota_bytes, "used": folder_quotas.usage(link.segments)}
+
     # ------------------------------------------------------------ 不用登入
 
     @app.get("/web/v1/ping")
@@ -252,6 +270,12 @@ def create_web_app(
         if not access.has_any_access(email):
             service.events.record(actor, "rejected", None, reason="no_access", attempted="login")
             raise NoAccess("這個 Google 帳號沒有被分享任何項目")
+        if not service.people.bind_identity(email, identity.subject):
+            service.events.record(actor, "rejected", None, reason="identity_changed", attempted="login")
+            raise NoAccess(
+                "這個 Google 帳號跟第一次登入阿舍雲時的不是同一個（同一個地址可能換了人）。"
+                "如果確定是你本人，請擁有者在阿舍雲管理的「人員」頁重設這個帳號。"
+            )
         service.people.logged_in(email, identity.name)
         client = request.headers.get("User-Agent")
         session, token = service.sessions.create(email, client)
@@ -295,7 +319,9 @@ def create_web_app(
             "space": LINK_SPACE,
             "name": link.name,
             "kind": link.kind,
+            "role": link.role,
             "expires_at": link.expires_at,
+            "quota": folder_quota(principal),
             "schedule": schedule(),
         }
 
@@ -306,7 +332,11 @@ def create_web_app(
     def entries(space: str, subpath: str):
         principal = require_principal()
         grant = authorize(principal, space, split_path(subpath), READ)
-        return describe(grant, principal, space)
+        listing = describe(grant, principal, space)
+        quota = folder_quota(principal)
+        if quota is not None:
+            listing["quota"] = quota
+        return listing
 
     @app.get("/web/v1/spaces/<space>/content", defaults={"subpath": ""})
     @app.get("/web/v1/spaces/<space>/content/<path:subpath>")
@@ -340,6 +370,7 @@ def create_web_app(
             code = tickets.issue(
                 principal_kind=principal.kind,
                 email=principal.email,
+                session_id=principal.session_id,
                 link_id=principal.link.id if principal.link is not None else None,
                 space=space,
                 relative=grant.relative,
@@ -365,6 +396,9 @@ def create_web_app(
             principal = Principal("link", link=link)
         else:
             email = ticket_info.email or ""
+            # 發票之後登出、被「登出所有裝置」或過期：票跟著失效，不留 60 秒的空窗。
+            if ticket_info.session_id is None or not service.sessions.active(ticket_info.session_id):
+                raise TicketInvalid("登入已失效，請重新登入後再下載")
             if service.people.disabled(email):
                 raise NoAccess("你的帳號已被停用")
             principal = access.user_principal(email)
@@ -377,6 +411,10 @@ def create_web_app(
     def check_size_limit(principal: Principal, size: int) -> None:
         if principal.kind != "owner" and size > settings.others_file_limit_bytes:
             raise TooLarge(f"檔案太大：上限是 {rules.format_bytes(settings.others_file_limit_bytes)}")
+
+    def check_type(principal: Principal, segments: tuple[str, ...]) -> None:
+        if principal.kind != "owner" and segments and rules.blocked_for_others(segments[-1]):
+            raise BlockedType(f"不能上傳這種檔案：{segments[-1]}（捷徑、程式、指令檔這類檔案只有擁有者能放）")
 
     @app.post("/web/v1/spaces/<space>/uploads")
     def upload_check(space: str):
@@ -392,6 +430,9 @@ def create_web_app(
             raise BadRequest("size 要是 0 以上的整數")
         grant = authorize(principal, space, split_path(_text(body, "path", allow_empty=True)), WRITE)
         check_size_limit(principal, size)
+        check_type(principal, grant.segments)
+        if principal.kind == "link":
+            folder_quotas.check(grant.segments, size)
         storage.precheck(grant.segments, size, None, make_parents=principal.kind == "owner")
         return {"path": join_path(grant.relative), "exists": storage.resolve(grant.segments).is_file}
 
@@ -404,18 +445,23 @@ def create_web_app(
             return error(411, "length_required", "上傳要帶 Content-Length")
         size = request.content_length
         check_size_limit(principal, size)
+        check_type(principal, grant.segments)
         digest = request.headers.get("X-Arthur-Sha256", "").strip().lower() or None
         if digest is not None and not SHA256_PATTERN.match(digest):
             raise BadRequest("X-Arthur-Sha256 要是 64 個十六進位字元")
-        result = receive_upload(
-            service,
-            grant.segments,
-            size,
-            digest,
-            principal.actor,
-            make_parents=principal.kind == "owner",
-            overwrite=request.headers.get("X-Arthur-Overwrite") == "1",
-        )
+        # 只有拿連結的人受資料夾的上限限制。內容跟位置上的檔案完全一樣（帶了檢查碼）時存了也不會變動，不擋。
+        limited = principal.kind == "link" and not (digest and storage.is_identical(grant.segments, size, digest))
+        reservation = folder_quotas.reservation(grant.segments, size) if limited else contextlib.nullcontext()
+        with reservation:
+            result = receive_upload(
+                service,
+                grant.segments,
+                size,
+                digest,
+                principal.actor,
+                make_parents=principal.kind == "owner",
+                overwrite=request.headers.get("X-Arthur-Overwrite") == "1",
+            )
         status = 201 if result["state"] == "created" else 200
         return {
             "path": join_path(grant.relative),

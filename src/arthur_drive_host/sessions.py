@@ -2,7 +2,8 @@
 
 Google 的憑證（ID token）大約一小時就過期，拿它當每個請求的通行證，使用者會在
 工作中途被登出。所以 Google 的憑證只在登入當下驗一次，之後改用這裡發的登入憑證：
-不透明的隨機字串，資料庫只存 SHA-256；閒置 90 天才過期，每用一次重新起算。
+不透明的隨機字串，資料庫只存 SHA-256；閒置 90 天才過期，每用一次重新起算；
+不論用得多勤，發出 180 天後一定過期。
 
 權限不靠登入憑證：每個請求都另外現查分享與人員是否停用，收回權限下一個請求就生效。
 """
@@ -64,7 +65,8 @@ class Sessions:
             return None
         now = self._clock()
         last = from_iso(row["last_used_at"]) or now
-        if now - last >= rules.SESSION_IDLE_EXPIRY:
+        created = from_iso(row["created_at"]) or now
+        if now - last >= rules.SESSION_IDLE_EXPIRY or now - created >= rules.SESSION_MAX_AGE:
             conn.execute("DELETE FROM sessions WHERE id = ?", (row["id"],))
             return None
         if now - last >= rules.SESSION_TOUCH_INTERVAL:
@@ -92,9 +94,17 @@ class Sessions:
         cursor = self.db.connection().execute("DELETE FROM sessions WHERE email = ?", (email,))
         return cursor.rowcount
 
+    def active(self, session_id: int) -> bool:
+        """這個登入憑證還在（沒被登出、收回、過期刪掉）。"""
+        row = self.db.connection().execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return row is not None
+
     def purge_expired(self) -> int:
-        cutoff = to_iso(self._clock() - rules.SESSION_IDLE_EXPIRY)
-        cursor = self.db.connection().execute("DELETE FROM sessions WHERE last_used_at < ?", (cutoff,))
+        now = self._clock()
+        cursor = self.db.connection().execute(
+            "DELETE FROM sessions WHERE last_used_at < ? OR created_at < ?",
+            (to_iso(now - rules.SESSION_IDLE_EXPIRY), to_iso(now - rules.SESSION_MAX_AGE)),
+        )
         return cursor.rowcount
 
     def _get(self, session_id: int) -> Session:

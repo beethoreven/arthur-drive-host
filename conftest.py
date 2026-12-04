@@ -99,7 +99,8 @@ def storage(root, db, settings, events, clock, disk):
 
 
 class FakeVerifier:
-    """假的 Google 驗證：credential 寫成 "good:<email>" 就當作那個帳號，其他一律拒絕。"""
+    """假的 Google 驗證：credential 寫成 "good:<email>" 就當作那個帳號（"good:<email>#<sub>" 指定 Google 的
+    身分編號，模擬同一個地址換了人），其他一律拒絕。"""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
@@ -108,8 +109,8 @@ class FakeVerifier:
         self.calls.append((credential, client_id))
         if not credential.startswith("good:"):
             raise LoginRejected("Google 的登入憑證無效")
-        email = credential[len("good:") :].lower()
-        return GoogleIdentity(email=email, name=email.split("@")[0], subject="sub-" + email)
+        email, _, subject = credential[len("good:") :].lower().partition("#")
+        return GoogleIdentity(email=email, name=email.split("@")[0], subject=subject or "sub-" + email)
 
 
 @pytest.fixture

@@ -1,4 +1,4 @@
-"""網頁的登入憑證：只存雜湊、閒置 90 天才過期、每用一次重新起算、最後使用時間最多每小時寫一次。"""
+"""網頁的登入憑證：只存雜湊、閒置 90 天才過期、每用一次重新起算、發出 180 天一定過期、最後使用時間最多每小時寫一次。"""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def test_last_used_time_is_written_at_most_hourly(sessions, clock):
 
 def test_sliding_expiry(sessions, clock):
     _, token = sessions.create(EMAIL, None)
-    for _ in range(3):  # 每 80 天用一次：一直有效，總共 240 天
+    for _ in range(2):  # 每 80 天用一次：一直有效
         clock.advance(days=80)
         assert sessions.authenticate(token) is not None
     clock.advance(days=90)
@@ -65,3 +65,23 @@ def test_purge_expired(sessions, clock):
     clock.advance(days=31)
     assert sessions.purge_expired() == 1
     assert sessions.authenticate(fresh) is not None
+
+
+def test_tokens_expire_after_180_days_however_often_used(sessions, clock):
+    """被偷走的登入憑證不能靠偶爾用一次永遠有效。"""
+    _, token = sessions.create(EMAIL, None)
+    for _ in range(17):
+        clock.advance(days=10)
+        assert sessions.authenticate(token) is not None
+    clock.advance(days=10)
+    assert sessions.authenticate(token) is None
+    assert sessions.list(EMAIL) == []
+
+
+def test_purge_removes_tokens_past_their_maximum_age(sessions, clock):
+    session, token = sessions.create(EMAIL, None)
+    for _ in range(18):
+        clock.advance(days=10)
+        sessions.purge_expired()
+        sessions.authenticate(token)
+    assert not sessions.active(session.id)
