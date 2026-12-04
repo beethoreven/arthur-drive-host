@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arthur-drive-host"
-version = "0.1.0"
+version = "0.2.0"
 description = "阿舍雲服務：把這台電腦上的資料夾變成私人雲端硬碟"
 requires-python = ">=3.12"
 # 實際使用的版本鎖在 requirements.txt；這裡只寫下限。
