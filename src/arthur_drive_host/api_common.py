@@ -1,0 +1,157 @@
+"""三個入口（程式、網頁、管理）共用的部分：錯誤的格式、回應標頭、讀 JSON、送出檔案。"""
+
+from __future__ import annotations
+
+import logging
+import os
+import unicodedata
+from collections.abc import Callable
+from typing import TYPE_CHECKING, BinaryIO
+from urllib.parse import quote
+
+from flask import Flask, Response, g, jsonify, request
+from werkzeug.exceptions import HTTPException, RequestedRangeNotSatisfiable
+from werkzeug.wsgi import ClosingIterator, wrap_file
+
+from arthur_drive_host.core.paths import PathError
+from arthur_drive_host.storage import BadRequest, StorageError, iso_from_ns
+from arthur_drive_host.timeutil import from_timestamp_ns
+
+if TYPE_CHECKING:
+    from arthur_drive_host.service import Service
+
+log = logging.getLogger(__name__)
+
+JSON_BODY_LIMIT = 64 * 1024
+DOWNLOAD_BUFFER = 256 * 1024
+PATH_ERROR_STATUS = {"bad_path": 400, "forbidden": 403, "conflict": 409}
+HTTP_ERROR_CODES = {
+    400: ("bad_request", "請求的格式不對"),
+    # 跟「檔案不存在」（not_found）分開：用戶端靠這個分辨「刪除的東西本來就不在」與「網址打錯」。
+    404: ("no_route", "沒有這個 API"),
+    405: ("method_not_allowed", "這個 API 不接受這種請求方法"),
+    411: ("length_required", "上傳要帶 Content-Length"),
+    413: ("too_large", "請求內容太大"),
+    416: ("range_not_satisfiable", "要求的範圍超出檔案大小"),
+}
+
+
+def error(status: int, code: str, message: str, *, retry_after: int | None = None) -> Response:
+    response = jsonify({"error": code, "message": message})
+    response.status_code = status
+    if retry_after is not None:
+        response.headers["Retry-After"] = str(retry_after)
+    return response
+
+
+def etag_for(st: os.stat_result) -> str:
+    return f"{st.st_size:x}-{st.st_mtime_ns:x}"
+
+
+def disposition_options(name: str) -> dict[str, str]:
+    """Content-Disposition 的檔名：ASCII 的備用名稱，加上 RFC 5987 的 UTF-8 原名。"""
+    try:
+        name.encode("ascii")
+    except UnicodeEncodeError:
+        simple = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii") or "download"
+        return {"filename": simple, "filename*": "UTF-8''" + quote(name, safe="!#$&+-.^_`|~")}
+    return {"filename": name}
+
+
+def request_has_body() -> bool:
+    return (request.content_length or 0) > 0 or "chunked" in request.headers.get("Transfer-Encoding", "").lower()
+
+
+def read_json(limit: int = JSON_BODY_LIMIT) -> dict:
+    """讀請求內容裡的 JSON 物件。太大、不是 JSON 物件都丟 BadRequest。"""
+    if (request.content_length or 0) > limit:
+        raise BadRequest("請求內容太大")
+    try:
+        body = request.get_json(force=True, silent=True)
+    finally:
+        g.body_consumed = True
+    if not isinstance(body, dict):
+        raise BadRequest("請求內容要是 JSON 物件")
+    return body
+
+
+def install_common(app: Flask) -> None:
+    """錯誤一律回 JSON；回應加上共同的標頭；內容沒讀完就回應時關掉連線。"""
+    # 不要把連續的斜線合併後轉址：路徑由 split_path 自己判斷，「a//b」直接拒絕。
+    app.url_map.merge_slashes = False
+    app.json.ensure_ascii = False
+    app.json.sort_keys = False
+
+    @app.after_request
+    def finish(response: Response) -> Response:
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        if response.mimetype == "application/json":
+            response.headers["Cache-Control"] = "no-store"
+        if request_has_body() and not g.get("body_consumed", False):
+            # 內容沒讀完就回應了（例如拒絕上傳）：關掉這條連線，伺服器不會先把內容收完。
+            response.headers["Connection"] = "close"
+        return response
+
+    @app.errorhandler(StorageError)
+    def storage_error(exc: StorageError):
+        return error(exc.status, exc.code, exc.message, retry_after=exc.retry_after)
+
+    @app.errorhandler(PathError)
+    def path_error(exc: PathError):
+        return error(PATH_ERROR_STATUS.get(exc.code, 400), exc.code, str(exc))
+
+    @app.errorhandler(HTTPException)
+    def http_error(exc: HTTPException):
+        status = exc.code or 500
+        code, message = HTTP_ERROR_CODES.get(status, ("http_error", exc.description or "請求失敗"))
+        return error(status, code, message)
+
+    @app.errorhandler(Exception)
+    def unexpected(exc: Exception):
+        log.exception("處理 %s %s 時發生錯誤", request.method, request.path)
+        return error(500, "internal", "服務內部錯誤，詳情在服務紀錄裡")
+
+
+def send_file(
+    service: Service,
+    handle: BinaryIO,
+    name: str,
+    *,
+    mimetype: str = "application/octet-stream",
+    attachment: bool = True,
+    on_close: Callable[[], None] | None = None,
+) -> Response:
+    """把開著的檔案送出去：支援 Range 與 If-Range，一律 nosniff 與 Content-Security-Policy: sandbox。
+
+    下載中撐住不睡，伺服器關閉回應時結束。不用 call_on_close：direct_passthrough 的回應
+    會原樣交給伺服器，伺服器只呼叫內容本身的 close()，登記的函式不會被呼叫。
+    """
+    try:
+        st = os.fstat(handle.fileno())
+        # content_type 原樣寫進標頭；給 mimetype 的話 Werkzeug 會替 text/* 再補一次 charset。
+        response = Response(
+            wrap_file(request.environ, handle, DOWNLOAD_BUFFER), content_type=mimetype, direct_passthrough=True
+        )
+        response.content_length = st.st_size
+        response.last_modified = from_timestamp_ns(st.st_mtime_ns)
+        response.set_etag(etag_for(st))
+        response.headers.set(
+            "Content-Disposition", "attachment" if attachment else "inline", **disposition_options(name)
+        )
+        response.headers["Content-Security-Policy"] = "sandbox"
+        response.headers["X-Arthur-Mtime"] = iso_from_ns(st.st_mtime_ns)
+        response = response.make_conditional(request.environ, accept_ranges=True, complete_length=st.st_size)
+    except RequestedRangeNotSatisfiable:
+        handle.close()
+        rejected = error(416, "range_not_satisfiable", "要求的範圍超出檔案大小")
+        rejected.headers["Content-Range"] = f"bytes */{st.st_size}"
+        return rejected
+    except BaseException:
+        handle.close()
+        raise
+    service.activity.begin()
+    callbacks = [service.activity.end]
+    if on_close is not None:
+        callbacks.append(on_close)
+    response.response = ClosingIterator(response.response, callbacks)
+    return response

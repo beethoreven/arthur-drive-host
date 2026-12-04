@@ -1,0 +1,462 @@
+"""阿舍雲服務的規則：清醒時段、空間上限、權限與各種門檻。
+
+只放純計算，不碰磁碟、網路與 Windows API，可以單獨測試。會被服務、
+管理指令、阿舍雲管理共同參考的數字（例如空間上限的範圍）只寫在這裡
+一處，其他地方一律從這裡讀（阿舍雲管理向服務問範圍來畫設定畫面）。
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import os
+import re
+from collections.abc import Iterable, Sequence
+from urllib.parse import urlsplit
+
+# 跟 Windows 檔案總管顯示「GB」的算法相同（1024³），數字對照得起來。
+GB = 1024**3
+MB = 1024**2
+
+QUOTA_MIN_GB = 100
+QUOTA_MAX_GB = 1000
+QUOTA_DEFAULT_GB = 500
+
+# 硬碟本身剩下的空間低於這個值就拒絕上傳，免得把整顆硬碟塞滿。可以在阿舍雲管理裡改（見 SETTING_LIMITS）。
+MIN_FREE_DISK_GB = 20
+MIN_FREE_DISK_BYTES = MIN_FREE_DISK_GB * GB
+
+TRASH_RETENTION_DAYS = 30
+EVENT_RETENTION = dt.timedelta(days=90)
+
+# 別人（被分享的人）經過網頁上傳的單一檔案上限。你自己不受這個限制。
+OTHERS_FILE_LIMIT_MB = 1024
+
+# 阿舍雲管理裡可以調整的數字：(最小, 最大, 預設)。服務收到範圍外的值會拒絕。
+SETTING_LIMITS: dict[str, tuple[int, int, int]] = {
+    "quota_gb": (QUOTA_MIN_GB, QUOTA_MAX_GB, QUOTA_DEFAULT_GB),
+    "min_free_disk_gb": (1, 1000, MIN_FREE_DISK_GB),
+    "others_file_limit_mb": (1, 100 * 1024, OTHERS_FILE_LIMIT_MB),
+    "trash_retention_days": (1, 365, TRASH_RETENTION_DAYS),
+    # 預設的埠號刻意放在 Windows 隨機分配的範圍（49152–65535）之外：那個範圍裡的埠，
+    # 系統隨時會分給別的連線（包括服務自己的管理入口，它用 0 請系統挑），Hyper-V／WSL 也會整段保留，
+    # 開機後偶爾就綁不上。
+    "private_port": (1024, 65535, 47421),
+    "public_port": (1024, 65535, 47422),
+}
+SETTING_NAMES = {
+    "quota_gb": "空間上限（GB）",
+    "min_free_disk_gb": "硬碟至少要留的空間（GB）",
+    "others_file_limit_mb": "別人上傳的單檔上限（MB）",
+    "trash_retention_days": "垃圾桶保留天數",
+    "private_port": "私人入口的埠號",
+    "public_port": "公開入口的埠號",
+}
+
+# 有傳輸在進行就撐住不睡。傳完之後再撐 TRANSFER_LINGER：程式與網頁常常一個檔案接一個傳，
+# 中間的空檔也放手的話，每個檔案都會撐住、放手各一次（紀錄裡每個檔案多兩行）。
+# 一段連續的傳輸（中間的空檔都比 TRANSFER_LINGER 短）最多撐 TRANSFER_HOLD_MAX，
+# 免得一條卡住的連線、或一直有東西在傳，讓電腦永遠睡不著。
+TRANSFER_LINGER = dt.timedelta(seconds=60)
+TRANSFER_HOLD_MAX = dt.timedelta(hours=2)
+
+# hello 裡告訴用戶端接下來幾天的時段（換算成 UTC，用戶端不需要時區資料）。
+HELLO_SCHEDULE_DAYS = 14
+
+DEFAULT_SCHEDULE: tuple[dict[str, str], ...] = ({"start": "09:00", "end": "24:00"},)
+
+DEFAULT_PRIVATE_PORT = SETTING_LIMITS["private_port"][2]
+DEFAULT_PUBLIC_PORT = SETTING_LIMITS["public_port"][2]
+
+# ---------------------------------------------------------------- 公開入口（網頁）
+
+SESSION_IDLE_EXPIRY = dt.timedelta(days=90)
+"""登入憑證閒置這麼久沒用才過期；每用一次就重新起算。"""
+SESSION_TOUCH_INTERVAL = dt.timedelta(hours=1)
+"""「最後使用時間」最多每小時寫一次資料庫（過期是以 90 天計，一小時的誤差無關緊要）。"""
+TICKET_TTL = dt.timedelta(seconds=60)
+"""下載用的一次性票，發出後多久內有效。"""
+LINK_DEFAULT_DAYS = 30
+"""公開連結預設多久後到期。"""
+LINK_OPEN_TOUCH = dt.timedelta(minutes=1)
+"""公開連結的「最後被打開的時間」最多每分鐘寫一次。"""
+
+ANONYMOUS_PER_MINUTE = 120
+"""公開入口上，沒帶有效登入憑證或連結的請求，全部加起來每分鐘最多處理幾個（超過回 429）。"""
+LOGIN_PER_MINUTE = 20
+"""登入（要向 Google 驗證）全部加起來每分鐘最多幾次。"""
+REJECTION_EVENTS_PER_MINUTE = 30
+"""公開入口沒通過驗證而被拒絕的請求，每分鐘最多逐筆寫進活動紀錄幾筆；超過的只計數，併進下一筆。"""
+LOGIN_BODY_LIMIT = 16 * 1024
+
+# ---------------------------------------------------------------- 權限
+
+VIEWER, EDITOR, OWNER = "viewer", "editor", "owner"
+SHARE_ROLES = (VIEWER, EDITOR)
+ROLE_RANK = {VIEWER: 1, EDITOR: 2, OWNER: 3}
+ROLE_NAMES = {VIEWER: "檢視", EDITOR: "編輯", OWNER: "擁有者"}
+
+_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def higher_role(a: str | None, b: str | None) -> str | None:
+    """同一個人有好幾筆分享時取最高的。"""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return a if ROLE_RANK[a] >= ROLE_RANK[b] else b
+
+
+def role_allows(role: str | None, needed: str) -> bool:
+    return role is not None and ROLE_RANK[role] >= ROLE_RANK[needed]
+
+
+def validate_email(value: object) -> str:
+    """Google 帳號（Gmail）。一律存小寫：Google 的帳號不分大小寫。"""
+    if not isinstance(value, str) or not _EMAIL.match(value.strip()) or len(value.strip()) > 254:
+        raise ValueError(f"不像是 Google 帳號的電子郵件：{value!r}")
+    return value.strip().lower()
+
+
+def validate_role(value: object) -> str:
+    if value not in SHARE_ROLES:
+        raise ValueError(f"權限要是 viewer（檢視）或 editor（編輯）：{value!r}")
+    return str(value)
+
+
+def _web_parts(value: object, label: str):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label}不能是空的")
+    try:
+        parts = urlsplit(value.strip())
+        parts.port  # noqa: B018  埠號不是數字時在這裡丟 ValueError
+    except ValueError:
+        raise ValueError(f"{label}的格式不對：{value!r}") from None
+    local = parts.hostname in ("localhost", "127.0.0.1")
+    if parts.scheme not in ("https", "http") or not parts.hostname or (parts.scheme == "http" and not local):
+        raise ValueError(f"{label}要是 https://…（本機測試可以用 http://localhost）：{value!r}")
+    if parts.username or parts.password:
+        raise ValueError(f"{label}裡不能有帳號密碼：{value!r}")
+    return parts
+
+
+def origin_of(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.hostname}" + (f":{parts.port}" if parts.port else "")
+
+
+def validate_origin(value: object) -> str:
+    """網頁的來源（例如 https://name.github.io）。只接受 https；本機測試用的 localhost 例外。"""
+    parts = _web_parts(value, "網頁的來源")
+    if parts.path.strip("/") or parts.query or parts.fragment:
+        raise ValueError(f"網頁的來源只寫到網域（與埠號），後面不要接路徑：{value!r}")
+    return origin_of(str(value).strip())
+
+
+def validate_web_url(value: object) -> str:
+    """網頁的網址（例如 https://name.github.io/ 或 https://name.github.io/arthur-drive-web/）。
+
+    公開連結與分享的網址都從這裡組出來；它的來源也自動算進允許的網頁來源。
+    """
+    parts = _web_parts(value, "網頁的網址")
+    if parts.query or parts.fragment:
+        raise ValueError(f"網頁的網址後面不要接 ? 或 #：{value!r}")
+    path = parts.path or "/"
+    if not path.endswith("/") and not path.endswith(".html"):
+        path += "/"
+    return origin_of(str(value).strip()) + path
+
+
+def validate_setting_int(name: str, value: object) -> int:
+    """SETTING_LIMITS 裡的數字設定：整數、在範圍內。"""
+    low, high, _default = SETTING_LIMITS[name]
+    label = SETTING_NAMES[name]
+    if isinstance(value, bool):
+        raise ValueError(f"{label}要是整數：{value!r}")
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(f"{label}要是整數：{value!r}")
+        value = int(value)
+    try:
+        number = int(str(value).strip())
+    except ValueError:
+        raise ValueError(f"{label}要是整數：{value!r}") from None
+    if not low <= number <= high:
+        raise ValueError(f"{label}要在 {low} 到 {high} 之間：{number}")
+    return number
+
+
+# ---------------------------------------------------------------- 預覽
+
+# 只有這幾種類型可以在網頁上預覽，類型由這張表決定，不採用上傳者說的類型。
+# 不含 SVG 與 HTML：它們可以帶腳本。上限是網頁一次載入記憶體的大小。
+PREVIEW_TYPES: dict[str, tuple[str, str]] = {
+    ".png": ("image", "image/png"),
+    ".jpg": ("image", "image/jpeg"),
+    ".jpeg": ("image", "image/jpeg"),
+    ".gif": ("image", "image/gif"),
+    ".webp": ("image", "image/webp"),
+    ".bmp": ("image", "image/bmp"),
+    ".avif": ("image", "image/avif"),
+    ".txt": ("text", "text/plain; charset=utf-8"),
+    ".md": ("text", "text/plain; charset=utf-8"),
+    ".csv": ("text", "text/plain; charset=utf-8"),
+    ".log": ("text", "text/plain; charset=utf-8"),
+    ".json": ("text", "text/plain; charset=utf-8"),
+    ".pdf": ("pdf", "application/pdf"),
+    ".mp3": ("audio", "audio/mpeg"),
+    ".m4a": ("audio", "audio/mp4"),
+    ".wav": ("audio", "audio/wav"),
+    ".ogg": ("audio", "audio/ogg"),
+    ".flac": ("audio", "audio/flac"),
+    ".mp4": ("video", "video/mp4"),
+    ".webm": ("video", "video/webm"),
+}
+PREVIEW_LIMITS = {"image": 50 * MB, "text": 2 * MB, "pdf": 100 * MB, "audio": 100 * MB, "video": 200 * MB}
+
+
+def preview_type(name: str) -> tuple[str, str] | None:
+    """檔名 → (預覽的種類, Content-Type)；不能預覽的回 None。"""
+    return PREVIEW_TYPES.get(os.path.splitext(name)[1].lower())
+
+
+MINUTES_PER_DAY = 24 * 60
+
+_HHMM = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+# ---------------------------------------------------------------- 清醒時段
+
+
+@dataclasses.dataclass(frozen=True)
+class Window:
+    """每天重複的一段清醒時段，以本地時間的「從午夜起算的分鐘數」表示。
+
+    end 可以是 1440（24:00）；end 小於或等於 start 代表跨過午夜，
+    例如 22:00–02:00。
+    """
+
+    start: int
+    end: int
+
+    def to_dict(self) -> dict[str, str]:
+        return {"start": format_minutes(self.start), "end": format_minutes(self.end)}
+
+    def __str__(self) -> str:
+        return f"{format_minutes(self.start)}–{format_minutes(self.end)}"
+
+
+def format_minutes(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def parse_hhmm(text: str, *, allow_24: bool = False) -> int:
+    match = _HHMM.match(text.strip())
+    if not match:
+        raise ValueError(f"時間要寫成像 09:00 這樣：{text!r}")
+    hours, minutes = int(match.group(1)), int(match.group(2))
+    if minutes >= 60:
+        raise ValueError(f"分鐘要在 00 到 59 之間：{text!r}")
+    if allow_24 and hours == 24 and minutes == 0:
+        return MINUTES_PER_DAY
+    if hours >= 24:
+        raise ValueError(f"小時要在 00 到 23 之間（結束時間可以寫 24:00）：{text!r}")
+    return hours * 60 + minutes
+
+
+def parse_window(raw: dict[str, str] | str) -> Window:
+    """接受 {"start": "09:00", "end": "24:00"} 或 "09:00-24:00"。"""
+    if isinstance(raw, str):
+        parts = raw.replace("–", "-").split("-")
+        if len(parts) != 2:
+            raise ValueError(f"時段要寫成像 09:00-24:00 這樣：{raw!r}")
+        start_text, end_text = parts
+    else:
+        try:
+            start_text, end_text = raw["start"], raw["end"]
+        except (KeyError, TypeError):
+            raise ValueError(f"時段要有 start 與 end：{raw!r}") from None
+    if not isinstance(start_text, str) or not isinstance(end_text, str):
+        raise ValueError(f"時段要寫成像 09:00-24:00 這樣：{raw!r}")
+    start = parse_hhmm(start_text)
+    end = parse_hhmm(end_text, allow_24=True)
+    if start == end:
+        raise ValueError(f"時段的開始與結束不能相同：{raw!r}")
+    return Window(start, end)
+
+
+def parse_schedule(raw: Iterable[dict[str, str] | str]) -> tuple[Window, ...]:
+    return tuple(parse_window(item) for item in raw)
+
+
+def occurrences(
+    windows: Sequence[Window], since: dt.datetime, until: dt.datetime
+) -> list[tuple[dt.datetime, dt.datetime]]:
+    """跟 [since, until) 有交集的每一段實際時段（本地時間、naive）。
+
+    回傳的段落已排序，重疊或相接的段落會合併成一段；第一段可能從 since
+    之前就開始，最後一段可能延伸到 until 之後。
+    """
+    if since >= until or not windows:
+        return []
+    spans: list[tuple[dt.datetime, dt.datetime]] = []
+    # 從前一天開始算：前一天開始、跨過午夜的時段可能還沒結束。
+    day = since.date() - dt.timedelta(days=1)
+    while day <= until.date():
+        midnight = dt.datetime.combine(day, dt.time())
+        for window in windows:
+            start = midnight + dt.timedelta(minutes=window.start)
+            end_minutes = window.end if window.end > window.start else window.end + MINUTES_PER_DAY
+            end = midnight + dt.timedelta(minutes=end_minutes)
+            if end > since and start < until:
+                spans.append((start, end))
+        day += dt.timedelta(days=1)
+    return _merge(spans)
+
+
+def _merge(spans: Iterable[tuple[dt.datetime, dt.datetime]]) -> list[tuple[dt.datetime, dt.datetime]]:
+    merged: list[tuple[dt.datetime, dt.datetime]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def online_spans(
+    *,
+    now: dt.datetime,
+    windows: Sequence[Window],
+    days: int = HELLO_SCHEDULE_DAYS,
+    keep_awake_until: dt.datetime | None = None,
+    skip_until: dt.datetime | None = None,
+) -> list[tuple[dt.datetime, dt.datetime]]:
+    """接下來 days 天，host 預計醒著的時段（本地時間、naive），讓用戶端知道什麼時候來試。
+
+    跟 decide_awake 同一套規則：按了「現在可以睡了」，skip_until 以前開始的時段不算
+    （那些時段不會被叫醒）；「保持清醒到幾點」算成從現在到那個時間的一段。
+    有傳輸撐住的時間不算，那不是事先能承諾的。
+    """
+    spans = occurrences(windows, now, now + dt.timedelta(days=days))
+    if skip_until is not None and now < skip_until:
+        spans = [(start, end) for start, end in spans if start >= skip_until]
+    if keep_awake_until is not None and now < keep_awake_until:
+        spans = _merge([*spans, (now, keep_awake_until)])
+    return spans
+
+
+@dataclasses.dataclass(frozen=True)
+class AwakeDecision:
+    hold: bool
+    """要不要請 Windows 不要自動睡眠。"""
+    reasons: tuple[str, ...]
+    """撐住的原因："window"（在時段內）、"manual"（保持清醒到幾點）、"transfer"（有傳輸在進行或剛傳完）。"""
+    current_window: tuple[dt.datetime, dt.datetime] | None
+    """現在所在的時段；按了「現在可以睡了」也還是會列出。"""
+    next_wake: dt.datetime | None
+    """下一次要把電腦叫醒的時間，也就是下一個時段的開始。"""
+    reevaluate_at: dt.datetime | None
+    """下一次情況會改變的時間，到時要重新判斷。"""
+
+
+def decide_awake(
+    *,
+    now: dt.datetime,
+    windows: Sequence[Window],
+    keep_awake_until: dt.datetime | None = None,
+    skip_until: dt.datetime | None = None,
+    transfer_hold_until: dt.datetime | None = None,
+) -> AwakeDecision:
+    """依時段、手動設定與傳輸狀態，決定現在要不要撐住不睡。所有時間都是本地時間（naive）。
+
+    - skip_until：按了「現在可以睡了」，在這個時間以前不因為時段撐住。
+    - keep_awake_until：按了「保持清醒到幾點」。
+    - transfer_hold_until：因為傳輸最多撐到這個時間（見 awake.Activity）；不必因為傳輸撐住是 None。
+    """
+    spans = occurrences(windows, now - dt.timedelta(days=1), now + dt.timedelta(days=8))
+    current = next(((start, end) for start, end in spans if start <= now < end), None)
+    skipping = skip_until is not None and now < skip_until
+    manual = keep_awake_until is not None and now < keep_awake_until
+    transferring = transfer_hold_until is not None and now < transfer_hold_until
+
+    reasons: list[str] = []
+    if current is not None and not skipping:
+        reasons.append("window")
+    if manual:
+        reasons.append("manual")
+    if transferring:
+        reasons.append("transfer")
+
+    floor = skip_until if skipping else now
+    next_wake = next((start for start, _ in spans if start > now and start >= floor), None)
+
+    candidates = [
+        current[1] if current is not None else None,
+        next_wake,
+        keep_awake_until if manual else None,
+        skip_until if skipping else None,
+        transfer_hold_until if transferring else None,
+    ]
+    future = [moment for moment in candidates if moment is not None and moment > now]
+    return AwakeDecision(
+        hold=bool(reasons),
+        reasons=tuple(reasons),
+        current_window=current,
+        next_wake=next_wake,
+        reevaluate_at=min(future) if future else None,
+    )
+
+
+# ---------------------------------------------------------------- 空間上限
+
+
+@dataclasses.dataclass(frozen=True)
+class SpaceVerdict:
+    ok: bool
+    code: str | None = None
+    message: str | None = None
+
+
+def check_space(
+    *,
+    used: int,
+    reserved: int,
+    incoming: int,
+    quota: int,
+    disk_free: int,
+    min_free: int = MIN_FREE_DISK_BYTES,
+) -> SpaceVerdict:
+    """新寫入 incoming 位元組之前的檢查。
+
+    used 是雲端資料夾目前的用量（含垃圾桶），reserved 是其他正在上傳、
+    已經預留的量。用量本來就超過上限時（例如你直接用檔案總管放進大量
+    檔案），所有經過阿舍雲的上傳都會被拒絕，直到清出空間或調高上限。
+    """
+    if used + reserved + incoming > quota:
+        return SpaceVerdict(
+            False,
+            "quota_exceeded",
+            f"阿舍雲的空間已滿：已用 {format_bytes(used)}，上限 {format_bytes(quota)}，"
+            f"這個檔案 {format_bytes(incoming)}",
+        )
+    if disk_free - reserved - incoming < min_free:
+        return SpaceVerdict(
+            False,
+            "disk_full",
+            f"這台電腦的硬碟快滿了：剩 {format_bytes(disk_free)}，至少要留 {format_bytes(min_free)}",
+        )
+    return SpaceVerdict(True)
+
+
+def format_bytes(count: int) -> str:
+    if count < 1024:
+        return f"{count} bytes"
+    value = float(count)
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024
+        if value < 1024 or unit == "TB":
+            return f"{value:.1f} {unit}" if value < 100 else f"{value:.0f} {unit}"
+    raise AssertionError("unreachable")

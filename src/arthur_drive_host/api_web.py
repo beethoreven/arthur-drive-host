@@ -1,0 +1,473 @@
+"""公開入口：給網頁用的 API（/web/v1），經由 Tailscale Funnel 對網際網路開放。
+
+這個入口裡只有網頁需要的路由，程式的金鑰與管理入口的路由根本不在這裡。假設網址
+人人知道：
+- 不用登入就碰得到的只有 ping、登入、登入狀態，以及拿著公開連結或一次性下載票的請求。
+- 沒帶有效登入憑證或連結的請求，全部加起來有每分鐘的上限；被拒絕的寫進活動紀錄也有上限。
+  預檢（OPTIONS）與拿著有效下載票的請求不算在內：它們不碰資料庫，算進去的話，一次上傳幾百個檔案
+  （每個網址各一次預檢）、或有人一直亂送請求用光額度，已經登入的人每個動作都會卡住。
+- 上傳在讀任何內容之前就驗身分、驗權限、查空間，被拒絕時關掉連線，不先把整包收下來。
+- 只接受設定好的網頁來源（CORS）；不用 cookie；不信任任何轉送來的身分標頭。
+- 檔案回應一律 nosniff 與 Content-Security-Policy: sandbox。下載強制存檔；預覽只給
+  rules.PREVIEW_TYPES 裡的類型，類型由服務自己的對照表決定。
+- 下載用一次性的票（60 秒、只能用一次、綁定一個檔案），登入憑證不會出現在網址裡。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+from flask import Flask, Response, g, request
+
+from arthur_drive_host import __version__
+from arthur_drive_host.access import (
+    DELETE,
+    LINK_SPACE,
+    MANAGE,
+    OWNER_SPACE,
+    READ,
+    WRITE,
+    Grant,
+    NoAccess,
+    Principal,
+)
+from arthur_drive_host.api_common import error, install_common, read_json, send_file
+from arthur_drive_host.api_program import receive_upload
+from arthur_drive_host.auth_google import LoginRejected, LoginUnavailable
+from arthur_drive_host.awake import schedule_report
+from arthur_drive_host.core import rules
+from arthur_drive_host.core.paths import join_path, split_path
+from arthur_drive_host.limits import RateLimit, RejectionLog, Tickets
+from arthur_drive_host.storage import (
+    SHA256_PATTERN,
+    BadRequest,
+    Conflict,
+    Forbidden,
+    NotFound,
+    StorageError,
+    TooLarge,
+)
+
+if TYPE_CHECKING:
+    from arthur_drive_host.service import Service
+
+log = logging.getLogger(__name__)
+
+ALLOWED_HEADERS = "Authorization, Content-Type, X-Arthur-Link, X-Arthur-Sha256, X-Arthur-Overwrite"
+EXPOSED_HEADERS = "Retry-After, X-Arthur-Mtime"
+
+
+class Unauthorized(StorageError):
+    status, code = 401, "unauthorized"
+
+
+class LinkInvalid(StorageError):
+    status, code = 404, "link_invalid"
+
+
+class TicketInvalid(StorageError):
+    status, code = 404, "ticket_invalid"
+
+
+class RateLimited(StorageError):
+    status, code = 429, "rate_limited"
+
+
+class LoginNotReady(StorageError):
+    status, code = 503, "login_not_configured"
+
+
+class LoginFailed(StorageError):
+    status, code = 503, "login_unavailable"
+
+
+class PreviewUnsupported(StorageError):
+    status, code = 415, "preview_unsupported"
+
+
+def create_web_app(
+    service: Service,
+    *,
+    anonymous_per_minute: int = rules.ANONYMOUS_PER_MINUTE,
+    login_per_minute: int = rules.LOGIN_PER_MINUTE,
+    rejections_per_minute: int = rules.REJECTION_EVENTS_PER_MINUTE,
+) -> Flask:
+    app = Flask("arthur_drive_host.web")
+    install_common(app)
+    storage = service.require_storage()
+    access = service.require_access()
+    settings = service.settings
+    anonymous = RateLimit(anonymous_per_minute)
+    logins = RateLimit(login_per_minute)
+    rejections = RejectionLog(service.events, rejections_per_minute)
+    tickets = Tickets(rules.TICKET_TTL.total_seconds())
+
+    # ------------------------------------------------------------ 每個請求的前後
+
+    @app.before_request
+    def gate():
+        g.body_consumed = False
+        g.principal = None
+        g.problem = None
+        g.origins = settings.allowed_origins
+        origin = request.headers.get("Origin")
+        if origin is not None and origin not in g.origins:
+            rejections.record("anonymous", request.path[:300], reason="origin", origin=origin[:200])
+            return error(403, "origin_not_allowed", "這個網頁不能使用阿舍雲（網頁的來源沒有在阿舍雲管理裡登記）")
+        if request.method == "OPTIONS":
+            # 預檢不帶登入憑證，也不碰資料庫與磁碟：不算在沒登入的次數上限裡（見檔頭的說明）。
+            response = Response(status=204)
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE"
+            response.headers["Access-Control-Allow-Headers"] = ALLOWED_HEADERS
+            response.headers["Access-Control-Max-Age"] = "600"
+            return response
+        if not settings.public_enabled:
+            return error(503, "public_disabled", "阿舍雲的公開入口目前關閉中")
+        scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+        token = token.strip()
+        code = request.headers.get("X-Arthur-Link", "").strip()
+        if scheme.lower() == "bearer" and token:
+            session = service.sessions.authenticate(token)
+            if session is None:
+                g.problem = "session_invalid"
+            elif service.people.disabled(session.email):
+                g.problem = "account_disabled"
+            else:
+                g.principal = access.user_principal(session.email, session_id=session.id)
+                return None
+        elif code:
+            link = service.links.by_code(code)
+            if link is None:
+                g.problem = "link_invalid"
+            else:
+                g.principal = Principal("link", link=link)
+                return None
+        elif request.endpoint == "download" and tickets.valid(str((request.view_args or {}).get("code", ""))):
+            # 拿著有效下載票：票只發給登入的人與連結，數量也有上限，不算在沒登入的次數裡。
+            return None
+        if not anonymous.allow():
+            return error(429, "rate_limited", "請求太多，稍後再試", retry_after=anonymous.retry_after())
+        return None
+
+    @app.after_request
+    def cors(response: Response) -> Response:
+        origin = request.headers.get("Origin")
+        if origin is not None and origin in g.get("origins", ()):
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Expose-Headers"] = EXPOSED_HEADERS
+        response.headers["Vary"] = "Origin"
+        return response
+
+    def require_principal(*, sessions_only: bool = False) -> Principal:
+        principal: Principal | None = g.principal
+        if principal is not None and not (sessions_only and principal.kind == "link"):
+            return principal
+        problem = g.problem or "no_credentials"
+        rejections.record("anonymous", request.path[:300], reason=problem)
+        if problem == "link_invalid":
+            raise LinkInvalid("連結無效、已停用或已過期")
+        if problem == "account_disabled":
+            raise NoAccess("你的帳號已被停用")
+        if problem == "session_invalid":
+            raise Unauthorized("登入已失效，請重新登入")
+        raise Unauthorized("請先登入")
+
+    def authorize(principal: Principal, space: str, relative: tuple[str, ...], action: str) -> Grant:
+        try:
+            return access.authorize(principal, space, relative, action)
+        except (Forbidden, BadRequest) as exc:
+            # 有身分的請求被拒絕：每次都記（數量受限於登入的人與連結）。
+            service.events.record(
+                principal.actor, "rejected", f"{space}:{join_path(relative)}"[:300], reason=exc.code, attempted=action
+            )
+            raise
+
+    def schedule() -> dict[str, object]:
+        return schedule_report(settings, now=service.clock())
+
+    def space_name(principal: Principal, space: str) -> str:
+        if space == OWNER_SPACE:
+            return "我的雲端硬碟"
+        if principal.link is not None:
+            return principal.link.name
+        for item in access.spaces(principal):
+            if item["id"] == space:
+                return str(item["name"])
+        return ""
+
+    def describe(grant: Grant, principal: Principal, space: str) -> dict[str, object]:
+        target = storage.resolve(grant.segments)
+        name = grant.relative[-1] if grant.relative else space_name(principal, space)
+        if target.is_dir:
+            entries = storage.list_dir(target)
+            for entry in entries:
+                entry["preview"] = _preview_kind(str(entry["name"])) if entry["type"] == "file" else None
+            return {"type": "dir", "name": name, "path": join_path(grant.relative), "role": grant.role, "entries": entries}
+        entry = storage.describe(target)
+        entry.update(
+            name=name,
+            path=join_path(grant.relative),
+            role=grant.role,
+            preview=_preview_kind(target.segments[-1]) if target.segments else None,
+        )
+        return entry
+
+    # ------------------------------------------------------------ 不用登入
+
+    @app.get("/web/v1/ping")
+    def ping():
+        client_id = settings.google_client_id
+        return {
+            "service": "arthur-drive",
+            "version": __version__,
+            "google_client_id": client_id,
+            "login_ready": bool(client_id and settings.owner_email),
+        }
+
+    @app.post("/web/v1/auth/login")
+    def login():
+        if not logins.allow():
+            raise RateLimited("登入的次數太多，稍後再試", retry_after=logins.retry_after())
+        body = read_json(rules.LOGIN_BODY_LIMIT)
+        credential = body.get("credential")
+        client_id = settings.google_client_id
+        if not client_id or not settings.owner_email:
+            raise LoginNotReady("阿舍雲還沒設定 Google 登入")
+        if not isinstance(credential, str) or not credential:
+            raise BadRequest("要給 credential（Google 的登入憑證）")
+        try:
+            identity = service.google_verifier(credential, client_id)
+        except LoginRejected as exc:
+            rejections.record("anonymous", request.path, reason="bad_credential")
+            raise Unauthorized(str(exc)) from None
+        except LoginUnavailable as exc:
+            log.warning("登入時驗證不了 Google 的憑證：%s", exc)
+            raise LoginFailed("暫時連不到 Google 驗證登入，稍後再試", retry_after=30) from None
+        email = identity.email
+        actor = f"web:{email}"
+        if service.people.disabled(email):
+            service.events.record(actor, "rejected", None, reason="account_disabled", attempted="login")
+            raise NoAccess("你的帳號已被停用")
+        if not access.has_any_access(email):
+            service.events.record(actor, "rejected", None, reason="no_access", attempted="login")
+            raise NoAccess("這個 Google 帳號沒有被分享任何項目")
+        service.people.logged_in(email, identity.name)
+        client = request.headers.get("User-Agent")
+        session, token = service.sessions.create(email, client)
+        principal = access.user_principal(email, session_id=session.id)
+        service.events.record(actor, "login", None, client=(client or "")[:200] or None)
+        return {"token": token, "email": email, "name": identity.name, "role": principal.kind}
+
+    @app.get("/web/v1/auth/status")
+    def auth_status():
+        principal: Principal | None = g.principal
+        if principal is None or principal.kind == "link":
+            return {"logged_in": False}
+        return {"logged_in": True, "email": principal.email, "role": principal.kind}
+
+    @app.post("/web/v1/auth/logout")
+    def logout():
+        scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() == "bearer" and token.strip():
+            service.sessions.revoke_token(token.strip())
+        return {"ok": True}
+
+    # ------------------------------------------------------------ 身分與起點
+
+    @app.get("/web/v1/me")
+    def me():
+        principal = require_principal(sessions_only=True)
+        spaces = access.spaces(principal)
+        if not spaces:
+            raise NoAccess("你目前沒有可以看的項目（分享可能已被收回）")
+        return {"email": principal.email, "role": principal.kind, "spaces": spaces, "schedule": schedule()}
+
+    @app.get("/web/v1/link")
+    def link_info():
+        principal = require_principal()
+        link = principal.link
+        if link is None:
+            raise BadRequest("要帶公開連結的隨機碼")
+        service.links.opened(link)
+        service.events.record(principal.actor, "link_open", link.path)
+        return {
+            "space": LINK_SPACE,
+            "name": link.name,
+            "kind": link.kind,
+            "expires_at": link.expires_at,
+            "schedule": schedule(),
+        }
+
+    # ------------------------------------------------------------ 檔案
+
+    @app.get("/web/v1/spaces/<space>/entries", defaults={"subpath": ""})
+    @app.get("/web/v1/spaces/<space>/entries/<path:subpath>")
+    def entries(space: str, subpath: str):
+        principal = require_principal()
+        grant = authorize(principal, space, split_path(subpath), READ)
+        return describe(grant, principal, space)
+
+    @app.get("/web/v1/spaces/<space>/content", defaults={"subpath": ""})
+    @app.get("/web/v1/spaces/<space>/content/<path:subpath>")
+    def preview(space: str, subpath: str):
+        principal = require_principal()
+        grant = authorize(principal, space, split_path(subpath), READ)
+        target = storage.resolve(grant.segments)
+        name = target.segments[-1] if target.segments else ""
+        kind = rules.preview_type(name)
+        if kind is None:
+            raise PreviewUnsupported("這種檔案不能在網頁上預覽，請下載")
+        if not target.is_file:
+            raise Conflict("這是資料夾，不是檔案")
+        if target.size > rules.PREVIEW_LIMITS[kind[0]]:
+            raise TooLarge("檔案太大，不能在網頁上預覽，請下載")
+        handle = storage.open_read(target)
+        service.events.record(principal.actor, "preview", target.display, size=target.size)
+        return send_file(service, handle, name, mimetype=kind[1], attachment=False)
+
+    @app.post("/web/v1/spaces/<space>/tickets")
+    def ticket(space: str):
+        principal = require_principal()
+        body = read_json()
+        path = body.get("path", "")
+        if not isinstance(path, str):
+            raise BadRequest("path 要是字串")
+        grant = authorize(principal, space, split_path(path), READ)
+        if not storage.resolve(grant.segments).is_file:
+            raise Conflict("只能下載檔案")
+        try:
+            code = tickets.issue(
+                principal_kind=principal.kind,
+                email=principal.email,
+                link_id=principal.link.id if principal.link is not None else None,
+                space=space,
+                relative=grant.relative,
+            )
+        except OverflowError:
+            raise RateLimited("下載的請求太多，稍後再試", retry_after=60) from None
+        return {"url": f"/web/v1/download/{code}", "expires_in": int(rules.TICKET_TTL.total_seconds())}
+
+    @app.get("/web/v1/download/<code>")
+    def download(code: str):
+        ticket_info = tickets.redeem(code)
+        if ticket_info is None:
+            rejections.record("anonymous", "/web/v1/download", reason="ticket_invalid")
+            raise TicketInvalid("下載連結已失效（只能用一次、60 秒內有效），請回到網頁再按一次下載")
+        # 發票之後到現在，權限可能剛被收回：再走一次同一個關卡。
+        if ticket_info.principal_kind == "link":
+            try:
+                link = service.links.get(ticket_info.link_id or 0)
+            except NotFound:
+                link = None
+            if link is None or not link.usable(service.clock()):
+                raise LinkInvalid("連結已停用或已過期")
+            principal = Principal("link", link=link)
+        else:
+            email = ticket_info.email or ""
+            if service.people.disabled(email):
+                raise NoAccess("你的帳號已被停用")
+            principal = access.user_principal(email)
+        grant = authorize(principal, ticket_info.space, ticket_info.relative, READ)
+        target = storage.resolve(grant.segments)
+        handle = storage.open_read(target)
+        service.events.record(principal.actor, "download", target.display, size=target.size)
+        return send_file(service, handle, target.segments[-1])
+
+    def check_size_limit(principal: Principal, size: int) -> None:
+        if principal.kind != "owner" and size > settings.others_file_limit_bytes:
+            raise TooLarge(f"檔案太大：上限是 {rules.format_bytes(settings.others_file_limit_bytes)}")
+
+    @app.post("/web/v1/spaces/<space>/uploads")
+    def upload_check(space: str):
+        """上傳前先問：權限、大小、空間、位置都在送出任何內容之前回答，同名的檔案回 exists 讓網頁先問要不要覆蓋。
+
+        瀏覽器的上傳送到一半被拒絕時（服務不讀完內容就關掉連線），常常只看得到「連線中斷」，讀不到拒絕的原因；
+        先問過這裡，被拒絕的上傳就不會開始送。跟程式入口的 POST /api/v1/uploads 是同一個想法。
+        """
+        principal = require_principal()
+        body = read_json()
+        size = body.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise BadRequest("size 要是 0 以上的整數")
+        grant = authorize(principal, space, split_path(_text(body, "path", allow_empty=True)), WRITE)
+        check_size_limit(principal, size)
+        storage.precheck(grant.segments, size, None, make_parents=principal.kind == "owner")
+        return {"path": join_path(grant.relative), "exists": storage.resolve(grant.segments).is_file}
+
+    @app.put("/web/v1/spaces/<space>/content", defaults={"subpath": ""})
+    @app.put("/web/v1/spaces/<space>/content/<path:subpath>")
+    def upload(space: str, subpath: str):
+        principal = require_principal()
+        grant = authorize(principal, space, split_path(subpath), WRITE)
+        if request.content_length is None or "chunked" in request.headers.get("Transfer-Encoding", "").lower():
+            return error(411, "length_required", "上傳要帶 Content-Length")
+        size = request.content_length
+        check_size_limit(principal, size)
+        digest = request.headers.get("X-Arthur-Sha256", "").strip().lower() or None
+        if digest is not None and not SHA256_PATTERN.match(digest):
+            raise BadRequest("X-Arthur-Sha256 要是 64 個十六進位字元")
+        result = receive_upload(
+            service,
+            grant.segments,
+            size,
+            digest,
+            principal.actor,
+            make_parents=principal.kind == "owner",
+            overwrite=request.headers.get("X-Arthur-Overwrite") == "1",
+        )
+        status = 201 if result["state"] == "created" else 200
+        return {
+            "path": join_path(grant.relative),
+            "size": result["size"],
+            "mtime": result["mtime"],
+            "state": result["state"],
+        }, status
+
+    @app.delete("/web/v1/spaces/<space>/entries/<path:subpath>")
+    def delete(space: str, subpath: str):
+        principal = require_principal()
+        grant = authorize(principal, space, split_path(subpath), DELETE)
+        result = storage.delete(grant.segments, principal.actor)
+        return {"path": join_path(grant.relative), "kind": result["kind"], "size": result["size"], "trashed": True}
+
+    # ------------------------------------------------------------ 整理（只有擁有者）
+
+    @app.post("/web/v1/spaces/<space>/folders")
+    def mkdir(space: str):
+        principal = require_principal(sessions_only=True)
+        body = read_json()
+        grant = authorize(principal, space, split_path(_text(body, "path")), MANAGE)
+        result = storage.mkdir(grant.segments, principal.actor)
+        return {"path": join_path(grant.relative), "created": result["created"]}, 201 if result["created"] else 200
+
+    @app.post("/web/v1/spaces/<space>/rename")
+    def rename(space: str):
+        principal = require_principal(sessions_only=True)
+        body = read_json()
+        grant = authorize(principal, space, split_path(_text(body, "path")), MANAGE)
+        result = storage.rename(grant.segments, _text(body, "name"), principal.actor)
+        return {"path": result["path"]}
+
+    @app.post("/web/v1/spaces/<space>/move")
+    def move(space: str):
+        principal = require_principal(sessions_only=True)
+        body = read_json()
+        grant = authorize(principal, space, split_path(_text(body, "path")), MANAGE)
+        destination = authorize(principal, space, split_path(_text(body, "to", allow_empty=True)), MANAGE)
+        result = storage.move(grant.segments, destination.segments, principal.actor)
+        return {"path": result["path"]}
+
+    return app
+
+
+def _text(body: dict, name: str, *, allow_empty: bool = False) -> str:
+    value = body.get(name, "")
+    if not isinstance(value, str) or (not allow_empty and not value.strip("/")):
+        raise BadRequest(f"要給 {name}")
+    return value
+
+
+def _preview_kind(name: str) -> str | None:
+    kind = rules.preview_type(name)
+    return kind[0] if kind else None

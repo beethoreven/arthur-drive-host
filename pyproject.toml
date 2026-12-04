@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arthur-drive-host"
+version = "0.1.0"
+description = "阿舍雲服務：把這台電腦上的資料夾變成私人雲端硬碟"
+requires-python = ">=3.12"
+# 實際使用的版本鎖在 requirements.txt；這裡只寫下限。
+# Werkzeug 3.1.6 以前的 safe_join 在 Windows 上有已知的繞過方法。
+dependencies = [
+    "flask>=3.1.3",
+    "werkzeug>=3.1.6",
+    "cheroot>=11.1.2",
+    "google-auth>=2.63.2",
+]
+
+[project.scripts]
+arthur-drive-host = "arthur_drive_host.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,437 @@
+"""公開入口（/web/v1）：用 Flask 的測試用戶端直接呼叫，不開埠。Google 的驗證換成假的（見 conftest.FakeVerifier）。
+
+假設網址人人知道：沒登入、沒被授權、拿著停用的連結都碰不到檔案；收回權限下一個請求就生效。
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from arthur_drive_host.api_web import create_web_app
+from arthur_drive_host.auth_google import LoginUnavailable
+from arthur_drive_host.core import rules
+
+ORIGIN = "https://someone.github.io"
+OWNER = "me@example.com"
+FRIEND = "friend@gmail.com"
+
+
+@pytest.fixture
+def configured(service):
+    settings = service.settings
+    settings.owner_email = OWNER
+    settings.google_client_id = "123-abc.apps.googleusercontent.com"
+    settings.web_url = ORIGIN + "/"
+    settings.public_enabled = True
+    return service
+
+
+@pytest.fixture
+def web(configured):
+    return create_web_app(configured).test_client()
+
+
+@pytest.fixture
+def photos(data_dir):
+    (data_dir / "相片").mkdir()
+    (data_dir / "相片" / "a.jpg").write_bytes(b"jpeg-bytes")
+    return data_dir / "相片"
+
+
+def login(web, email):
+    reply = web.post("/web/v1/auth/login", json={"credential": f"good:{email}"})
+    assert reply.status_code == 200, reply.json
+    return {"Authorization": f"Bearer {reply.json['token']}"}
+
+
+def share(service, path, email=FRIEND, role="viewer"):
+    created = service.shares.create(tuple(path.split("/")), email, role, actor="test")
+    return f"s{created.id}"
+
+
+def download(web, space, path, headers):
+    ticket = web.post(f"/web/v1/spaces/{space}/tickets", json={"path": path}, headers=headers)
+    assert ticket.status_code == 200, ticket.json
+    return ticket.json["url"]
+
+
+def events(service, action, actor=None):
+    return service.events.query(action=action, actor=actor)
+
+
+# ---------------------------------------------------------------- 不用登入的部分與總開關
+
+
+def test_ping_tells_the_page_how_to_log_in(web):
+    reply = web.get("/web/v1/ping").json
+    assert reply["service"] == "arthur-drive" and reply["login_ready"] is True
+    assert reply["google_client_id"] == "123-abc.apps.googleusercontent.com"
+
+
+def test_public_switch_off_answers_every_request_the_same(web, configured):
+    configured.settings.public_enabled = False
+    reply = web.get("/web/v1/ping")
+    assert reply.status_code == 503 and reply.json["error"] == "public_disabled"
+    preflight = web.options("/web/v1/ping", headers={"Origin": ORIGIN})
+    assert preflight.status_code == 204, "預檢照常回應，網頁才讀得到「已關閉」"
+
+
+def test_only_registered_web_pages_can_read_responses(web, configured):
+    reply = web.get("/web/v1/ping", headers={"Origin": ORIGIN})
+    assert reply.headers["Access-Control-Allow-Origin"] == ORIGIN and "Origin" in reply.headers["Vary"]
+    assert "Retry-After" in reply.headers["Access-Control-Expose-Headers"]
+    evil = web.get("/web/v1/ping", headers={"Origin": "https://evil.example"})
+    assert evil.status_code == 403 and "Access-Control-Allow-Origin" not in evil.headers
+    configured.settings.web_origins = ["http://localhost:8000"]
+    local = web.get("/web/v1/ping", headers={"Origin": "http://localhost:8000"})
+    assert local.headers["Access-Control-Allow-Origin"] == "http://localhost:8000", "本機測試的來源另外登記"
+
+
+def test_preflight(web):
+    reply = web.options(
+        "/web/v1/spaces/drive/content/a.txt",
+        headers={"Origin": ORIGIN, "Access-Control-Request-Method": "PUT"},
+    )
+    assert reply.status_code == 204 and reply.headers["Access-Control-Allow-Origin"] == ORIGIN
+    allowed = reply.headers["Access-Control-Allow-Headers"]
+    assert "Authorization" in allowed and "X-Arthur-Link" in allowed and "X-Arthur-Overwrite" in allowed
+
+
+# ---------------------------------------------------------------- 登入
+
+
+def test_login_status_logout(web, configured, verifier):
+    headers = login(web, OWNER)
+    assert verifier.calls == [(f"good:{OWNER}", "123-abc.apps.googleusercontent.com")], "拿設定裡的用戶端 ID 驗證"
+    assert web.get("/web/v1/auth/status", headers=headers).json == {"logged_in": True, "email": OWNER, "role": "owner"}
+    me = web.get("/web/v1/me", headers=headers).json
+    assert [space["id"] for space in me["spaces"]] == ["drive"] and "schedule" in me
+    assert len(verifier.calls) == 1, "Google 的憑證只在登入時驗一次，之後用自己發的登入憑證"
+    [event] = events(configured, "login")
+    assert event["actor"] == f"web:{OWNER}"
+
+    assert web.post("/web/v1/auth/logout", headers=headers).json == {"ok": True}
+    assert web.get("/web/v1/auth/status", headers=headers).json == {"logged_in": False}
+    reply = web.get("/web/v1/me", headers=headers)
+    assert reply.status_code == 401 and "重新登入" in reply.json["message"]
+
+
+def test_login_rejections(web, configured):
+    reply = web.post("/web/v1/auth/login", json={"credential": "forged"})
+    assert reply.status_code == 401
+    reply = web.post("/web/v1/auth/login", json={"credential": "good:nobody@gmail.com"})
+    assert reply.status_code == 403 and reply.json["error"] == "no_access", "沒有被分享任何項目的帳號不發登入憑證"
+    assert configured.sessions.list("nobody@gmail.com") == []
+    assert events(configured, "rejected", actor="web:nobody@gmail.com")[0]["detail"]["reason"] == "no_access"
+    assert web.post("/web/v1/auth/login", json={}).status_code == 400
+    assert web.post("/web/v1/auth/login", data="not json").status_code == 400
+
+
+def test_login_when_google_is_not_reachable(web, configured):
+    def unavailable(credential, client_id):
+        raise LoginUnavailable("連不到")
+
+    configured.google_verifier = unavailable
+    reply = web.post("/web/v1/auth/login", json={"credential": f"good:{OWNER}"})
+    assert reply.status_code == 503 and reply.json["error"] == "login_unavailable" and reply.headers["Retry-After"]
+
+
+def test_login_before_it_is_set_up(web, configured):
+    configured.settings.google_client_id = None
+    reply = web.post("/web/v1/auth/login", json={"credential": f"good:{OWNER}"})
+    assert reply.status_code == 503 and reply.json["error"] == "login_not_configured"
+    assert web.get("/web/v1/ping").json["login_ready"] is False
+
+
+def test_disabled_account_cannot_log_in_or_keep_using_its_session(web, configured, photos):
+    share(configured, "相片")
+    headers = login(web, FRIEND)
+    configured.people.set_disabled(FRIEND, True)
+    reply = web.get("/web/v1/me", headers=headers)
+    assert reply.status_code == 403 and "停用" in reply.json["message"], "已經登入的裝置下一個請求就被拒絕"
+    assert web.post("/web/v1/auth/login", json={"credential": f"good:{FRIEND}"}).status_code == 403
+
+
+def test_garbage_session_token(web):
+    reply = web.get("/web/v1/me", headers={"Authorization": "Bearer ads_not-a-real-token"})
+    assert reply.status_code == 401 and reply.json["error"] == "unauthorized"
+
+
+# ---------------------------------------------------------------- 次數上限
+
+
+def test_anonymous_requests_share_one_rate_limit(configured):
+    web = create_web_app(configured, anonymous_per_minute=3).test_client()
+    headers = login(web, OWNER)  # 登入本身也是沒帶憑證的請求
+    assert web.get("/web/v1/ping").status_code == 200
+    assert web.get("/web/v1/ping").status_code == 200
+    reply = web.get("/web/v1/ping")
+    assert reply.status_code == 429 and int(reply.headers["Retry-After"]) >= 1
+    assert web.get("/web/v1/me", headers=headers).status_code == 200, "帶有效登入憑證的請求不算在內"
+
+
+def test_preflights_do_not_use_up_the_anonymous_limit(configured):
+    web = create_web_app(configured, anonymous_per_minute=2).test_client()
+    for index in range(20):
+        reply = web.options(f"/web/v1/spaces/drive/content/{index}.txt", headers={"Origin": ORIGIN})
+        assert reply.status_code == 204, "一次上傳很多檔案時，每個網址各一次預檢，不能被擋"
+    assert web.get("/web/v1/ping").status_code == 200, "預檢沒有用掉額度"
+
+
+def test_downloads_with_a_valid_ticket_do_not_use_up_the_anonymous_limit(configured, photos):
+    web = create_web_app(configured, anonymous_per_minute=1).test_client()
+    headers = login(web, OWNER)  # 用掉唯一的額度
+    urls = [download(web, "drive", "相片/a.jpg", headers) for _ in range(3)]
+    assert web.get("/web/v1/ping").status_code == 429, "額度已經用完"
+    for url in urls:
+        assert web.get(url).status_code == 200, "拿著有效下載票的請求照常下載"
+    assert web.get(urls[0]).status_code == 429, "用過的票不再放行，回到沒登入的請求"
+
+
+def test_logins_have_their_own_rate_limit(configured):
+    web = create_web_app(configured, login_per_minute=2).test_client()
+    login(web, OWNER)
+    login(web, OWNER)
+    reply = web.post("/web/v1/auth/login", json={"credential": f"good:{OWNER}"})
+    assert reply.status_code == 429 and reply.json["error"] == "rate_limited"
+
+
+def test_rejections_written_to_the_log_are_capped(configured):
+    web = create_web_app(configured, rejections_per_minute=3).test_client()
+    for _ in range(8):
+        assert web.get("/web/v1/me").status_code == 401
+    assert len(events(configured, "rejected", actor="anonymous")) == 3, "不能靠亂送請求讓這台一直寫磁碟"
+
+
+# ---------------------------------------------------------------- 擁有者
+
+
+def test_owner_browses_uploads_downloads_and_deletes(web, configured, photos, data_dir):
+    headers = login(web, OWNER)
+    root = web.get("/web/v1/spaces/drive/entries", headers=headers).json
+    assert root["name"] == "我的雲端硬碟" and root["role"] == "owner"
+    assert [entry["name"] for entry in root["entries"]] == ["相片"]
+    inside = web.get("/web/v1/spaces/drive/entries/相片", headers=headers).json
+    assert inside["entries"][0]["name"] == "a.jpg" and inside["entries"][0]["preview"] == "image"
+
+    reply = web.put("/web/v1/spaces/drive/content/新/b.txt", data=b"hello", headers=headers)
+    assert reply.status_code == 201 and (data_dir / "新" / "b.txt").read_bytes() == b"hello", "擁有者可以順便建資料夾"
+    again = web.put("/web/v1/spaces/drive/content/新/b.txt", data=b"again", headers=headers)
+    assert again.status_code == 409 and again.json["error"] == "exists", "沒說要覆蓋就先問"
+    over = {**headers, "X-Arthur-Overwrite": "1"}
+    assert web.put("/web/v1/spaces/drive/content/新/b.txt", data=b"again", headers=over).status_code == 200
+
+    url = download(web, "drive", "新/b.txt", headers)
+    file = web.get(url, buffered=True)
+    assert file.status_code == 200 and file.data == b"again"
+    assert file.headers["Content-Disposition"].startswith("attachment")
+    assert web.get(url, buffered=True).json["error"] == "ticket_invalid", "下載票只能用一次"
+    assert configured.events.query(action="download")[0]["actor"] == f"web:{OWNER}"
+
+    deleted = web.delete("/web/v1/spaces/drive/entries/新/b.txt", headers=headers)
+    assert deleted.status_code == 200 and deleted.json["trashed"] is True
+    assert not (data_dir / "新" / "b.txt").exists()
+    assert web.get("/web/v1/spaces/drive/entries/新/b.txt", headers=headers).status_code == 404
+
+
+def test_owner_organizes(web, photos, data_dir):
+    headers = login(web, OWNER)
+    def post(action, **body):
+        return web.post(f"/web/v1/spaces/drive/{action}", json=body, headers=headers).status_code
+
+    assert post("folders", path="整理") == 201
+    assert post("rename", path="整理", name="整理好") == 200
+    assert post("move", path="相片", to="整理好") == 200
+    assert (data_dir / "整理好" / "相片" / "a.jpg").is_file()
+    assert post("move", path="整理好/相片", to="") == 200
+    assert (data_dir / "相片" / "a.jpg").is_file(), "to 是空的代表搬到最上層"
+    assert web.post("/web/v1/spaces/drive/rename", json={"path": "", "name": "x"}, headers=headers).status_code == 400
+
+
+def test_previews(web, photos, data_dir, monkeypatch):
+    headers = login(web, OWNER)
+    (data_dir / "note.txt").write_text("你好", encoding="utf-8")
+    (data_dir / "page.html").write_text("<script>alert(1)</script>", encoding="utf-8")
+    (data_dir / "folder.png").mkdir()
+    image = web.get("/web/v1/spaces/drive/content/相片/a.jpg", headers=headers, buffered=True)
+    assert image.status_code == 200 and image.mimetype == "image/jpeg" and image.data == b"jpeg-bytes"
+    assert image.headers["Content-Disposition"].startswith("inline")
+    assert image.headers["Content-Security-Policy"] == "sandbox" and image.headers["X-Content-Type-Options"] == "nosniff"
+    text = web.get("/web/v1/spaces/drive/content/note.txt", headers=headers, buffered=True)
+    assert text.headers["Content-Type"] == "text/plain; charset=utf-8" and text.data.decode("utf-8") == "你好"
+    html = web.get("/web/v1/spaces/drive/content/page.html", headers=headers)
+    assert html.status_code == 415, "HTML 可以帶腳本，不在網頁上預覽"
+    assert web.get("/web/v1/spaces/drive/content/folder.png", headers=headers).status_code == 409
+    monkeypatch.setitem(rules.PREVIEW_LIMITS, "image", 3)
+    assert web.get("/web/v1/spaces/drive/content/相片/a.jpg", headers=headers).status_code == 413
+
+
+def test_uploaded_html_is_only_ever_downloaded(web, data_dir):
+    headers = login(web, OWNER)
+    web.put("/web/v1/spaces/drive/content/evil.html", data=b"<script>alert(1)</script>", headers=headers)
+    file = web.get(download(web, "drive", "evil.html", headers), buffered=True)
+    assert file.mimetype == "application/octet-stream", "類型不採用副檔名或上傳者說的"
+    assert file.headers["Content-Disposition"].startswith("attachment")
+    assert file.headers["Content-Security-Policy"] == "sandbox" and file.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_tickets_are_only_for_files(web, photos):
+    headers = login(web, OWNER)
+    reply = web.post("/web/v1/spaces/drive/tickets", json={"path": "相片"}, headers=headers)
+    assert reply.status_code == 409
+
+
+def test_upload_without_login_is_refused_before_the_body_is_read(web, data_dir):
+    reply = web.put("/web/v1/spaces/drive/content/x.bin", data=b"x" * 100_000)
+    assert reply.status_code == 401 and reply.headers["Connection"] == "close", "沒讀內容就回應：關掉連線"
+    assert not (data_dir / "x.bin").exists()
+
+
+# ---------------------------------------------------------------- 被分享的人
+
+
+def test_viewer_sees_only_the_share(web, configured, photos, data_dir):
+    (data_dir / "私人").mkdir()
+    space = share(configured, "相片")
+    headers = login(web, FRIEND)
+    me = web.get("/web/v1/me", headers=headers).json
+    assert me["role"] == "user"
+    assert me["spaces"] == [{"id": space, "name": "相片", "kind": "dir", "role": "viewer"}], "只給名稱，不給上層路徑"
+    listing = web.get(f"/web/v1/spaces/{space}/entries", headers=headers).json
+    assert listing["name"] == "相片" and [entry["name"] for entry in listing["entries"]] == ["a.jpg"]
+    assert web.get(f"/web/v1/spaces/{space}/content/a.jpg", headers=headers, buffered=True).status_code == 200
+    file = web.get(download(web, space, "a.jpg", headers), buffered=True)
+    assert file.data == b"jpeg-bytes"
+
+    assert web.get("/web/v1/spaces/drive/entries", headers=headers).status_code == 403, "整個雲端硬碟"
+    assert web.get(f"/web/v1/spaces/{space}/entries/../私人", headers=headers).status_code == 400, "寫不出範圍外的路徑"
+    put = web.put(f"/web/v1/spaces/{space}/content/new.txt", data=b"hi", headers=headers)
+    assert put.status_code == 403 and "檢視" in put.json["message"]
+    assert web.delete(f"/web/v1/spaces/{space}/entries/a.jpg", headers=headers).status_code == 403
+    assert (data_dir / "相片" / "a.jpg").exists()
+    attempts = {event["detail"]["attempted"] for event in events(configured, "rejected", actor=f"web:{FRIEND}")}
+    assert attempts == {"read", "write", "delete"}, "有身分的請求被拒絕，每次都記"
+
+
+def test_cannot_use_someone_elses_share(web, configured, photos):
+    share(configured, "相片")
+    others = share(configured, "相片", email="other@gmail.com")
+    headers = login(web, FRIEND)
+    assert web.get(f"/web/v1/spaces/{others}/entries", headers=headers).status_code == 403
+    assert web.get("/web/v1/spaces/s999/entries", headers=headers).status_code == 403
+    assert web.get("/web/v1/spaces/sabc/entries", headers=headers).status_code == 403
+
+
+def test_editor_uploads_overwrites_and_deletes_but_cannot_organize(web, configured, photos, data_dir):
+    space = share(configured, "相片", role="editor")
+    headers = login(web, FRIEND)
+    assert web.put(f"/web/v1/spaces/{space}/content/new.txt", data=b"hi", headers=headers).status_code == 201
+    nested = web.put(f"/web/v1/spaces/{space}/content/sub/new.txt", data=b"hi", headers=headers)
+    assert nested.status_code == 404, "被分享的人不能建資料夾，上傳也不會順便建"
+    assert web.put(f"/web/v1/spaces/{space}/content/a.jpg", data=b"new", headers=headers).status_code == 409
+    over = {**headers, "X-Arthur-Overwrite": "1"}
+    assert web.put(f"/web/v1/spaces/{space}/content/a.jpg", data=b"new", headers=over).status_code == 200
+    assert configured.storage.trash_list()[0]["original_path"] == "相片/a.jpg", "被蓋掉的舊檔進垃圾桶"
+    assert web.delete(f"/web/v1/spaces/{space}/entries/new.txt", headers=headers).status_code == 200
+    assert web.post(f"/web/v1/spaces/{space}/folders", json={"path": "x"}, headers=headers).status_code == 403
+    assert web.post(f"/web/v1/spaces/{space}/rename", json={"path": "a.jpg", "name": "b.jpg"}, headers=headers).status_code == 403
+    configured.settings.set_int("others_file_limit_mb", 1)
+    big = web.put(f"/web/v1/spaces/{space}/content/big.bin", data=b"x" * (rules.MB + 1), headers=headers)
+    assert big.status_code == 413 and not (data_dir / "相片" / "big.bin").exists()
+
+
+def test_upload_check_answers_every_refusal_before_any_bytes_are_sent(web, configured, photos, data_dir):
+    space = share(configured, "相片", role="editor")
+    headers = login(web, FRIEND)
+
+    def check(path, size=2, as_=headers, where=space):
+        return web.post(f"/web/v1/spaces/{where}/uploads", json={"path": path, "size": size}, headers=as_)
+
+    fresh = check("new.txt")
+    assert fresh.status_code == 200 and fresh.json == {"path": "new.txt", "exists": False}
+    assert check("a.jpg").json["exists"] is True, "同名的檔案不算拒絕：網頁先問要不要覆蓋"
+    assert check("sub/new.txt").status_code == 404, "被分享的人不能建資料夾"
+    configured.settings.set_int("others_file_limit_mb", 1)
+    assert check("big.bin", size=rules.MB + 1).status_code == 413
+    configured.settings.quota_gb = 100
+    configured.settings.add_usage(100 * rules.GB)
+    full = check("new.txt")
+    assert full.status_code == 507 and full.json["error"] == "quota_exceeded"
+    owner = login(web, OWNER)
+    assert check("x/y/new.txt", as_=owner, where="drive").status_code == 507, "擁有者的上傳會順便建資料夾，所以只差空間"
+    configured.settings.add_usage(-100 * rules.GB)
+    assert check("x/y/new.txt", as_=owner, where="drive").status_code == 200
+    viewer = share(configured, "相片", email="viewer@gmail.com")
+    assert check("new.txt", as_=login(web, "viewer@gmail.com"), where=viewer).status_code == 403
+    link = configured.links.create(("相片",), expires_at=None, actor="test")
+    assert check("new.txt", as_={"X-Arthur-Link": link.code}, where="link").status_code == 403
+    assert not list((data_dir / ".arthur-drive" / "tmp").iterdir()), "只是問問，不會開暫存檔"
+    assert not (data_dir / "x").exists() and not (data_dir / "相片" / "new.txt").exists()
+
+
+def test_highest_role_wins_when_shares_overlap(web, configured, photos):
+    space = share(configured, "相片", role="viewer")
+    share(configured, "相片/a.jpg", role="editor")
+    headers = login(web, FRIEND)
+    over = {**headers, "X-Arthur-Overwrite": "1"}
+    assert web.put(f"/web/v1/spaces/{space}/content/a.jpg", data=b"new", headers=over).status_code == 200
+    assert web.put(f"/web/v1/spaces/{space}/content/other.txt", data=b"x", headers=headers).status_code == 403
+
+
+def test_single_file_share(web, configured, photos):
+    space = share(configured, "相片/a.jpg")
+    headers = login(web, FRIEND)
+    entry = web.get(f"/web/v1/spaces/{space}/entries", headers=headers).json
+    assert entry["type"] == "file" and entry["name"] == "a.jpg" and entry["preview"] == "image"
+    assert web.get(f"/web/v1/spaces/{space}/entries/x", headers=headers).status_code == 403
+    file = web.get(download(web, space, "", headers), buffered=True)
+    assert file.data == b"jpeg-bytes"
+    assert web.delete(f"/web/v1/spaces/{space}/entries/x", headers=headers).status_code == 403
+
+
+def test_revoking_a_share_takes_effect_on_the_next_request(web, configured, photos):
+    space = share(configured, "相片")
+    headers = login(web, FRIEND)
+    url = download(web, space, "a.jpg", headers)
+    [created] = configured.shares.list()
+    configured.shares.remove(created.id, actor="test")
+    assert web.get(f"/web/v1/spaces/{space}/entries", headers=headers).status_code == 403
+    assert web.get(url, buffered=True).status_code == 403, "發票之後才收回的，換票時再查一次"
+    reply = web.get("/web/v1/me", headers=headers)
+    assert reply.status_code == 403 and "沒有可以看的項目" in reply.json["message"]
+
+
+# ---------------------------------------------------------------- 公開連結
+
+
+def test_public_link_reads_but_never_writes(web, configured, photos):
+    link = configured.links.create(("相片",), expires_at=None, actor="test")
+    headers = {"X-Arthur-Link": link.code}
+    info = web.get("/web/v1/link", headers=headers).json
+    assert info == {**info, "space": "link", "name": "相片", "kind": "dir", "expires_at": None}
+    assert configured.links.get(link.id).last_opened_at is not None
+    assert events(configured, "link_open")[0]["actor"] == f"link:{link.id}"
+    listing = web.get("/web/v1/spaces/link/entries", headers=headers).json
+    assert [entry["name"] for entry in listing["entries"]] == ["a.jpg"]
+    assert web.get(download(web, "link", "a.jpg", headers), buffered=True).data == b"jpeg-bytes"
+
+    assert web.put("/web/v1/spaces/link/content/x.txt", data=b"x", headers=headers).status_code == 403
+    assert web.delete("/web/v1/spaces/link/entries/a.jpg", headers=headers).status_code == 403
+    assert web.post("/web/v1/spaces/link/folders", json={"path": "x"}, headers=headers).status_code == 401
+    assert web.get("/web/v1/me", headers=headers).status_code == 401
+    assert web.get("/web/v1/spaces/drive/entries", headers=headers).status_code == 403
+    assert web.get("/web/v1/auth/status", headers=headers).json == {"logged_in": False}
+
+
+def test_disabled_expired_and_guessed_links(web, configured, clock, photos):
+    link = configured.links.create(("相片",), expires_at=clock() + rules.TICKET_TTL * 60, actor="test")
+    headers = {"X-Arthur-Link": link.code}
+    url = download(web, "link", "a.jpg", headers)
+    configured.links.set_enabled(link.id, False, actor="test")
+    assert web.get("/web/v1/link", headers=headers).json["error"] == "link_invalid"
+    assert web.get(url, buffered=True).json["error"] == "link_invalid", "發票之後才停用的，換票時再查一次"
+    configured.links.set_enabled(link.id, True, actor="test")
+    assert web.get("/web/v1/link", headers=headers).status_code == 200
+    clock.advance(hours=2)
+    assert web.get("/web/v1/link", headers=headers).json["error"] == "link_invalid", "到期了"
+    assert web.get("/web/v1/link", headers={"X-Arthur-Link": "guess"}).json["error"] == "link_invalid"

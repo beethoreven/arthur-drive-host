@@ -1,0 +1,283 @@
+"""服務的資料庫（SQLite）：設定、程式的金鑰、垃圾桶、檔案檢查碼的快取、活動紀錄，
+以及網頁用的人員、分享、公開連結、登入憑證。
+
+平常只有服務自己開這個資料庫（管理工作都經過服務的管理入口）。WAL 模式讓
+服務裡同時進行的讀寫互不阻擋，寫入時用 BEGIN IMMEDIATE 先拿到寫入鎖，忙碌時
+最多等 10 秒；服務沒在執行時的 setup 與唯讀的 status 也會直接開它。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import json
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Iterator
+
+from arthur_drive_host.timeutil import to_iso, utcnow
+
+SCHEMA_VERSION = 3
+"""1：第一階段。2：加上人員、分享、公開連結、登入憑證（只新增資料表，舊的資料庫直接升級）。
+3：程式加上「允許從網際網路連」（apps.public_at，舊的資料庫補欄位，預設不允許）。"""
+
+LOCK_TIMEOUT = 10.0
+"""等別的連線（同一個行程的其他執行緒、或另一個行程）放開資料庫最多等幾秒。"""
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS counters(
+    name TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS apps(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    root TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    key_hint TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    disabled_at TEXT,
+    last_seen_at TEXT,
+    last_client TEXT,
+    public_at TEXT
+);
+CREATE TABLE IF NOT EXISTS trash(
+    id TEXT PRIMARY KEY,
+    original_path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    deleted_at TEXT NOT NULL,
+    deleted_by TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hashes(
+    path_key TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    sha256 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events(
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    path TEXT,
+    detail TEXT
+);
+CREATE INDEX IF NOT EXISTS events_at ON events(at);
+CREATE TABLE IF NOT EXISTS people(
+    email TEXT PRIMARY KEY,
+    name TEXT,
+    created_at TEXT NOT NULL,
+    disabled_at TEXT,
+    last_login_at TEXT
+);
+CREATE TABLE IF NOT EXISTS shares(
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL,
+    path_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    role TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    disabled_at TEXT,
+    disabled_reason TEXT,
+    UNIQUE(path_key, email)
+);
+CREATE INDEX IF NOT EXISTS shares_email ON shares(email);
+CREATE TABLE IF NOT EXISTS links(
+    id INTEGER PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    path TEXT NOT NULL,
+    path_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    disabled_at TEXT,
+    disabled_reason TEXT,
+    last_opened_at TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions(
+    id INTEGER PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL,
+    client TEXT
+);
+CREATE INDEX IF NOT EXISTS sessions_email ON sessions(email);
+"""
+
+
+def _enable_wal(conn: sqlite3.Connection, timeout: float) -> None:
+    """把資料庫切成 WAL。
+
+    新的資料庫檔案被好幾個行程同時第一次打開時（例如服務與管理指令一起啟動），切換 WAL 的那一步拿不到鎖會
+    直接回「database is locked」，不會照連線設定的時間等（實測：6 個行程同時打開，120 次裡失敗 23 次，
+    其中一部分就是這一步）。所以這一步自己重試，最多等 timeout 秒。
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+class Database:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._all: dict[int, tuple[threading.Thread, sqlite3.Connection]] = {}
+        try:
+            self._migrate()
+        except BaseException:
+            self.close()
+            raise
+
+    def connection(self) -> sqlite3.Connection:
+        """每個執行緒各用一條連線（同一條連線不在執行緒之間共用）。
+
+        另外記下每一條連線，結束時 close() 才關得乾淨；執行緒結束後留下的
+        連線，在下一次有新連線時順便關掉。
+        """
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.path, timeout=LOCK_TIMEOUT, isolation_level=None, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
+                _enable_wal(conn, LOCK_TIMEOUT)
+                conn.execute("PRAGMA synchronous=FULL")
+            except BaseException:
+                conn.close()
+                raise
+            self._local.conn = conn
+            with self._lock:
+                for ident, (thread, old) in list(self._all.items()):
+                    if not thread.is_alive():
+                        old.close()
+                        del self._all[ident]
+                self._all[threading.get_ident()] = (threading.current_thread(), conn)
+        return conn
+
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        conn = self.connection()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            # 磁碟滿、讀寫錯誤這類失敗，SQLite 可能已經自己把整個交易退回；這時再下 ROLLBACK 會丟出
+            # 另一個錯誤，把真正的原因蓋掉。COMMIT 本身失敗時交易還開著，要退回，這條連線才能再用。
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    def close(self) -> None:
+        """關掉所有執行緒的連線。只在其他執行緒都停下來之後呼叫（服務結束、測試收尾）。"""
+        with self._lock:
+            for _thread, conn in self._all.values():
+                conn.close()
+            self._all.clear()
+            self._local = threading.local()
+
+    def upgrade(self) -> None:
+        """把資料庫升級到目前的版本（例如還原了舊版留下的備份之後）。"""
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """建表、核對版本。整段在同一個寫入交易裡：好幾個行程同時第一次打開新的資料庫時，一次只有一個在建，
+        其他的等它建完（先查再寫入版本號那一步，不這樣做會兩個行程都寫入而撞在一起）。"""
+        with self.transaction() as conn:
+            for statement in _SCHEMA.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),)
+            )
+            row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+            if int(row["value"]) > SCHEMA_VERSION:
+                raise RuntimeError("這個資料庫是由較新版本的阿舍雲建立的，請更新阿舍雲服務")
+            if int(row["value"]) < SCHEMA_VERSION:
+                # 舊版的資料庫：新的資料表上面已經建好了；舊的資料表補上新的欄位，再記下目前的版本。
+                columns = {column["name"] for column in conn.execute("PRAGMA table_info(apps)")}
+                if "public_at" not in columns:
+                    conn.execute("ALTER TABLE apps ADD COLUMN public_at TEXT")
+                conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),))
+
+
+class Events:
+    """活動紀錄：誰在什麼時候對哪個位置做了什麼。阿舍雲管理的「紀錄」頁讀這裡。"""
+
+    def __init__(self, db: Database, *, clock: Callable[[], dt.datetime] = utcnow) -> None:
+        self.db = db
+        self._clock = clock
+
+    def record(self, actor: str, action: str, path: str | None = None, **detail: object) -> None:
+        self.db.connection().execute(
+            "INSERT INTO events(at, actor, action, path, detail) VALUES(?, ?, ?, ?, ?)",
+            (
+                to_iso(self._clock()),
+                actor,
+                action,
+                path,
+                json.dumps(detail, ensure_ascii=False) if detail else None,
+            ),
+        )
+
+    def recent(self, limit: int = 50) -> list[dict[str, object]]:
+        return self.query(limit=limit)
+
+    def query(
+        self,
+        *,
+        limit: int = 50,
+        before_id: int | None = None,
+        actor: str | None = None,
+        action: str | None = None,
+        text: str | None = None,
+    ) -> list[dict[str, object]]:
+        """由新到舊。before_id 用來往前翻頁；actor、action 完全相符；text 比對位置與細節。"""
+        clauses, params = [], []
+        if before_id is not None:
+            clauses.append("id < ?")
+            params.append(before_id)
+        if actor:
+            clauses.append("actor = ?")
+            params.append(actor)
+        if action:
+            clauses.append("action = ?")
+            params.append(action)
+        if text:
+            clauses.append("(path LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')")
+            pattern = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            params.extend([pattern, pattern])
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        rows = self.db.connection().execute(
+            f"SELECT id, at, actor, action, path, detail FROM events {where}ORDER BY id DESC LIMIT ?",
+            (*params, max(1, min(int(limit), 1000))),
+        )
+        return [
+            {**dict(row), "detail": json.loads(row["detail"]) if row["detail"] else {}}
+            for row in rows
+        ]
+
+    def purge_before(self, cutoff_iso: str) -> int:
+        cursor = self.db.connection().execute("DELETE FROM events WHERE at < ?", (cutoff_iso,))
+        return cursor.rowcount

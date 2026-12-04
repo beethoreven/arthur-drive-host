@@ -1,0 +1,1032 @@
+"""檔案的存放：上傳、下載、刪除、建資料夾、改名、移動、垃圾桶與用量。
+
+「資料夾就是雲端」：服務每次都直接讀磁碟，沒有另外的索引；你用檔案總管
+放進去、改名、搬動、刪除，阿舍雲上立刻就是那個樣子。
+
+經過阿舍雲的寫入有三個保證：
+- 正式位置只會出現完整的檔案。上傳先寫進 .arthur-drive\\tmp，核對大小與
+  SHA-256 之後才原子改名過去。
+- 覆蓋與刪除先進垃圾桶（.arthur-drive\\trash\\<編號>\\<原本的名稱>），保留
+  30 天（可以在阿舍雲管理裡改）。直接用檔案總管刪的走 Windows 的資源回收筒，
+  不經過這裡。
+- 空間上限在讀取上傳內容之前就檢查。用量包含垃圾桶；直接用檔案總管放
+  進來的檔案不擋（也擋不住），超過上限只會讓之後經過阿舍雲的上傳被拒絕。
+
+經過阿舍雲的改名、移動、刪除、救回會通知 listeners（分享與公開連結跟著
+移動、停用或恢復）；直接用檔案總管做的，分享下次被用到時才發現對不上而停用。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import hashlib
+import logging
+import os
+import re
+import secrets
+import shutil
+import stat
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
+from typing import BinaryIO
+
+from arthur_drive_host.core import rules
+from arthur_drive_host.core.paths import (
+    INTERNAL_DIR_NAME,
+    DataRoot,
+    PathError,
+    Resolved,
+    check_segment,
+    extended,
+    is_link,
+    join_path,
+    path_key,
+    split_path,
+)
+from arthur_drive_host.db import Database, Events
+from arthur_drive_host.settings import Settings
+from arthur_drive_host.timeutil import from_timestamp_ns, to_iso, utcnow
+
+log = logging.getLogger(__name__)
+
+CHUNK = 1024 * 1024
+SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+# 垃圾桶的紀錄與資料夾對不起來時，這麼久以前的才處理（見 reconcile_trash）。
+RECONCILE_GRACE = dt.timedelta(minutes=10)
+
+if os.name == "nt":
+    from arthur_drive_host.winapi import open_shared_read as _open_shared
+    from arthur_drive_host.winapi import replace_posix as _replace_posix
+    from arthur_drive_host.winapi import set_hidden as _set_hidden
+else:  # 測試用；正式的服務只跑在 Windows 上
+
+    def _open_shared(path: str) -> BinaryIO:
+        return open(path, "rb")
+
+    def _replace_posix(source: str, destination: str) -> None:
+        os.replace(source, destination)
+
+    def _set_hidden(path: str) -> None:
+        return None
+
+
+def _replace_file(source: str, destination: str) -> None:
+    """os.replace；目標檔正被讀取（例如下載中）而被拒時，改用 POSIX 語意的改名再試一次。"""
+    try:
+        os.replace(source, destination)
+    except PermissionError:
+        _replace_posix(source, destination)
+
+
+# ---------------------------------------------------------------- 錯誤
+
+
+class StorageError(Exception):
+    """可以照實告訴呼叫端的錯誤。status 與 code 對應到 API 的回應。"""
+
+    status = 500
+    code = "internal"
+    default_retry_after: int | None = None
+
+    def __init__(self, message: str, *, retry_after: int | None = None, **extra: object) -> None:
+        super().__init__(message)
+        self.message = message
+        self.retry_after = retry_after if retry_after is not None else self.default_retry_after
+        self.extra = extra
+
+
+class BadRequest(StorageError):
+    status, code = 400, "bad_request"
+
+
+class Incomplete(StorageError):
+    status, code = 400, "incomplete"
+
+
+class Forbidden(StorageError):
+    status, code = 403, "forbidden"
+
+
+class NotFound(StorageError):
+    status, code = 404, "not_found"
+
+
+class Conflict(StorageError):
+    status, code = 409, "conflict"
+
+
+class ChecksumMismatch(StorageError):
+    status, code = 422, "checksum_mismatch"
+
+
+class Busy(StorageError):
+    status, code = 503, "busy"
+    default_retry_after = 30
+
+
+class QuotaExceeded(StorageError):
+    status, code = 507, "quota_exceeded"
+
+
+class DiskFull(StorageError):
+    status, code = 507, "disk_full"
+
+
+class TooLarge(StorageError):
+    status, code = 413, "too_large"
+
+
+class Exists(StorageError):
+    """位置上已經有東西，而呼叫端沒說要覆蓋。"""
+
+    status, code = 409, "exists"
+
+
+class Listener:
+    """經過阿舍雲的改名、移動、刪除、救回之後被呼叫（分享與公開連結用）。預設什麼都不做。"""
+
+    def moved(self, old: tuple[str, ...], new: tuple[str, ...]) -> None:
+        return None
+
+    def deleted(self, segments: tuple[str, ...]) -> None:
+        return None
+
+    def restored(self, segments: tuple[str, ...]) -> None:
+        return None
+
+
+# ---------------------------------------------------------------- 工具
+
+
+def iso_from_ns(value: int) -> str:
+    return to_iso(from_timestamp_ns(value)) or ""
+
+
+def hash_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with _open_shared(path) as handle:
+        for block in iter(lambda: handle.read(CHUNK), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def tree_size(path: str, *, skip: frozenset[str] = frozenset()) -> int:
+    """資料夾（或單一檔案）的總大小。不跟隨連結；skip 是要略過的資料夾（normcase 後的完整路徑）。"""
+    return tree_stats(path, skip=skip)[0]
+
+
+def tree_stats(path: str, *, skip: frozenset[str] = frozenset()) -> tuple[int, int]:
+    """資料夾（或單一檔案）的（總大小、檔案數）。規則同 tree_size。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0, 0
+    if is_link(st):
+        return 0, 0
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_size, 1
+    total = files = 0
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as iterator:
+                for entry in iterator:
+                    try:
+                        entry_stat = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_link(entry_stat):
+                        continue
+                    if stat.S_ISDIR(entry_stat.st_mode):
+                        if os.path.normcase(entry.path) not in skip:
+                            stack.append(entry.path)
+                    else:
+                        total += entry_stat.st_size
+                        files += 1
+        except OSError as exc:
+            log.warning("計算用量時讀不到 %s：%s", current, exc)
+    return total, files
+
+
+def _remove_quietly(path: str) -> None:
+    with contextlib.suppress(OSError):
+        os.remove(path)
+
+
+def _rmdir_quietly(path: str) -> None:
+    with contextlib.suppress(OSError):
+        os.rmdir(path)
+
+
+def _clear_readonly_and_retry(function: Callable[[str], object], path: str, _exc: BaseException) -> None:
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
+
+
+class PathLocks:
+    """同一個位置的寫入一次一個。
+
+    只在「提交」那一小段持有：搬檔、改名、寫資料庫。接收上傳內容的整段期間
+    不持有，不然一條慢吞吞的連線會擋住同一個位置的所有操作。
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, list] = {}
+
+    @contextlib.contextmanager
+    def hold(self, key: str) -> Iterator[None]:
+        with self._guard:
+            entry = self._locks.setdefault(key, [threading.Lock(), 0])
+            entry[1] += 1
+        entry[0].acquire()
+        try:
+            yield
+        finally:
+            entry[0].release()
+            with self._guard:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self._locks[key]
+
+
+# ---------------------------------------------------------------- 上傳
+
+
+class Upload:
+    """一次上傳。內容先寫進暫存檔，commit() 核對無誤才搬到正式位置。
+
+    當成 context manager 用：區塊內發生任何錯誤（包括用戶端斷線），暫存檔
+    會被刪掉，預留的空間也會還回去。
+    """
+
+    def __init__(
+        self,
+        storage: Storage,
+        segments: tuple[str, ...],
+        size: int,
+        sha256: str | None,
+        actor: str,
+        tmp_path: str,
+        *,
+        make_parents: bool = True,
+        overwrite: bool = True,
+    ) -> None:
+        self.storage = storage
+        self.segments = segments
+        self.size = size
+        self.sha256 = sha256
+        self.actor = actor
+        self.tmp_path = tmp_path
+        self.make_parents = make_parents
+        self.overwrite = overwrite
+        self.received = 0
+        self._hasher = hashlib.sha256()
+        self._file = open(tmp_path, "xb")
+        self._done = False
+        self._released = False
+
+    def write(self, data: bytes) -> None:
+        if self.received + len(data) > self.size:
+            raise Incomplete("收到的資料比宣告的大小還多")
+        self._file.write(data)
+        self._hasher.update(data)
+        self.received += len(data)
+
+    def commit(self) -> dict[str, object]:
+        if self._done:
+            raise RuntimeError("這次上傳已經結束了")
+        try:
+            self._file.flush()
+            os.fsync(self._file.fileno())
+        finally:
+            self._file.close()
+        if self.received != self.size:
+            raise Incomplete(f"上傳不完整：宣告 {self.size} bytes，只收到 {self.received} bytes")
+        digest = self._hasher.hexdigest()
+        if self.sha256 is not None and digest != self.sha256:
+            raise ChecksumMismatch("收到的內容跟宣告的 SHA-256 不符，沒有存入")
+        result = self.storage._commit(self, digest)
+        self._done = True
+        return result
+
+    def abort(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        with contextlib.suppress(OSError):
+            self._file.close()
+        _remove_quietly(self.tmp_path)
+        self._release()
+
+    def _release(self) -> None:
+        if not self._released:
+            self._released = True
+            self.storage._release(self)
+
+    def __enter__(self) -> Upload:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if not self._done:
+            self.abort()
+
+
+# ---------------------------------------------------------------- 存放
+
+
+class Storage:
+    def __init__(
+        self,
+        root: DataRoot,
+        db: Database,
+        settings: Settings,
+        events: Events,
+        *,
+        disk_free: Callable[[str], int] | None = None,
+        clock: Callable[[], dt.datetime] = utcnow,
+    ) -> None:
+        self.root = root
+        self.db = db
+        self.settings = settings
+        self.events = events
+        self._disk_free = disk_free or (lambda path: shutil.disk_usage(path).free)
+        self._clock = clock
+        self._space_lock = threading.Lock()
+        self._scan_lock = threading.Lock()
+        self._reserved = 0
+        self._active_tmp: set[str] = set()
+        self._locks = PathLocks()
+        self.listeners: list[Listener] = []
+
+    # ------------------------------------------------------------ 啟動與維護
+
+    def prepare(self) -> None:
+        """服務啟動時呼叫一次：這時還沒有任何上傳在進行，暫存區裡的都是上次留下的。"""
+        _set_hidden(self.root.internal)
+        removed = self.cleanup_tmp()
+        if removed:
+            log.info("清掉上次留下的 %d 個暫存檔", removed)
+        self.reconcile_trash(grace=dt.timedelta(0))
+
+    def run_maintenance(self) -> dict[str, int]:
+        removed_tmp = self.cleanup_tmp()
+        self.reconcile_trash()
+        purged = self.trash_purge_expired()
+        cutoff = to_iso(self._clock() - rules.EVENT_RETENTION) or ""
+        events_purged = self.events.purge_before(cutoff)
+        used = self.scan_usage()
+        summary = {
+            "tmp_removed": removed_tmp,
+            "trash_purged": purged,
+            "events_purged": events_purged,
+            "usage_bytes": used,
+        }
+        log.info("維護完成：%s", summary)
+        return summary
+
+    def cleanup_tmp(self) -> int:
+        """刪掉沒有在用的暫存檔。先列出檔案、再看哪些在用，之後才新建的暫存檔不會被誤刪。"""
+        try:
+            names = os.listdir(self.root.tmp_dir)
+        except OSError as exc:
+            log.warning("讀不到暫存區：%s", exc)
+            return 0
+        with self._space_lock:
+            active = set(self._active_tmp)
+        removed = 0
+        for name in names:
+            path = os.path.join(self.root.tmp_dir, name)
+            if path in active:
+                continue
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(extended(path), onexc=_clear_readonly_and_retry)
+                else:
+                    os.remove(path)
+                removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                log.warning("刪不掉暫存檔 %s：%s", path, exc)
+        return removed
+
+    # ------------------------------------------------------------ 讀取
+
+    def resolve(self, segments: Sequence[str]) -> Resolved:
+        return self.root.resolve(segments)
+
+    def describe(self, target: Resolved) -> dict[str, object]:
+        if not target.exists:
+            raise NotFound(f"找不到：{target.display or '/'}")
+        entry: dict[str, object] = {
+            "name": target.segments[-1] if target.segments else "",
+            "path": target.display,
+            "type": "dir" if target.is_dir else "file",
+            "mtime": iso_from_ns(target.mtime_ns),
+        }
+        if target.is_file:
+            entry["size"] = target.size
+        return entry
+
+    def list_dir(self, target: Resolved) -> list[dict[str, object]]:
+        if not target.exists:
+            raise NotFound(f"找不到：{target.display or '/'}")
+        if not target.is_dir:
+            raise Conflict("這是檔案，不是資料夾")
+        entries: list[dict[str, object]] = []
+        try:
+            iterator = os.scandir(target.path)
+        except FileNotFoundError:
+            raise NotFound(f"找不到：{target.display or '/'}") from None
+        except PermissionError:
+            raise Forbidden("沒有權限讀取這個資料夾") from None
+        with iterator:
+            for entry in iterator:
+                if not target.segments and entry.name.casefold() == INTERNAL_DIR_NAME:
+                    continue
+                try:
+                    check_segment(entry.name)
+                    st = entry.stat(follow_symlinks=False)
+                except (PathError, OSError):
+                    # 阿舍雲定址不到的名稱（例如結尾是句點）不列出來
+                    continue
+                if is_link(st):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    entries.append({"name": entry.name, "type": "dir", "mtime": iso_from_ns(st.st_mtime_ns)})
+                elif stat.S_ISREG(st.st_mode):
+                    entries.append(
+                        {
+                            "name": entry.name,
+                            "type": "file",
+                            "size": st.st_size,
+                            "mtime": iso_from_ns(st.st_mtime_ns),
+                        }
+                    )
+        entries.sort(key=lambda item: (item["type"] != "dir", str(item["name"]).casefold()))
+        return entries
+
+    def open_read(self, target: Resolved) -> BinaryIO:
+        if not target.exists:
+            raise NotFound(f"找不到：{target.display}")
+        if not target.is_file:
+            raise Conflict("這是資料夾，不是檔案")
+        try:
+            return _open_shared(target.path)
+        except FileNotFoundError:
+            raise NotFound(f"找不到：{target.display}") from None
+        except PermissionError as exc:
+            raise Busy("檔案正在被其他程式使用，稍後再試") from exc
+
+    # ------------------------------------------------------------ 寫入
+
+    def precheck(self, segments: Sequence[str], size: int, sha256: str | None, *, make_parents: bool = True) -> str:
+        """上傳前的檢查，不收內容。回傳 "identical"（內容相同，不用傳）或 "upload"。
+
+        檢查的項目跟 begin_upload 相同（同名的檔案除外：要不要覆蓋由呼叫的人決定）。
+        """
+        target = self._check_destination(segments, size, make_parents=make_parents, overwrite=True)
+        if target.is_file and sha256 and target.size == size and self._hash_or_none(target) == sha256:
+            return "identical"
+        with self._space_lock:
+            self._check_space_locked(size)
+        return "upload"
+
+    def _check_destination(
+        self, segments: Sequence[str], size: int, *, make_parents: bool, overwrite: bool
+    ) -> Resolved:
+        if not segments:
+            raise BadRequest("要指定檔案的位置")
+        _validate_size(size)
+        target = self.root.resolve(segments)
+        if target.is_dir:
+            raise Conflict("這個位置已經有同名的資料夾")
+        if target.is_file and not overwrite:
+            raise Exists("已經有同名的檔案")
+        if not make_parents and len(segments) > 1 and not self.root.resolve(tuple(segments)[:-1]).is_dir:
+            raise NotFound("要放的資料夾不存在")
+        return target
+
+    def begin_upload(
+        self,
+        segments: Sequence[str],
+        size: int,
+        sha256: str | None,
+        actor: str,
+        *,
+        make_parents: bool = True,
+        overwrite: bool = True,
+    ) -> Upload:
+        """開始一次上傳（還沒讀任何內容）。位置、空間不對的話在這裡就拒絕。
+
+        make_parents=False：上層資料夾要本來就在（被分享的人不能建資料夾）。
+        overwrite=False：位置上已經有檔案就拒絕（Exists），讓網頁先問過要不要覆蓋。
+        """
+        self._check_destination(segments, size, make_parents=make_parents, overwrite=overwrite)
+        tmp_path = os.path.join(self.root.tmp_dir, secrets.token_hex(8) + ".part")
+        with self._space_lock:
+            self._check_space_locked(size)
+            self._reserved += size
+            self._active_tmp.add(tmp_path)
+        try:
+            return Upload(
+                self, tuple(segments), size, sha256, actor, tmp_path, make_parents=make_parents, overwrite=overwrite
+            )
+        except BaseException:
+            with self._space_lock:
+                self._reserved -= size
+                self._active_tmp.discard(tmp_path)
+            raise
+
+    def delete(self, segments: Sequence[str], actor: str) -> dict[str, object]:
+        segments = tuple(segments)
+        if not segments:
+            raise Forbidden("不能刪除根目錄")
+        with self._locks.hold(path_key(segments)):
+            target = self.root.resolve(segments)
+            if not target.exists:
+                raise NotFound(f"找不到：{target.display}")
+            kind = "dir" if target.is_dir else "file"
+            trash_id, slot = self._new_trash_slot()
+            destination = os.path.join(slot, segments[-1])
+            self._insert_trash_row(trash_id, segments, kind, target.size, actor, "delete")
+            try:
+                os.mkdir(slot)
+                os.rename(target.path, destination)
+            except OSError as exc:
+                _rmdir_quietly(slot)
+                self._delete_trash_row(trash_id)
+                if isinstance(exc, FileNotFoundError):
+                    raise NotFound(f"找不到：{target.display}") from None
+                raise Busy("有檔案正在被其他程式使用，稍後再試") from exc
+            size = target.size
+            if kind == "dir":
+                size = tree_size(destination)
+                self.db.connection().execute("UPDATE trash SET size = ? WHERE id = ?", (size, trash_id))
+            self._forget_hashes(segments)
+        self.events.record(actor, "delete", target.display, kind=kind, size=size, trash_id=trash_id)
+        self._notify("deleted", segments)
+        return {"path": target.display, "kind": kind, "size": size, "trash_id": trash_id}
+
+    def mkdir(self, segments: Sequence[str], actor: str) -> dict[str, object]:
+        """建一個資料夾（上層不存在就一起建）。已經有同名的資料夾不算錯。"""
+        segments = tuple(segments)
+        if not segments:
+            raise BadRequest("要指定資料夾的位置")
+        with self._locks.hold(path_key(segments)):
+            target = self.root.resolve(segments)
+            if target.is_dir:
+                return {"path": target.display, "created": False}
+            if target.exists:
+                raise Conflict("這個位置已經有同名的檔案")
+            self._ensure_dirs(segments)
+        self.events.record(actor, "mkdir", target.display)
+        return {"path": target.display, "created": True}
+
+    def rename(self, segments: Sequence[str], new_name: str, actor: str) -> dict[str, object]:
+        """改名（留在同一個資料夾裡）。只改大小寫也可以。"""
+        segments = tuple(segments)
+        check_segment(new_name)
+        if not segments:
+            raise Forbidden("不能改根目錄的名稱")
+        return self._move(segments, segments[:-1] + (new_name,), actor, "rename")
+
+    def move(self, segments: Sequence[str], folder: Sequence[str], actor: str) -> dict[str, object]:
+        """搬到另一個資料夾（名稱不變）。folder 是空的代表搬到最上層。"""
+        segments = tuple(segments)
+        if not segments:
+            raise Forbidden("不能搬動根目錄")
+        destination = self.root.resolve(tuple(folder))
+        if not destination.is_dir:
+            raise NotFound("要搬去的資料夾不存在")
+        return self._move(segments, tuple(folder) + (segments[-1],), actor, "move")
+
+    def _move(self, old: tuple[str, ...], new: tuple[str, ...], actor: str, action: str) -> dict[str, object]:
+        if path_key(new[: len(old)]) == path_key(old) and len(new) > len(old):
+            raise Conflict("不能把資料夾搬進它自己裡面")
+        same_item = path_key(old) == path_key(new)
+        keys = sorted({path_key(old), path_key(new)})
+        with contextlib.ExitStack() as stack:
+            for key in keys:  # 照固定順序拿鎖，兩個方向相反的搬動不會互等
+                stack.enter_context(self._locks.hold(key))
+            source = self.root.resolve(old)
+            if not source.exists:
+                raise NotFound(f"找不到：{source.display}")
+            target = self.root.resolve(new)
+            if target.exists and not same_item:
+                raise Exists(f"{target.display} 已經有同名的項目")
+            if not self.root.resolve(new[:-1]).is_dir:
+                raise NotFound("要放的資料夾不存在")
+            try:
+                os.rename(source.path, target.path)
+            except FileNotFoundError:
+                raise NotFound(f"找不到：{source.display}") from None
+            except FileExistsError:
+                raise Exists(f"{target.display} 已經有同名的項目") from None
+            except OSError as exc:
+                raise Busy("有檔案正在被其他程式使用，稍後再試") from exc
+            self._forget_hashes(old)
+        self.events.record(actor, action, source.display, to=join_path(new))
+        self._notify("moved", old, new)
+        return {"path": join_path(new), "from": source.display}
+
+    def _notify(self, event: str, *args: tuple[str, ...]) -> None:
+        for listener in list(self.listeners):
+            try:
+                getattr(listener, event)(*args)
+            except Exception:
+                log.exception("通知 %s（%s）失敗", event, listener)
+
+    def _commit(self, upload: Upload, digest: str) -> dict[str, object]:
+        trash_id: str | None = None
+        try:
+            # 舊檔的檢查碼在拿鎖之前先算好（大檔要算好幾秒），鎖裡通常只查快取。
+            with contextlib.suppress(PathError):
+                existing = self.root.resolve(upload.segments)
+                if existing.is_file and existing.size == upload.size:
+                    self._hash_or_none(existing)
+            with self._locks.hold(path_key(upload.segments)):
+                # 重新解析：上傳期間，上層資料夾可能被刪掉、被換成檔案或連結。
+                target = self.root.resolve(upload.segments)
+                if target.is_dir:
+                    raise Conflict("這個位置已經有同名的資料夾")
+                if target.is_file and not upload.overwrite:
+                    raise Exists("上傳期間，這個位置出現了同名的檔案")
+                if upload.make_parents:
+                    self._ensure_parent_dirs(upload.segments)
+                elif not self.root.resolve(upload.segments[:-1]).is_dir:
+                    raise NotFound("要放的資料夾不存在了")
+                if target.is_file and target.size == upload.size and self._hash_or_none(target) == digest:
+                    _remove_quietly(upload.tmp_path)
+                    state = "unchanged"
+                elif target.is_file:
+                    trash_id = self._replace_into_trash(target, upload.tmp_path, upload.actor)
+                    state = "replaced"
+                else:
+                    try:
+                        os.rename(upload.tmp_path, target.path)
+                        state = "created"
+                    except FileExistsError:
+                        # 上傳期間有人在同一個位置放了東西（例如用檔案總管）：允許覆蓋時當成覆蓋處理。
+                        target = self.root.resolve(upload.segments)
+                        if not target.is_file:
+                            raise Conflict("這個位置已經有同名的資料夾") from None
+                        if not upload.overwrite:
+                            raise Exists("上傳期間，這個位置出現了同名的檔案") from None
+                        trash_id = self._replace_into_trash(target, upload.tmp_path, upload.actor)
+                        state = "replaced"
+                st = os.stat(target.path)
+                self._remember_hash(upload.segments, st, digest)
+                if state != "unchanged":
+                    self.settings.add_usage(upload.size)
+        finally:
+            upload._release()
+        display = join_path(upload.segments)
+        self.events.record(upload.actor, "upload", display, size=upload.size, state=state, trash_id=trash_id)
+        return {
+            "path": display,
+            "size": upload.size,
+            "sha256": digest,
+            "mtime": iso_from_ns(st.st_mtime_ns),
+            "state": state,
+            "trash_id": trash_id,
+        }
+
+    def _release(self, upload: Upload) -> None:
+        with self._space_lock:
+            self._reserved -= upload.size
+            self._active_tmp.discard(upload.tmp_path)
+
+    def _replace_into_trash(self, target: Resolved, tmp_path: str, actor: str) -> str:
+        """用新檔覆蓋舊檔，舊檔進垃圾桶。正式位置在任何時刻都有一個完整的檔案。"""
+        trash_id, slot = self._new_trash_slot()
+        destination = os.path.join(slot, target.segments[-1])
+        self._insert_trash_row(trash_id, target.segments, "file", target.size, actor, "overwrite")
+        try:
+            os.mkdir(slot)
+        except OSError as exc:
+            self._delete_trash_row(trash_id)
+            raise Busy("垃圾桶暫時無法寫入，稍後再試") from exc
+
+        # 先替舊檔在垃圾桶建一個硬連結，再把新檔原子地換上去：中間沒有「檔案不見」的空檔。
+        try:
+            os.link(target.path, destination)
+            linked = True
+        except OSError as exc:
+            log.info("沒辦法替 %s 建硬連結，改用搬移：%s", target.display, exc)
+            linked = False
+        if linked:
+            try:
+                _replace_file(tmp_path, target.path)
+                return trash_id
+            except OSError as exc:
+                log.info("沒辦法直接換掉 %s，改成先搬走舊檔：%s", target.display, exc)
+                _remove_quietly(destination)
+
+        # 先把舊檔搬進垃圾桶，再放新檔。中間有極短的時間這個位置沒有檔案。
+        try:
+            os.rename(target.path, destination)
+        except OSError as exc:
+            _rmdir_quietly(slot)
+            self._delete_trash_row(trash_id)
+            raise Busy("檔案正在被其他程式使用，稍後再試") from exc
+        try:
+            os.replace(tmp_path, target.path)
+        except OSError as exc:
+            try:
+                os.rename(destination, target.path)
+            except OSError:
+                log.error("覆蓋 %s 失敗，舊檔留在垃圾桶 %s", target.display, trash_id)
+            else:
+                _rmdir_quietly(slot)
+                self._delete_trash_row(trash_id)
+            raise Busy("覆蓋失敗，稍後再試") from exc
+        return trash_id
+
+    def _ensure_parent_dirs(self, segments: Sequence[str]) -> None:
+        self._ensure_dirs(tuple(segments)[:-1])
+
+    def _ensure_dirs(self, segments: Sequence[str]) -> None:
+        """一段一段建好 segments 的每一層資料夾。路上遇到檔案或連結就拒絕。"""
+        current = self.root.path
+        for segment in segments:
+            current = os.path.join(current, segment)
+            try:
+                os.mkdir(current)
+            except FileExistsError:
+                st = os.lstat(current)
+                if is_link(st):
+                    raise Forbidden("阿舍雲不跟隨連結（符號連結、junction）") from None
+                if not stat.S_ISDIR(st.st_mode):
+                    raise Conflict("路徑中有一段是檔案，不是資料夾") from None
+            except (NotADirectoryError, FileNotFoundError):
+                raise Conflict("路徑中有一段是檔案，不是資料夾") from None
+            except PermissionError:
+                raise Forbidden("沒有權限在這個位置建立資料夾") from None
+
+    def _check_space_locked(self, incoming: int) -> None:
+        verdict = rules.check_space(
+            used=self.settings.usage_bytes,
+            reserved=self._reserved,
+            incoming=incoming,
+            quota=self.settings.quota_bytes,
+            disk_free=self._disk_free(self.root.path),
+            min_free=self.settings.min_free_disk_bytes,
+        )
+        if not verdict.ok:
+            error = QuotaExceeded if verdict.code == "quota_exceeded" else DiskFull
+            raise error(verdict.message or "空間不足")
+
+    # ------------------------------------------------------------ 檢查碼的快取
+
+    def _known_hash(self, target: Resolved) -> str:
+        """目前這個檔案的 SHA-256。大小與修改時間沒變就用快取，變了（例如你用檔案總管換過）就重算。"""
+        key = path_key(target.segments)
+        conn = self.db.connection()
+        row = conn.execute("SELECT size, mtime_ns, sha256 FROM hashes WHERE path_key = ?", (key,)).fetchone()
+        if row is not None and row["size"] == target.size and row["mtime_ns"] == target.mtime_ns:
+            return str(row["sha256"])
+        digest = hash_file(target.path)
+        self._store_hash(key, target.size, target.mtime_ns, digest)
+        return digest
+
+    def file_hash(self, target: Resolved) -> str:
+        """給 API 用的 SHA-256：讀不到時轉成可以告訴呼叫端的錯誤。"""
+        if not target.is_file:
+            raise NotFound(f"找不到檔案：{target.display}")
+        try:
+            return self._known_hash(target)
+        except FileNotFoundError:
+            raise NotFound(f"找不到：{target.display}") from None
+        except OSError as exc:
+            raise Busy("檔案正在被其他程式使用，稍後再試") from exc
+
+    def _hash_or_none(self, target: Resolved) -> str | None:
+        """同 _known_hash，但檔案讀不到（剛被刪、被別的程式鎖住）時回 None，當成「內容不同」。"""
+        try:
+            return self._known_hash(target)
+        except OSError as exc:
+            log.info("算不出 %s 的檢查碼：%s", target.display, exc)
+            return None
+
+    def _remember_hash(self, segments: Sequence[str], st: os.stat_result, digest: str) -> None:
+        self._store_hash(path_key(segments), st.st_size, st.st_mtime_ns, digest)
+
+    def _store_hash(self, key: str, size: int, mtime_ns: int, digest: str) -> None:
+        self.db.connection().execute(
+            "INSERT INTO hashes(path_key, size, mtime_ns, sha256) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(path_key) DO UPDATE SET size = excluded.size, mtime_ns = excluded.mtime_ns, "
+            "sha256 = excluded.sha256",
+            (key, size, mtime_ns, digest),
+        )
+
+    def _forget_hashes(self, segments: Sequence[str]) -> None:
+        key = path_key(segments)
+        self.db.connection().execute(
+            "DELETE FROM hashes WHERE path_key = ? OR substr(path_key, 1, ?) = ?",
+            (key, len(key) + 1, key + "/"),
+        )
+
+    # ------------------------------------------------------------ 垃圾桶
+
+    def _new_trash_slot(self) -> tuple[str, str]:
+        while True:
+            trash_id = secrets.token_hex(6)
+            slot = extended(os.path.join(self.root.trash_dir, trash_id))
+            if not os.path.lexists(slot):
+                return trash_id, slot
+
+    def _insert_trash_row(
+        self, trash_id: str, segments: Sequence[str], kind: str, size: int, actor: str, reason: str
+    ) -> None:
+        self.db.connection().execute(
+            "INSERT INTO trash(id, original_path, kind, size, deleted_at, deleted_by, reason) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (trash_id, join_path(segments), kind, size, to_iso(self._clock()), actor, reason),
+        )
+
+    def _delete_trash_row(self, trash_id: str) -> bool:
+        """刪掉一筆垃圾桶紀錄。回傳這次有沒有真的刪到（別的行程可能剛刪掉同一筆）。"""
+        cursor = self.db.connection().execute("DELETE FROM trash WHERE id = ?", (trash_id,))
+        return cursor.rowcount > 0
+
+    def trash_list(self) -> list[dict[str, object]]:
+        rows = self.db.connection().execute(
+            "SELECT id, original_path, kind, size, deleted_at, deleted_by, reason FROM trash "
+            "ORDER BY deleted_at DESC"
+        )
+        return [dict(row) for row in rows]
+
+    def trash_restore(
+        self, trash_id: str, to_segments: Sequence[str] | None = None, *, actor: str
+    ) -> dict[str, object]:
+        # 用垃圾桶項目的編號鎖住：同一項不會一邊被救回、一邊被清掉（例如你按救回時，維護工作剛好在清過期的）。
+        with self._locks.hold(f"trash:{trash_id}"):
+            row = self._trash_row(trash_id)
+            if row is None:
+                raise NotFound(f"垃圾桶裡沒有 {trash_id}")
+            segments = tuple(to_segments) if to_segments is not None else split_path(row["original_path"])
+            if not segments:
+                raise BadRequest("要指定救回的位置")
+            slot = extended(os.path.join(self.root.trash_dir, trash_id))
+            try:
+                names = os.listdir(slot)
+            except FileNotFoundError:
+                names = []
+            if len(names) != 1:
+                raise Conflict(f"垃圾桶裡 {trash_id} 的內容不完整，沒辦法自動救回")
+            source = os.path.join(slot, names[0])
+            with self._locks.hold(path_key(segments)):
+                target = self.root.resolve(segments)
+                if target.exists:
+                    raise Exists(f"{target.display} 已經有同名的項目，請指定其他位置")
+                self._ensure_parent_dirs(segments)
+                try:
+                    os.rename(source, target.path)
+                except OSError as exc:
+                    raise Busy("救回失敗，稍後再試") from exc
+                _rmdir_quietly(slot)
+                self._delete_trash_row(trash_id)
+        self.events.record(actor, "restore", target.display, trash_id=trash_id)
+        self._notify("restored", segments)
+        return {"path": target.display, "trash_id": trash_id, "kind": row["kind"], "size": row["size"]}
+
+    def trash_purge_expired(self) -> int:
+        cutoff = to_iso(self._clock() - self.settings.trash_retention)
+        rows = self.db.connection().execute("SELECT id FROM trash WHERE deleted_at < ?", (cutoff,)).fetchall()
+        return sum(1 for row in rows if self._remove_trash_item(row["id"]))
+
+    def trash_remove(self, trash_id: str, *, actor: str) -> dict[str, object]:
+        """永久刪掉垃圾桶裡的一項。"""
+        row = self._trash_row(trash_id)
+        if row is None or not self._remove_trash_item(trash_id):
+            raise NotFound(f"垃圾桶裡沒有 {trash_id}（或刪不掉，詳情在服務紀錄裡）")
+        self.events.record(actor, "purge", row["original_path"], trash_id=trash_id, size=row["size"])
+        return {"trash_id": trash_id, "size": row["size"]}
+
+    def trash_empty(self, *, actor: str) -> int:
+        rows = self.db.connection().execute("SELECT id FROM trash").fetchall()
+        removed = sum(1 for row in rows if self._remove_trash_item(row["id"]))
+        self.events.record(actor, "empty_trash", None, removed=removed)
+        return removed
+
+    def _trash_row(self, trash_id: str):
+        return self.db.connection().execute("SELECT * FROM trash WHERE id = ?", (trash_id,)).fetchone()
+
+    def _remove_trash_item(self, trash_id: str) -> bool:
+        """永久刪掉垃圾桶裡的一項。回傳是不是由這一次刪掉的。
+
+        拿著這一項的鎖、在鎖裡重新讀紀錄：同一項同時被救回、清空或清過期時，只有一邊做得到，
+        用量也只扣一次。
+        """
+        with self._locks.hold(f"trash:{trash_id}"):
+            row = self._trash_row(trash_id)
+            if row is None:
+                return False
+            slot = extended(os.path.join(self.root.trash_dir, trash_id))
+            try:
+                if os.path.lexists(slot):
+                    shutil.rmtree(slot, onexc=_clear_readonly_and_retry)
+            except OSError as exc:
+                log.warning("刪不掉垃圾桶裡的 %s（%s）：%s", trash_id, row["original_path"], exc)
+                return False
+            if not self._delete_trash_row(trash_id):
+                return False
+            self.settings.add_usage(-int(row["size"]))
+            return True
+
+    def reconcile_trash(self, *, grace: dt.timedelta = RECONCILE_GRACE) -> None:
+        """資料庫與垃圾桶資料夾對不起來的時候（例如當機、或你直接在檔案總管刪了垃圾桶裡的東西）。
+
+        刪除的步驟是「先寫紀錄、再建資料夾、再搬進去」，跟請求同時跑的時候，
+        剛開始的刪除看起來也像對不起來。所以只處理 grace 以前的；服務啟動時
+        還沒有任何請求，grace 給 0。
+        """
+        now = self._clock()
+        cutoff = to_iso(now - grace) or ""
+        rows = self.db.connection().execute("SELECT id, original_path, deleted_at FROM trash").fetchall()
+        known = set()
+        for row in rows:
+            known.add(row["id"])
+            if row["deleted_at"] >= cutoff:
+                continue
+            slot = extended(os.path.join(self.root.trash_dir, row["id"]))
+            try:
+                names = os.listdir(slot)
+            except FileNotFoundError:
+                names = []
+            except OSError:
+                continue
+            if not names:
+                _rmdir_quietly(slot)
+                self._delete_trash_row(row["id"])
+                log.info("垃圾桶裡 %s（%s）已經不在了，移除這筆紀錄", row["id"], row["original_path"])
+        # 反過來：資料夾在、紀錄不在（例如移除紀錄後刪資料夾失敗）。空的直接清掉；
+        # 有東西的不動，只寫進服務紀錄，因為不知道它原本在哪裡。
+        try:
+            slots = os.listdir(self.root.trash_dir)
+        except OSError:
+            return
+        for name in slots:
+            if name in known:
+                continue
+            slot = os.path.join(self.root.trash_dir, name)
+            try:
+                st = os.stat(extended(slot))
+                created = dt.datetime.fromtimestamp(getattr(st, "st_birthtime", st.st_mtime), dt.timezone.utc)
+                if created > now - grace:
+                    continue
+                empty = not os.listdir(extended(slot))
+            except OSError:
+                continue
+            if empty:
+                _rmdir_quietly(extended(slot))
+            else:
+                log.warning("垃圾桶裡有沒有紀錄的項目：%s（請用檔案總管查看）", slot)
+
+    # ------------------------------------------------------------ 用量
+
+    def scan_usage(self) -> int:
+        """把整個雲端資料夾（含垃圾桶，不含正在上傳的暫存檔）掃一次，結果寫回資料庫。
+
+        掃描期間發生的寫入可能被算到或沒被算到，下一次掃描會校正。
+        掃了幾個檔案、花了多久寫進服務紀錄：資料夾很大時，實際要掃多久看紀錄就知道。
+        """
+        skip = frozenset({os.path.normcase(extended(self.root.tmp_dir))})
+        with self._scan_lock:  # 維護工作與「重新計算」同時按下時，一次只掃一份
+            started = time.monotonic()
+            total, files = tree_stats(extended(self.root.path), skip=skip)
+            self.settings.set_usage(total, self._clock())
+        log.info(
+            "用量掃描完成：%d 個檔案，%s，花了 %.1f 秒", files, rules.format_bytes(total), time.monotonic() - started
+        )
+        return total
+
+    def usage_report(self, *, with_trash: bool = False) -> dict[str, object]:
+        used = self.settings.usage_bytes
+        quota = self.settings.quota_bytes
+        with self._space_lock:
+            reserved = self._reserved
+        report: dict[str, object] = {
+            "used": used,
+            "reserved": reserved,
+            "quota": quota,
+            "quota_gb": self.settings.quota_gb,
+            "over_quota": used > quota,
+            "scanned_at": to_iso(self.settings.usage_scanned_at),
+            "disk_free": self._disk_free(self.root.path),
+            "min_free": self.settings.min_free_disk_bytes,
+        }
+        if with_trash:
+            count, size = self.db.connection().execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM trash").fetchone()
+            report["trash_count"], report["trash_size"] = int(count), int(size)
+        return report
+
+
+def _validate_size(size: object) -> None:
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise BadRequest(f"檔案大小要是 0 以上的整數：{size!r}")

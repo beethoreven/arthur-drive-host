@@ -1,0 +1,419 @@
+"""把各部分組成一個服務：資料庫、存放、權限、清醒管理、維護工作，以及三個入口。
+
+三個入口各自是獨立的程式、各聽各的埠，都只聽 127.0.0.1：
+- 管理入口（阿舍雲管理與管理指令用）：每次啟動才產生的隨機權杖，埠號由系統挑。最先開。
+- 私人入口（你的程式用）：tailscale serve 只開給你自己的裝置。
+- 公開入口（網頁用）：Tailscale Funnel 開到網際網路。
+還沒設定雲端資料夾時只開管理入口，等阿舍雲管理（或 setup 指令）選好資料夾才開另外兩個。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import os
+import secrets
+import threading
+from collections.abc import Callable
+
+from arthur_drive_host.access import Access, Links, People, Shares
+from arthur_drive_host.authz import Apps
+from arthur_drive_host.awake import Activity, AwakeManager, PowerBackend, ThreadPower, WindowsPower
+from arthur_drive_host.backup import Backups
+from arthur_drive_host.core.paths import DataRoot
+from arthur_drive_host.db import Database, Events
+from arthur_drive_host.home import Home
+from arthur_drive_host.server import HttpServer, PortUnavailable
+from arthur_drive_host.sessions import Sessions
+from arthur_drive_host.settings import Settings
+from arthur_drive_host.storage import Conflict, Storage, StorageError
+from arthur_drive_host.timeutil import to_iso, utcnow
+
+log = logging.getLogger(__name__)
+
+PRIVATE_HOST = "127.0.0.1"
+
+MAINTENANCE_STOP_WAIT = 30
+"""停止服務時，最多等還在跑的維護工作幾秒（阿舍雲管理等服務結束的時間要比這個長）。"""
+
+MIN_ADMIN_TOKEN_LENGTH = 32
+
+
+class SetupRequired(StorageError):
+    """還沒設定雲端資料夾（或設定的資料夾不見了）。"""
+
+    status, code = 409, "setup_required"
+
+
+def configure_data_root(settings: Settings, folder: str, *, create: bool) -> DataRoot:
+    """檢查並記下雲端資料夾。服務的管理入口與服務沒在執行時的 setup 指令共用這一段。"""
+    folder = os.path.abspath(folder)
+    try:
+        if not os.path.isdir(folder):
+            if not create:
+                raise SetupRequired(f"資料夾不存在：{folder}")
+            if not os.path.isdir(os.path.dirname(folder)):
+                raise SetupRequired(f"上一層資料夾不存在：{os.path.dirname(folder)}")
+            os.mkdir(folder)
+            log.info("建立了雲端資料夾：%s", folder)
+        root = DataRoot(folder)
+    except OSError as exc:
+        # 例如沒有權限在那裡建資料夾（阿舍雲要在裡面建隱藏的 .arthur-drive）。
+        raise SetupRequired(f"沒辦法使用這個資料夾：{exc}") from exc
+    settings.data_root = root.path
+    return root
+
+
+class Maintenance:
+    """維護工作（清暫存、清過期的垃圾桶、紀錄與登入憑證、重新計算用量）：在背景執行緒跑，同時只跑一份。
+
+    服務啟動時、每個清醒時段開始時各跑一次。
+    """
+
+    def __init__(self, storage: Storage, extra: list[Callable[[], object]] | None = None) -> None:
+        self._storage = storage
+        self._extra = extra or []
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self.last_result: dict[str, int] | None = None
+
+    def trigger(self) -> bool:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            self._thread = threading.Thread(target=self._run, name="maintenance", daemon=True)
+            self._thread.start()
+            return True
+
+    def _run(self) -> None:
+        try:
+            result = self._storage.run_maintenance()
+            for task in self._extra:
+                task()
+            self.last_result = result
+        except Exception:
+            log.exception("維護工作失敗")
+
+    def join(self, timeout: float | None = None) -> bool:
+        """等維護工作跑完。回傳現在是不是已經沒在跑（timeout 到了還在跑就是 False）。"""
+        with self._lock:
+            thread = self._thread
+        if thread is None:
+            return True
+        thread.join(timeout)
+        return not thread.is_alive()
+
+
+class PublicEntrance:
+    """公開入口的 WSGI：/api/ 開頭的請求交給程式的 API，其他的交給網頁的 API。
+
+    兩邊各自驗身分：網頁的 API 認 Google 登入憑證與公開連結，程式的 API 只認金鑰。
+    """
+
+    PROGRAM_PREFIX = "/api/"
+
+    def __init__(self, web, program) -> None:
+        self.web = web
+        self.program = program
+
+    def __call__(self, environ, start_response):
+        target = self.program if environ.get("PATH_INFO", "").startswith(self.PROGRAM_PREFIX) else self.web
+        return target(environ, start_response)
+
+
+class Service:
+    def __init__(
+        self,
+        home: Home,
+        *,
+        manage_power: bool = True,
+        power: PowerBackend | None = None,
+        clock: Callable[[], dt.datetime] = utcnow,
+        disk_free: Callable[[str], int] | None = None,
+        google_verifier: Callable | None = None,
+        admin_token: str | None = None,
+    ) -> None:
+        if admin_token is not None and len(admin_token) < MIN_ADMIN_TOKEN_LENGTH:
+            raise ValueError(f"管理入口的權杖至少要 {MIN_ADMIN_TOKEN_LENGTH} 個字元")
+        self.home = home
+        self.clock = clock
+        self.db = Database(home.db_path)
+        self.settings = Settings(self.db)
+        self.events = Events(self.db, clock=clock)
+        self.backups = Backups(os.path.join(home.path, "backups"), self.db)
+        self.apps = Apps(self.db, clock=clock)
+        self.sessions = Sessions(self.db, clock=clock)
+        self.people = People(self.db, clock=clock)
+        if google_verifier is None:
+            try:
+                from arthur_drive_host.auth_google import GoogleVerifier
+            except BaseException:
+                self.db.close()
+                raise
+            google_verifier = GoogleVerifier()
+        self.google_verifier = google_verifier
+        self.admin_token = admin_token or secrets.token_hex(32)
+        self.stop_requested = threading.Event()
+        """有人要服務停下來（管理入口的 shutdown、Ctrl+C、Ctrl+Break）。serve 指令等的就是它。"""
+        self.started_at: dt.datetime | None = None
+        self.last_checks: dict[str, object] | None = None
+        self.state_listeners: list[Callable[[], None]] = []
+        """啟動之後狀態又變了（第一次設定完成或失敗）時呼叫。serve 用它再印一次狀態行給阿舍雲管理。"""
+        self._manage_power = manage_power
+        self._power_override = power
+        self._disk_free = disk_free
+        # 可重入：setup 拿著它記下資料夾、再開始存放，兩個同時送來的 setup 不會一前一後各記一個資料夾。
+        self._storage_lock = threading.RLock()
+        self._requested_ports: tuple[int | None, int | None] = (None, None)
+        self.admin_port: int | None = None
+        self.private_port: int | None = None
+        self.public_port: int | None = None
+        self.admin_server: HttpServer | None = None
+        self.private_server: HttpServer | None = None
+        self.public_server: HttpServer | None = None
+        # 設定好雲端資料夾、開始服務之後才有：
+        self.root: DataRoot | None = None
+        self.storage: Storage | None = None
+        self.shares: Shares | None = None
+        self.links: Links | None = None
+        self.access: Access | None = None
+        self.power: PowerBackend | None = None
+        self.activity: Activity | None = None
+        self.maintenance: Maintenance | None = None
+        self.awake: AwakeManager | None = None
+        self.setup_problem: str | None = None
+
+    # ------------------------------------------------------------ 狀態
+
+    @property
+    def state(self) -> str:
+        """running：三個入口都在。只有管理入口時：setup_required 是還沒設定雲端資料夾；
+        problem 是設定了但開不起來（原因在 setup_problem，例如資料夾不見了、埠號被占用）。"""
+        if self.storage is not None:
+            return "running"
+        return "problem" if self.setup_problem else "setup_required"
+
+    def require_storage(self) -> Storage:
+        if self.storage is None:
+            raise SetupRequired(self.setup_problem or "還沒設定雲端資料夾")
+        return self.storage
+
+    def require_access(self) -> Access:
+        if self.access is None:
+            raise SetupRequired(self.setup_problem or "還沒設定雲端資料夾")
+        return self.access
+
+    # ------------------------------------------------------------ 啟動與停止
+
+    def start(
+        self, *, admin_port: int = 0, private_port: int | None = None, public_port: int | None = None
+    ) -> dict[str, int | None]:
+        """先開管理入口；已經設定好雲端資料夾的話，接著開始存放與另外兩個入口。回傳三個入口的埠號。"""
+        from arthur_drive_host.api_admin import create_admin_app
+
+        self.started_at = self.clock()
+        self._requested_ports = (private_port, public_port)
+        self.admin_server = HttpServer(create_admin_app(self), PRIVATE_HOST, admin_port, name="admin", threads=8)
+        try:
+            self.admin_port = self.admin_server.start()
+            if self.settings.data_root:
+                self.save_backup()
+                # 開不起來時只開管理入口，讓阿舍雲管理說明原因、讓你在設定裡改（換資料夾、換埠號）後重新啟動。
+                try:
+                    self.start_storage(private_port=private_port, public_port=public_port)
+                except PortUnavailable as exc:
+                    self.setup_problem = f"{exc}。到設定裡換一個埠號，再重新啟動服務"
+                except FileNotFoundError as exc:
+                    # 例如外接硬碟沒接上。
+                    self.setup_problem = f"找不到雲端資料夾：{exc}"
+                except OSError as exc:
+                    self.setup_problem = f"開始服務失敗：{exc}"
+                if self.setup_problem:
+                    log.error("%s；只開管理入口", self.setup_problem)
+            else:
+                log.info("還沒設定雲端資料夾：只開管理入口，等阿舍雲管理（或 setup 指令）選好資料夾")
+            self.write_runtime()
+        except BaseException:
+            self.stop()
+            raise
+        return self.ports()
+
+    def ports(self) -> dict[str, int | None]:
+        return {"admin": self.admin_port, "private": self.private_port, "public": self.public_port}
+
+    def setup(self, folder: str, *, create: bool = True) -> None:
+        """第一次設定：記下雲端資料夾，開始存放與另外兩個入口。
+        資料夾記下之後，不論開始成功（running）或失敗（problem）狀態都變了：更新 runtime.json 並通知 state_listeners。"""
+        failure: OSError | None = None
+        with self._storage_lock:
+            if self.storage is not None:
+                raise Conflict("已經設定過雲端資料夾。要換資料夾請到設定裡改，改完重新啟動服務")
+            configure_data_root(self.settings, folder, create=create)
+            try:
+                self.start_storage(private_port=self._requested_ports[0], public_port=self._requested_ports[1])
+                self.setup_problem = None
+            except OSError as exc:
+                # 例如埠號被別的程式占用：資料夾已經記下，排除問題後重新啟動服務就會開始。
+                self.setup_problem = f"資料夾已設定，但開始服務失敗：{exc}"
+                failure = exc
+        self.write_runtime()
+        self._notify_state()
+        if failure is not None:
+            raise SetupRequired(self.setup_problem) from failure
+
+    def save_backup(self) -> None:
+        """存一份資料庫的備份（見 backup.py）。日期用這台電腦的本地日期。"""
+        self.backups.save(self.clock().astimezone().date())
+
+    def restore(self, name: str) -> None:
+        """資料庫被清空（還沒有雲端資料夾）時，從備份還原，接著照還原出來的設定開始服務。"""
+        failure: OSError | None = None
+        with self._storage_lock:
+            if self.storage is not None or self.settings.data_root:
+                raise Conflict("資料庫裡已經有雲端資料夾的設定，不能從備份還原（只在資料庫被清空時提供還原）")
+            self.backups.restore_into(name)
+            try:
+                self.start_storage(private_port=self._requested_ports[0], public_port=self._requested_ports[1])
+                self.setup_problem = None
+            except OSError as exc:
+                self.setup_problem = f"已從備份還原，但開始服務失敗：{exc}"
+                failure = exc
+        log.warning("已從備份 %s 還原資料庫", name)
+        self.write_runtime()
+        self._notify_state()
+        if failure is not None:
+            raise SetupRequired(self.setup_problem) from failure
+
+    def _notify_state(self) -> None:
+        for listener in list(self.state_listeners):
+            try:
+                listener()
+            except Exception:
+                # 通知不到（例如輸出被關掉）不能讓設定本身變成失敗。
+                log.exception("通知狀態改變時出錯")
+
+    def open_storage(self) -> None:
+        """依設定打開雲端資料夾與跟著它的各部分（存放、分享、連結、清醒管理），還不開入口、不開執行緒。"""
+        with self._storage_lock:
+            if self.storage is not None:
+                return
+            data_root = self.settings.data_root
+            if not data_root:
+                raise SetupRequired("還沒設定雲端資料夾")
+            root = DataRoot(data_root)
+            storage = Storage(root, self.db, self.settings, self.events, disk_free=self._disk_free, clock=self.clock)
+            storage.prepare()
+            shares = Shares(self.db, root, self.events, clock=self.clock)
+            links = Links(self.db, root, self.events, clock=self.clock)
+            storage.listeners.extend([shares, links])
+            power = self._power_override
+            if power is None:
+                power = WindowsPower(manage_power=self._manage_power) if os.name == "nt" else ThreadPower()
+            self.root, self.storage, self.shares, self.links = root, storage, shares, links
+            self.access = Access(self.settings, shares, links, self.people)
+            self.power = power
+            self.activity = Activity(on_change=power.signal, clock=self.clock)
+            self.maintenance = Maintenance(storage, extra=[self.sessions.purge_expired])
+            self.awake = AwakeManager(
+                self.settings, self.activity, power, clock=self.clock, on_window_start=self.maintenance.trigger
+            )
+
+    def start_storage(self, *, private_port: int | None = None, public_port: int | None = None) -> None:
+        """打開雲端資料夾，開始維護工作與清醒管理，開私人與公開入口。"""
+        from arthur_drive_host.api_program import create_program_app
+        from arthur_drive_host.api_web import create_web_app
+
+        with self._storage_lock:
+            if self.private_server is not None:
+                return
+            self.open_storage()
+            try:
+                self.maintenance.trigger()
+                self.awake.start()
+                # 傳 0 由系統挑埠號（測試用）；沒給就用設定裡的。
+                self.private_server = HttpServer(
+                    create_program_app(self),
+                    PRIVATE_HOST,
+                    self.settings.private_port if private_port is None else private_port,
+                    name="private",
+                )
+                self.private_port = self.private_server.start()
+                self.public_server = HttpServer(
+                    PublicEntrance(create_web_app(self), create_program_app(self, public=True)),
+                    PRIVATE_HOST,
+                    self.settings.public_port if public_port is None else public_port,
+                    name="public",
+                )
+                self.public_port = self.public_server.start()
+            except BaseException:
+                self._abandon_storage()
+                raise
+
+    def _abandon_storage(self) -> None:
+        """開到一半失敗（例如埠號被占用）：收掉已經開始的部分，回到只有管理入口的狀態。"""
+        for name in ("public_server", "private_server"):
+            server = getattr(self, name)
+            if server is not None:
+                server.stop()
+                setattr(self, name, None)
+        if self.awake is not None:
+            self.awake.stop()
+        if self.maintenance is not None:
+            self.maintenance.join(timeout=MAINTENANCE_STOP_WAIT)
+        if self.power is not None:
+            self.power.close()
+        self.private_port = self.public_port = None
+        self.root = self.storage = self.shares = self.links = self.access = None
+        self.power = self.activity = self.maintenance = self.awake = None
+
+    def stop(self) -> None:
+        for name in ("public_server", "private_server", "admin_server"):
+            server = getattr(self, name)
+            if server is not None:
+                server.stop()
+                setattr(self, name, None)
+        if self.awake is not None:
+            self.awake.stop()
+        finished = self.maintenance.join(timeout=MAINTENANCE_STOP_WAIT) if self.maintenance is not None else True
+        if self.power is not None:
+            self.power.close()
+        self.remove_runtime()
+        if finished:
+            self.save_backup()
+            self.db.close()
+        else:
+            # 例如資料夾很大、用量還沒掃完：維護工作還在用資料庫，不能從它底下把連線關掉。
+            # 它是背景執行緒，行程結束時連同連線一起收掉；SQLite 的日誌保證資料庫不會寫壞。
+            log.warning("維護工作 %d 秒內沒有結束（可能還在計算用量），資料庫留給行程結束時關閉", MAINTENANCE_STOP_WAIT)
+        log.info("服務已停止")
+
+    # ------------------------------------------------------------ 執行中的資訊（給管理指令）
+
+    def write_runtime(self) -> None:
+        """寫下管理入口的埠號與權杖。只有這台電腦上的你讀得到（%LocalAppData% 的權限）。"""
+        info = {
+            "pid": os.getpid(),
+            "state": self.state,
+            "admin_port": self.admin_port,
+            "private_port": self.private_port,
+            "public_port": self.public_port,
+            "token": self.admin_token,
+            "started_at": to_iso(self.started_at),
+        }
+        temporary = self.home.runtime_path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(info, handle, ensure_ascii=False)
+        os.replace(temporary, self.home.runtime_path)
+
+    def remove_runtime(self) -> None:
+        try:
+            with open(self.home.runtime_path, encoding="utf-8") as handle:
+                info = json.load(handle)
+        except (OSError, ValueError):
+            return
+        if info.get("pid") == os.getpid() and info.get("token") == self.admin_token:
+            try:
+                os.remove(self.home.runtime_path)
+            except OSError:
+                pass

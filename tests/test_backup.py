@@ -1,0 +1,139 @@
+"""資料庫的備份與還原：資料庫被清空或換掉（例如防毒軟體的沙箱、誤刪）時，救得回設定、金鑰、分享與連結。"""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import sqlite3
+
+from arthur_drive_host.api_admin import create_admin_app
+from arthur_drive_host.awake import ThreadPower
+from arthur_drive_host.backup import DAILY_KEEP, Backups
+from arthur_drive_host.db import Database
+from arthur_drive_host.home import Home
+from arthur_drive_host.service import Service
+from arthur_drive_host.settings import Settings
+
+PORT = 50124
+
+
+def make_caller(service):
+    service.admin_port = PORT
+    client = create_admin_app(service).test_client()
+
+    def call(method, path, *, json=None):
+        return client.open(
+            path,
+            method=method,
+            json=json,
+            headers={"Authorization": f"Bearer {service.admin_token}"},
+            base_url=f"http://127.0.0.1:{PORT}",
+        )
+
+    return call
+
+
+def backup_folder(service):
+    return os.path.join(service.home.path, "backups")
+
+
+def setting_in(path, key):
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return None if row is None else row[0]
+    finally:
+        conn.close()
+
+
+def wipe(home):
+    for suffix in ("", "-wal", "-shm"):
+        path = home.db_path + suffix
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def test_nothing_is_saved_until_the_cloud_folder_is_set(tmp_path):
+    db = Database(os.fspath(tmp_path / "arthur-drive.db"))
+    try:
+        Backups(os.fspath(tmp_path / "backups"), db).save(dt.date(2026, 12, 4))
+    finally:
+        db.close()
+    assert not (tmp_path / "backups").exists(), "沒有雲端資料夾的資料庫（新的或被清空的）不能拿去蓋掉好的備份"
+
+
+def test_changes_through_the_admin_entrance_save_a_backup(service):
+    call = make_caller(service)
+    call("GET", "/admin/v1/overview")
+    assert not os.path.exists(backup_folder(service)), "只看不改不存備份"
+
+    assert call("PATCH", "/admin/v1/settings", json={"owner_email": "me@gmail.com"}).status_code == 200
+    latest = os.path.join(backup_folder(service), "latest.db")
+    assert setting_in(latest, "owner_email") == '"me@gmail.com"', "改完設定，latest.db 就是改過的內容"
+    assert os.path.exists(os.path.join(backup_folder(service), "daily-2026-12-04.db")), "當天第一次也存每日備份"
+
+    assert call("PATCH", "/admin/v1/settings", json={"owner_email": "bad"}).status_code == 400
+    assert setting_in(latest, "owner_email") == '"me@gmail.com"', "失敗的請求不動備份"
+
+
+def test_daily_backups_keep_the_last_seven_days(service):
+    for offset in range(10):
+        service.backups.save(dt.date(2026, 12, 1) + dt.timedelta(days=offset))
+    dailies = sorted(name for name in os.listdir(backup_folder(service)) if name.startswith("daily-"))
+    assert len(dailies) == DAILY_KEEP, "每日備份只留最近 7 天"
+    assert dailies[0] == "daily-2026-12-04.db" and dailies[-1] == "daily-2026-12-10.db"
+
+
+def test_a_wiped_database_offers_the_backup_and_restores_it(tmp_path, data_dir, clock, disk, verifier):
+    home = Home(tmp_path / "home")
+    home.ensure()
+    first = Service(home, power=ThreadPower(), clock=clock, disk_free=disk, google_verifier=verifier)
+    first_call = make_caller(first)
+    try:
+        first._requested_ports = (0, 0)
+        assert first_call("POST", "/admin/v1/setup", json={"data_root": str(data_dir)}).status_code == 200
+        reply = first_call("POST", "/admin/v1/apps", json={"name": "diary"})
+        assert reply.status_code in (200, 201)
+    finally:
+        first.stop()
+
+    wipe(home)
+    second = Service(home, power=ThreadPower(), clock=clock, disk_free=disk, google_verifier=verifier)
+    second._requested_ports = (0, 0)
+    call = make_caller(second)
+    try:
+        overview = call("GET", "/admin/v1/overview").json
+        assert overview["state"] == "setup_required"
+        candidates = overview["restore_candidates"]
+        assert candidates, "資料庫被清空、但有備份時，要提供還原"
+        newest = candidates[0]
+        assert newest["data_root"] == os.path.realpath(data_dir) or newest["data_root"] == str(data_dir)
+        assert newest["apps"] == 1
+
+        assert call("POST", "/admin/v1/restore", json={"name": "../arthur-drive.db"}).status_code == 400, "只接受備份的名稱"
+        assert call("POST", "/admin/v1/restore", json={"name": "daily-2000-01-01.db"}).status_code == 404
+
+        reply = call("POST", "/admin/v1/restore", json={"name": newest["name"]})
+        assert reply.status_code == 200 and reply.json["state"] == "running", reply.json
+        assert [app.name for app in second.apps.list()] == ["diary"], "程式與金鑰一起回來"
+        assert second.db.connection().execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert any(event["action"] == "restore" for event in second.events.recent(5))
+        assert call("GET", "/admin/v1/overview").json["restore_candidates"] == [], "設定好之後不再提供還原"
+        assert call("POST", "/admin/v1/restore", json={"name": newest["name"]}).status_code == 409, "有設定時不能還原"
+    finally:
+        second.stop()
+
+
+def test_restore_from_the_command_line_setup(tmp_path, data_dir):
+    """服務沒在執行時用 setup 指令設定的，也有備份（這台電腦第一次設定就是這樣做的）。"""
+    from arthur_drive_host.cli import main
+
+    home = tmp_path / "home"
+    assert main(["--home", str(home), "setup", "--data", str(data_dir)]) == 0
+    latest = home / "backups" / "latest.db"
+    assert latest.exists()
+    db = Database(os.fspath(latest))
+    try:
+        assert Settings(db).data_root
+    finally:
+        db.close()

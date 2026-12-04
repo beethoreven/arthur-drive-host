@@ -1,0 +1,11 @@
+# 開發與測試用。在 arthur-drive-host 資料夾裡執行：
+#   .venv\Scripts\python -m pip install -r requirements-dev.txt
+# 端對端測試會用到 client 模組，所以一起裝進來（它只用標準函式庫）。
+-r requirements.txt
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0
+pytest==9.2.0
+-e .
+-e ../arthur-drive-client
