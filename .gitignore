@@ -5,6 +5,11 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 
-# PyInstaller 的產出（packagingrthur-drive-host.spec）
+# PyInstaller 的產出（packaging\arthur-drive-host.spec）
 build/
 dist/
+
+# Claude Code 的本機檔案，不進版控。
+CLAUDE.md
+CLAUDE.local.md
+.claude/
