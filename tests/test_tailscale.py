@@ -24,9 +24,19 @@ def by_name(checks):
 
 
 def test_healthy_status():
-    checks = by_name(tailscale.evaluate_status(RUNNING))
+    checks = by_name(tailscale.evaluate_status(RUNNING, names=["DESKTOP-7Q2", "alice"]))
     assert checks["連線"].ok and checks["MagicDNS"].ok and checks["HTTPS 憑證"].ok and checks["金鑰到期"].ok
-    assert checks["機器名稱"].ok is None and checks["機器名稱"].detail == "cloud-box.tail1234.ts.net"
+    machine = checks["機器名稱"]
+    assert machine.ok is True and machine.detail.startswith("cloud-box.tail1234.ts.net（"), "不含個人名稱就是 ✓（仍附說明）"
+    assert "憑證透明度" in machine.detail and machine.fix is None
+
+
+def test_machine_name_with_the_computer_or_user_name_is_a_warning():
+    checks = by_name(tailscale.evaluate_status(RUNNING, names=["Cloud-Box", "bob"]))
+    machine = checks["機器名稱"]
+    assert machine.ok is None and "Cloud-Box" in machine.detail and machine.fix
+    short = by_name(tailscale.evaluate_status(RUNNING, names=["cl"]))["機器名稱"]
+    assert short.ok is True, "兩個字以內的名稱不比（太容易誤報）"
 
 
 def test_status_problems_have_fixes():

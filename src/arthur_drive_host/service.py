@@ -23,8 +23,10 @@ from arthur_drive_host.awake import Activity, AwakeManager, PowerBackend, Thread
 from arthur_drive_host.backup import Backups
 from arthur_drive_host.core.paths import DataRoot
 from arthur_drive_host.db import Database, Events
+from arthur_drive_host.explorer import ExplorerWatcher
 from arthur_drive_host.folder_quota import FolderQuotas
 from arthur_drive_host.home import Home
+from arthur_drive_host.recycle import DeletedItems
 from arthur_drive_host.server import HttpServer, PortUnavailable
 from arthur_drive_host.sessions import Sessions
 from arthur_drive_host.settings import Settings
@@ -134,6 +136,8 @@ class Service:
         disk_free: Callable[[str], int] | None = None,
         google_verifier: Callable | None = None,
         admin_token: str | None = None,
+        watch_explorer: bool = True,
+        recycle_bin_dirs: Callable[[], list[str]] | None = None,
     ) -> None:
         if admin_token is not None and len(admin_token) < MIN_ADMIN_TOKEN_LENGTH:
             raise ValueError(f"管理入口的權杖至少要 {MIN_ADMIN_TOKEN_LENGTH} 個字元")
@@ -164,6 +168,8 @@ class Service:
         self._manage_power = manage_power
         self._power_override = power
         self._disk_free = disk_free
+        self._watch_explorer = watch_explorer and os.name == "nt"
+        self._recycle_bin_dirs = recycle_bin_dirs
         # 可重入：setup 拿著它記下資料夾、再開始存放，兩個同時送來的 setup 不會一前一後各記一個資料夾。
         self._storage_lock = threading.RLock()
         self._requested_ports: tuple[int | None, int | None] = (None, None)
@@ -179,6 +185,8 @@ class Service:
         self.shares: Shares | None = None
         self.links: Links | None = None
         self.folder_quotas: FolderQuotas | None = None
+        self.deleted: DeletedItems | None = None
+        self.explorer: ExplorerWatcher | None = None
         self.access: Access | None = None
         self.power: PowerBackend | None = None
         self.activity: Activity | None = None
@@ -205,6 +213,11 @@ class Service:
         if self.access is None:
             raise SetupRequired(self.setup_problem or "還沒設定雲端資料夾")
         return self.access
+
+    def require_deleted(self) -> DeletedItems:
+        if self.deleted is None:
+            raise SetupRequired(self.setup_problem or "還沒設定雲端資料夾")
+        return self.deleted
 
     def require_folder_quotas(self) -> FolderQuotas:
         if self.folder_quotas is None:
@@ -320,6 +333,7 @@ class Service:
                 power = WindowsPower(manage_power=self._manage_power) if os.name == "nt" else ThreadPower()
             self.root, self.storage, self.shares, self.links = root, storage, shares, links
             self.folder_quotas = folder_quotas
+            self.deleted = DeletedItems(storage, bin_dirs=self._recycle_bin_dirs)
             self.access = Access(self.settings, shares, links, self.people)
             self.power = power
             self.activity = Activity(on_change=power.signal, clock=self.clock)
@@ -340,6 +354,18 @@ class Service:
             try:
                 self.maintenance.trigger()
                 self.awake.start()
+                if self._watch_explorer:
+                    self.explorer = ExplorerWatcher(
+                        self.root, self.events, self.storage.own_writes, self.settings,
+                        on_change=self.folder_quotas.invalidate, clock=self.clock,
+                    )
+                    try:
+                        self.explorer.start()
+                    except OSError as exc:
+                        # 監看開不起來不影響存放本身：照實記下，檔案總管的改動這次不會進紀錄。
+                        log.error("沒辦法監看雲端資料夾的改動：%s", exc)
+                        self.events.record("explorer", "explorer_missed", None, reason="error", error=str(exc)[:300])
+                        self.explorer = None
                 # 傳 0 由系統挑埠號（測試用）；沒給就用設定裡的。
                 self.private_server = HttpServer(
                     create_program_app(self),
@@ -366,6 +392,9 @@ class Service:
             if server is not None:
                 server.stop()
                 setattr(self, name, None)
+        if self.explorer is not None:
+            self.explorer.stop()
+            self.explorer = None
         if self.awake is not None:
             self.awake.stop()
         if self.maintenance is not None:
@@ -374,7 +403,7 @@ class Service:
             self.power.close()
         self.private_port = self.public_port = None
         self.root = self.storage = self.shares = self.links = self.access = None
-        self.folder_quotas = None
+        self.folder_quotas = self.deleted = None
         self.power = self.activity = self.maintenance = self.awake = None
 
     def stop(self) -> None:
@@ -383,6 +412,9 @@ class Service:
             if server is not None:
                 server.stop()
                 setattr(self, name, None)
+        if self.explorer is not None:
+            self.explorer.stop()
+            self.explorer = None
         if self.awake is not None:
             self.awake.stop()
         finished = self.maintenance.join(timeout=MAINTENANCE_STOP_WAIT) if self.maintenance is not None else True

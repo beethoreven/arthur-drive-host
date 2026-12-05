@@ -13,11 +13,12 @@ import dataclasses
 import json
 import os
 import shutil
-import ssl
 import subprocess
 import urllib.error
 import urllib.request
 from typing import Any
+
+from arthur_drive_host.tls import default_context
 
 PRIVATE_HTTPS_PORT = 8443
 PUBLIC_HTTPS_PORT = 443
@@ -69,8 +70,31 @@ def _run_json(executable: str, *args: str) -> Any:
     return json.loads(completed.stdout.decode("utf-8") or "{}")
 
 
-def evaluate_status(status: dict[str, Any]) -> list[Check]:
-    """`tailscale status --json` 的內容 → 檢查結果。"""
+def personal_names() -> list[str]:
+    """這台電腦的名稱與 Windows 的使用者名稱：機器名稱裡有這些就會被公開（憑證透明度紀錄）。"""
+    import getpass
+    import socket
+
+    names = [os.environ.get("COMPUTERNAME") or socket.gethostname()]
+    try:
+        names.append(getpass.getuser())
+    except (OSError, KeyError, ImportError):
+        pass
+    return [name for name in names if name]
+
+
+def _contains_personal(label: str, names: list[str]) -> list[str]:
+    """機器名稱的第一段裡出現的個人名稱。太短（2 個字以內）的不比，免得誤報。"""
+    found = []
+    for name in names:
+        lowered = name.casefold()
+        if len(lowered) >= 3 and lowered in label.casefold() and name not in found:
+            found.append(name)
+    return found
+
+
+def evaluate_status(status: dict[str, Any], names: list[str] | None = None) -> list[Check]:
+    """`tailscale status --json` 的內容 → 檢查結果。names：不該出現在機器名稱裡的名稱（預設是這台電腦的名稱與使用者名稱）。"""
     checks: list[Check] = []
     state = status.get("BackendState")
     if state == "Running":
@@ -81,15 +105,22 @@ def evaluate_status(status: dict[str, Any]) -> list[Check]:
 
     me = status.get("Self") or {}
     dns_name = str(me.get("DNSName") or "").rstrip(".")
-    checks.append(
-        Check(
-            "機器名稱",
-            None,
-            dns_name or "（沒有名稱）",
-            "啟用 HTTPS 後這個名稱會被公開記錄在憑證透明度紀錄裡，確認不含個人資訊；"
-            "要改名請到 Tailscale 管理頁的 Machines",
+    label = dns_name.split(".", 1)[0]
+    personal = _contains_personal(label, personal_names() if names is None else names)
+    note = "啟用 HTTPS 後這個名稱會被公開記錄在憑證透明度紀錄裡"
+    if not dns_name:
+        checks.append(Check("機器名稱", None, "（沒有名稱）", "到 Tailscale 管理頁的 Machines 確認這台電腦的名稱"))
+    elif personal:
+        checks.append(
+            Check(
+                "機器名稱",
+                None,
+                f"{dns_name}：含有這台電腦的名稱或使用者名稱（{'、'.join(personal)}）；{note}",
+                "要改名請到 Tailscale 管理頁的 Machines，改成不含個人資訊的名稱",
+            )
         )
-    )
+    else:
+        checks.append(Check("機器名稱", True, f"{dns_name}（不含這台電腦的名稱與使用者名稱；{note}）"))
 
     tailnet = status.get("CurrentTailnet") or {}
     if tailnet.get("MagicDNSEnabled"):
@@ -179,7 +210,7 @@ def probe_public(url: str, timeout: float = 10.0) -> Check:
     """從這台電腦連一次公開入口（經過 Tailscale，驗證 HTTPS 憑證與轉送）。"""
     request = urllib.request.Request(f"{url}/web/v1/ping", headers={"User-Agent": "arthur-drive-host-check"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=ssl.create_default_context()) as reply:
+        with urllib.request.urlopen(request, timeout=timeout, context=default_context()) as reply:
             body = json.loads(reply.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:

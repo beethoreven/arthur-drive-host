@@ -119,7 +119,7 @@ def test_a_wiped_database_offers_the_backup_and_restores_it(tmp_path, data_dir, 
         assert reply.status_code == 200 and reply.json["state"] == "running", reply.json
         assert [app.name for app in second.apps.list()] == ["diary"], "程式與金鑰一起回來"
         assert second.db.connection().execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert any(event["action"] == "restore" for event in second.events.recent(5))
+        assert any(event["action"] == "restore_backup" for event in second.events.recent(5))
         assert call("GET", "/admin/v1/overview").json["restore_candidates"] == [], "設定好之後不再提供還原"
         assert call("POST", "/admin/v1/restore", json={"name": newest["name"]}).status_code == 409, "有設定時不能還原"
     finally:

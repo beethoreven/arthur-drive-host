@@ -4,8 +4,10 @@
 - 擁有者（設定裡的 Google 帳號）看得到、改得了全部，另外可以建資料夾、改名、移動。
 - 被分享的人只能從「某一筆分享＋底下的相對路徑」定址，寫不出分享範圍以外的路徑，
   連上層資料夾的名字都看不到。權限往下繼承；同一個人有好幾筆分享涵蓋同一個位置時取最高的。
-- 公開連結預設只能讀；擁有者可以把資料夾的連結設成「編輯」（上傳、覆蓋、刪除），這時一定要有資料夾的上限，
-  算法見 Links.usage。拿到連結的人不用登入，跟被分享的人一樣不能改名、移動、建資料夾。
+- 連結分兩種：公開（拿到連結就能看，不用登入，一定只能檢視、下載）與不公開（拿到連結、而且用任何 Google
+  帳號登入才能看）。不公開的資料夾連結可以設成「編輯」（上傳、覆蓋、刪除），這時一定要有資料夾的上限，
+  算法見 folder_quota.py。經由連結的人跟被分享的人一樣不能改名、移動、建資料夾。沒有連結的人登入了也看不到；
+  被分享的人經由連結進來時，取分享與連結兩者較高的權限。
 - 權限每個請求都現查資料庫：在阿舍雲管理收回分享、停用連結或停用整個人，下一個請求就被拒絕。
 
 分享與公開連結記的是「路徑＋當時那個項目的身分」。路徑上的東西不見了、或換成另一個，
@@ -26,7 +28,7 @@ from collections.abc import Callable, Sequence
 
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import DataRoot, PathError, Resolved, join_path, path_key, split_path
-from arthur_drive_host.db import Database, Events, link_code_hash
+from arthur_drive_host.db import Database, Events, link_code_hash, next_counter
 from arthur_drive_host.protect import protect, unprotect
 from arthur_drive_host.settings import Settings
 from arthur_drive_host.storage import BadRequest, Forbidden, Listener, NotFound
@@ -87,6 +89,8 @@ class Share:
     created_at: str
     disabled_at: str | None
     disabled_reason: str | None
+    group_id: int | None = None
+    """同一個項目、同一個權限的分享是一組（一條網址），每個人仍是一列（個別收回、個別停用）。"""
 
     @property
     def segments(self) -> tuple[str, ...]:
@@ -100,9 +104,15 @@ class Share:
     def name(self) -> str:
         return self.segments[-1] if self.segments else "雲端硬碟"
 
+    @property
+    def space(self) -> str:
+        """網頁用的空間編號：同一組的成員共用（#space=s<組的編號>）。"""
+        return f"{SHARE_SPACE_PREFIX}{self.group_id if self.group_id is not None else self.id}"
+
     def to_dict(self) -> dict[str, object]:
         return {
             "id": self.id,
+            "group_id": self.group_id,
             "path": self.path,
             "name": self.name,
             "kind": self.kind,
@@ -129,6 +139,8 @@ class Link:
     last_opened_at: str | None
     role: str = rules.VIEWER
     quota_bytes: int | None = None
+    access: str = rules.LINK_PUBLIC
+    downgraded_at: str | None = None
 
     @property
     def segments(self) -> tuple[str, ...]:
@@ -141,6 +153,11 @@ class Link:
     @property
     def editable(self) -> bool:
         return self.role == rules.EDITOR
+
+    @property
+    def signed_in(self) -> bool:
+        """不公開：要用 Google 帳號登入才能經由這條連結看。"""
+        return self.access == rules.LINK_SIGNED_IN
 
     def expired(self, now: dt.datetime) -> bool:
         expires = from_iso(self.expires_at)
@@ -165,6 +182,8 @@ class Link:
             "last_opened_at": self.last_opened_at,
             "role": self.role,
             "quota_bytes": self.quota_bytes,
+            "access": self.access,
+            "downgraded_at": self.downgraded_at,
         }
 
 
@@ -262,25 +281,107 @@ class Shares(_Items):
     table = "shares"
     label = "分享"
 
+    def _group_for(self, conn, key: str, role: str, identity: str, email: str) -> int:
+        """這個項目、這個權限的那一組（同一個項目身分）；還沒有就開一組新的。"""
+        row = conn.execute(
+            "SELECT group_id FROM shares WHERE path_key = ? AND role = ? AND item_id = ? AND email != ? "
+            "AND group_id IS NOT NULL ORDER BY disabled_at IS NOT NULL, id LIMIT 1",
+            (key, role, identity, email),
+        ).fetchone()
+        return int(row["group_id"]) if row is not None else next_counter(conn, "share_group_id")
+
     def create(self, segments: Sequence[str], email: str, role: str, *, actor: str) -> Share:
-        """把 segments 開給 email。同一個人對同一個項目已經有分享時，改成新的權限並重新套用。"""
+        """把 segments 開給 email，加進「這個項目、這個權限」那一組（沒有就開新的一組）。
+        同一個人對同一個項目已經有分享時，改成新的權限（移到那個權限的組）並重新套用。"""
         email = rules.validate_email(email)
         role = rules.validate_role(role)
         segments = tuple(segments)
         kind, identity = self._capture(segments)
         path = join_path(segments)
         now = to_iso(self._clock())
-        self.db.connection().execute(
-            "INSERT INTO shares(path, path_key, kind, item_id, email, role, created_at) VALUES(?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(path_key, email) DO UPDATE SET path = excluded.path, kind = excluded.kind, "
-            "item_id = excluded.item_id, role = excluded.role, disabled_at = NULL, disabled_reason = NULL",
-            (path, path_key(segments), kind, identity, email, role, now),
-        )
+        with self.db.transaction() as conn:
+            group_id = self._group_for(conn, path_key(segments), role, identity, email)
+            conn.execute(
+                "INSERT INTO shares(path, path_key, kind, item_id, email, role, created_at, group_id) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(path_key, email) DO UPDATE SET path = excluded.path, kind = excluded.kind, "
+                "item_id = excluded.item_id, role = excluded.role, group_id = excluded.group_id, "
+                "disabled_at = NULL, disabled_reason = NULL",
+                (path, path_key(segments), kind, identity, email, role, now, group_id),
+            )
         row = self.db.connection().execute(
             "SELECT * FROM shares WHERE path_key = ? AND email = ?", (path_key(segments), email)
         ).fetchone()
         self.events.record(actor, "share_add", path, email=email, role=role)
         return _share(row)
+
+    def plan_many(self, segments: Sequence[str], text: str, role: str) -> dict[str, list]:
+        """一次加好幾個人之前先算好會怎樣（不寫入）。text 是用半形逗號分隔的信箱，前後的空白與換行都接受。
+
+        回傳：added（會加入）、moved（已經在同一個項目另一個權限裡，會改成這個權限：{email, from_role, to_role}）、
+        invalid（格式不對，不加）、duplicates（這次重複寫的，略過）、already（已經在這一筆裡，略過）。
+        """
+        role = rules.validate_role(role)
+        segments = tuple(segments)
+        key = path_key(segments)
+        plan: dict[str, list] = {"added": [], "moved": [], "invalid": [], "duplicates": [], "already": []}
+        seen: set[str] = set()
+        existing = {row["email"]: row for row in self._rows("WHERE path_key = ?", (key,))}
+        for token in (part.strip() for part in str(text or "").split(",")):
+            if not token:
+                continue  # 例如結尾多一個逗號
+            try:
+                email = rules.validate_email(token)
+            except ValueError:
+                plan["invalid"].append(token)
+                continue
+            if email in seen:
+                plan["duplicates"].append(email)
+                continue
+            seen.add(email)
+            row = existing.get(email)
+            if row is None:
+                plan["added"].append(email)
+            elif row["role"] == role:
+                plan["already"].append(email)
+            else:
+                plan["moved"].append({"email": email, "from_role": row["role"], "to_role": role})
+        return plan
+
+    def create_many(self, segments: Sequence[str], text: str, role: str, *, actor: str) -> dict[str, object]:
+        """一次把好幾個人加進「這個項目、這個權限」那一筆：先全部檢查、算好，再在同一個交易裡寫入
+        （活動紀錄每個人一筆，也在同一個交易裡）。任何一步失敗就整批都不寫。"""
+        segments = tuple(segments)
+        plan = self.plan_many(segments, text, role)
+        role = rules.validate_role(role)
+        targets = plan["added"] + [move["email"] for move in plan["moved"]]
+        group_id = None
+        if targets:
+            kind, identity = self._capture(segments)
+            path = join_path(segments)
+            now = to_iso(self._clock())
+            moved_from = {move["email"]: move["from_role"] for move in plan["moved"]}
+            with self.db.transaction() as conn:
+                group_id = self._group_for(conn, path_key(segments), role, identity, "")
+                for email in targets:
+                    conn.execute(
+                        "INSERT INTO shares(path, path_key, kind, item_id, email, role, created_at, group_id) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(path_key, email) DO UPDATE SET path = excluded.path, kind = excluded.kind, "
+                        "item_id = excluded.item_id, role = excluded.role, group_id = excluded.group_id, "
+                        "disabled_at = NULL, disabled_reason = NULL",
+                        (path, path_key(segments), kind, identity, email, role, now, group_id),
+                    )
+                    if email in moved_from:
+                        self.events.record(actor, "share_role", path, email=email, role=role, from_role=moved_from[email])
+                    else:
+                        self.events.record(actor, "share_add", path, email=email, role=role)
+        return {**plan, "group_id": group_id}
+
+    def group_of(self, segments: Sequence[str], role: str) -> list[Share]:
+        """這個項目、這個權限的那一筆的成員（還沒有就是空的）。"""
+        rows = self._rows("WHERE path_key = ? AND role = ?", (path_key(tuple(segments)), role))
+        return [_share(row) for row in rows]
 
     def get(self, share_id: int) -> Share:
         return _share(self._verify(self._require(share_id)))
@@ -296,9 +397,12 @@ class Shares(_Items):
         return [share for share in shares if share.active]
 
     def set_role(self, share_id: int, role: str, *, actor: str) -> Share:
+        """改一個人的權限＝從原本那一組移到新權限的那一組。"""
         role = rules.validate_role(role)
         row = self._require(share_id)
-        self.db.connection().execute("UPDATE shares SET role = ? WHERE id = ?", (role, share_id))
+        with self.db.transaction() as conn:
+            group_id = self._group_for(conn, row["path_key"], role, row["item_id"], row["email"])
+            conn.execute("UPDATE shares SET role = ?, group_id = ? WHERE id = ?", (role, group_id, share_id))
         self.events.record(actor, "share_role", row["path"], id=share_id, email=row["email"], role=role)
         return self.get(share_id)
 
@@ -307,6 +411,28 @@ class Shares(_Items):
         self.db.connection().execute("DELETE FROM shares WHERE id = ?", (share_id,))
         self.events.record(actor, "share_remove", row["path"], id=share_id, email=row["email"])
         return _share(row)
+
+    def reapply(self, row_id: int, *, actor: str) -> None:
+        """重新套用整組（同一組指的是同一個項目，身分一起更新）。"""
+        row = self._require(row_id)
+        members = [row["id"]]
+        if row["group_id"] is not None:
+            members = [r["id"] for r in self._rows("WHERE group_id = ?", (row["group_id"],))]
+        for member in members:
+            super().reapply(member, actor=actor)
+
+    def group(self, group_id: int) -> list[Share]:
+        """一組的成員（含已停用的），照加入的順序。"""
+        return [_share(self._verify(row)) for row in self._rows("WHERE group_id = ?", (group_id,))]
+
+    def emails_by_path(self) -> dict[str, list[str]]:
+        """每個項目（path_key）使用中的分享給了誰。檔案頁的分享狀態顯示名字用。"""
+        found: dict[str, list[str]] = {}
+        for row in self.db.connection().execute(
+            "SELECT path_key, email FROM shares WHERE disabled_at IS NULL ORDER BY id"
+        ):
+            found.setdefault(row["path_key"], []).append(row["email"])
+        return found
 
     def counts_by_path(self) -> dict[str, int]:
         """每個項目（path_key）有幾筆使用中的分享。檔案頁用來標出分享狀態。"""
@@ -318,7 +444,7 @@ class Shares(_Items):
 
 class Links(_Items):
     table = "links"
-    label = "公開連結"
+    label = "連結"
 
     def create(
         self,
@@ -328,11 +454,12 @@ class Links(_Items):
         actor: str,
         role: str = rules.VIEWER,
         quota_bytes: int | None = None,
+        access: str = rules.LINK_PUBLIC,
     ) -> Link:
-        """建立公開連結。隨機碼 256 位元，放在網址的 # 後面（不會送到 GitHub）。"""
+        """建立連結（公開或不公開）。隨機碼 256 位元，放在網址的 # 後面（不會送到 GitHub）。"""
         segments = tuple(segments)
         kind, identity = self._capture(segments)
-        role, quota_bytes = _link_permission(kind, role, quota_bytes)
+        access, role, quota_bytes = _link_permission(kind, access, role, quota_bytes)
         now = self._clock()
         if expires_at is not None and expires_at <= now:
             raise BadRequest("到期時間要在現在之後")
@@ -349,10 +476,10 @@ class Links(_Items):
             link_id = int(row[0])
             conn.execute(
                 "INSERT INTO links(id, code, code_secret, path, path_key, kind, item_id, created_at, expires_at, role, "
-                "quota_bytes) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "quota_bytes, access) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     link_id, link_code_hash(code), protect(code), path, path_key(segments), kind, identity,
-                    to_iso(now), to_iso(expires_at), role, quota_bytes,
+                    to_iso(now), to_iso(expires_at), role, quota_bytes, access,
                 ),
             )
             conn.execute(
@@ -361,7 +488,8 @@ class Links(_Items):
                 (link_id,),
             )
         self.events.record(
-            actor, "link_add", path, id=link_id, expires_at=to_iso(expires_at), role=role, quota_bytes=quota_bytes
+            actor, "link_add", path, id=link_id, expires_at=to_iso(expires_at), role=role, quota_bytes=quota_bytes,
+            access=access,
         )
         return self.get(link_id)
 
@@ -405,24 +533,33 @@ class Links(_Items):
         *,
         permission: tuple[str, int | None] | None = None,
         expiry: tuple[dt.datetime | None] | None = None,
+        access: str | None = None,
         actor: str,
     ) -> Link:
-        """改權限與（或）到期時間。全部先檢查完才寫，寫在同一個交易裡：不會只改到一半。
+        """改公開／不公開、權限與（或）到期時間。全部先檢查完才寫，寫在同一個交易裡：不會只改到一半。
 
-        expiry 包成一個元素的 tuple，(None,) 是「不會到期」，None 是不改。
+        expiry 包成一個元素的 tuple，(None,) 是「不會到期」，None 是不改。改成公開時權限一定要是檢視
+        （同時給 permission，或本來就是檢視）。
         """
         row = self._require(link_id)
-        if permission is not None:
-            role, quota_bytes = _link_permission(row["kind"], *permission)
+        changing = permission is not None or access is not None
+        if changing:
+            role, quota_bytes = permission if permission is not None else (row["role"], row["quota_bytes"])
+            access, role, quota_bytes = _link_permission(row["kind"], access or row["access"], role, quota_bytes)
         if expiry is not None and expiry[0] is not None and expiry[0] <= self._clock():
             raise BadRequest("到期時間要在現在之後")
         with self.db.transaction() as conn:
-            if permission is not None:
-                conn.execute("UPDATE links SET role = ?, quota_bytes = ? WHERE id = ?", (role, quota_bytes, link_id))
+            if changing:
+                conn.execute(
+                    "UPDATE links SET role = ?, quota_bytes = ?, access = ? WHERE id = ?",
+                    (role, quota_bytes, access, link_id),
+                )
             if expiry is not None:
                 conn.execute("UPDATE links SET expires_at = ? WHERE id = ?", (to_iso(expiry[0]), link_id))
-        if permission is not None:
-            self.events.record(actor, "link_permission", row["path"], id=link_id, role=role, quota_bytes=quota_bytes)
+        if changing:
+            self.events.record(
+                actor, "link_permission", row["path"], id=link_id, role=role, quota_bytes=quota_bytes, access=access
+            )
         if expiry is not None:
             self.events.record(actor, "link_expiry", row["path"], id=link_id, expires_at=to_iso(expiry[0]))
         return self.get(link_id)
@@ -455,12 +592,14 @@ class Links(_Items):
         if last is None or now - last >= rules.LINK_OPEN_TOUCH:
             self.db.connection().execute("UPDATE links SET last_opened_at = ? WHERE id = ?", (to_iso(now), link.id))
 
-    def counts_by_path(self) -> dict[str, int]:
+    def counts_by_path(self, *, access: str | None = None) -> dict[str, int]:
+        """每個項目（path_key）有幾條能用的連結；給 access 只算那一種（公開或不公開）。"""
         now = to_iso(self._clock())
+        extra = " AND access = ?" if access else ""
         rows = self.db.connection().execute(
             "SELECT path_key, COUNT(*) AS n FROM links WHERE disabled_at IS NULL "
-            "AND (expires_at IS NULL OR expires_at > ?) GROUP BY path_key",
-            (now,),
+            f"AND (expires_at IS NULL OR expires_at > ?){extra} GROUP BY path_key",
+            (now, access) if access else (now,),
         )
         return {row["path_key"]: int(row["n"]) for row in rows}
 
@@ -476,6 +615,7 @@ def _share(row: sqlite3.Row) -> Share:
         created_at=row["created_at"],
         disabled_at=row["disabled_at"],
         disabled_reason=row["disabled_reason"],
+        group_id=row["group_id"],
     )
 
 
@@ -493,19 +633,25 @@ def _link(row: sqlite3.Row) -> Link:
         last_opened_at=row["last_opened_at"],
         role=row["role"],
         quota_bytes=row["quota_bytes"],
+        access=row["access"],
+        downgraded_at=row["downgraded_at"],
     )
 
 
-def _link_permission(kind: str, role: object, quota_bytes: object) -> tuple[str, int | None]:
-    """連結的權限：檢視不帶上限；編輯只給資料夾，而且一定要有上限。"""
+def _link_permission(kind: str, access: object, role: object, quota_bytes: object) -> tuple[str, str, int | None]:
+    """連結的公開／不公開與權限：公開一定只能檢視；檢視不帶上限；編輯只給不公開的資料夾，而且一定要有上限。"""
+    if access not in rules.LINK_ACCESSES:
+        raise BadRequest(f"連結要是 public（公開）或 signed_in（不公開，要登入）：{access!r}")
     role = rules.validate_role(role)
     if role == rules.VIEWER:
-        return role, None
+        return str(access), role, None
+    if access == rules.LINK_PUBLIC:
+        raise BadRequest("公開的連結（不用登入）只能檢視；要讓別人放東西進來，請改成不公開（要登入）")
     if kind != "dir":
-        raise BadRequest("只有資料夾的公開連結可以設成編輯")
+        raise BadRequest("只有資料夾的連結可以設成編輯")
     if quota_bytes is None:
-        raise BadRequest("可以編輯的公開連結一定要設資料夾的上限")
-    return role, rules.validate_link_quota(quota_bytes)
+        raise BadRequest("可以編輯的連結一定要設資料夾的上限")
+    return str(access), role, rules.validate_link_quota(quota_bytes)
 
 
 # ---------------------------------------------------------------- 人員
@@ -564,6 +710,29 @@ class People:
         cursor = self.db.connection().execute("DELETE FROM identities WHERE email = ?", (email,))
         return cursor.rowcount > 0
 
+    def set_display_name(self, email: str, name: str | None) -> str | None:
+        """擁有者替這個人設的名字（清空＝不設，改顯示 Google 給的名字或信箱）。"""
+        email = rules.validate_email(email)
+        text = (name or "").strip()[:100] or None
+        self.db.connection().execute(
+            "INSERT INTO people(email, created_at, display_name) VALUES(?, ?, ?) "
+            "ON CONFLICT(email) DO UPDATE SET display_name = excluded.display_name",
+            (email, to_iso(self._clock()), text),
+        )
+        return text
+
+    def names(self) -> dict[str, str]:
+        """信箱 → 顯示的名字：擁有者設的名字 > Google 登入時拿到的名字 > （沒有就不列，呼叫的人用信箱）。"""
+        found = {}
+        for row in self.db.connection().execute("SELECT email, name, display_name FROM people"):
+            label = (row["display_name"] or "").strip() or (row["name"] or "").strip()
+            if label:
+                found[row["email"]] = label
+        return found
+
+    def label(self, email: str, names: dict[str, str] | None = None) -> str:
+        return (names if names is not None else self.names()).get(email, email)
+
     def bound_emails(self) -> set[str]:
         return {row["email"] for row in self.db.connection().execute("SELECT email FROM identities")}
 
@@ -573,19 +742,27 @@ class People:
 
 @dataclasses.dataclass(frozen=True)
 class Principal:
-    """一個請求是誰發的。kind：owner、user（被分享的人）、link（公開連結）。"""
+    """一個請求是誰發的。kind：owner、user（被分享的人）、link（經由連結）。
+
+    經由不公開連結的請求，kind 是 link，另外帶登入的人的 email 與 session_id；owner 標出那個人是不是擁有者。
+    """
 
     kind: str
     email: str | None = None
     name: str | None = None
     link: Link | None = None
     session_id: int | None = None
+    owner: bool = False
+
+    @property
+    def is_owner(self) -> bool:
+        return self.kind == "owner" or self.owner
 
     @property
     def actor(self) -> str:
-        """寫進活動紀錄的身分。"""
+        """寫進活動紀錄的身分。經由不公開連結的是 link:<編號>:<信箱>。"""
         if self.kind == "link" and self.link is not None:
-            return f"link:{self.link.id}"
+            return f"link:{self.link.id}:{self.email}" if self.email else f"link:{self.link.id}"
         return f"web:{self.email}"
 
 
@@ -598,6 +775,8 @@ class Grant:
     role: str
     kind: str
     """空間的起點是資料夾（dir）還是單一檔案（file）。"""
+    via_link: bool = False
+    """權限來自連結本身（不是擁有者、也不是更高的分享）：可以編輯的連結要守資料夾的上限。"""
 
     @property
     def relative(self) -> tuple[str, ...]:
@@ -615,6 +794,11 @@ class Access:
         kind = "owner" if email == self.settings.owner_email else "user"
         return Principal(kind, email=email, name=name, session_id=session_id)
 
+    def link_principal(self, link: Link, *, email: str | None = None, session_id: int | None = None) -> Principal:
+        """經由連結的請求。不公開的連結要帶登入的人（email）。"""
+        owner = email is not None and email == self.settings.owner_email
+        return Principal("link", email=email, link=link, session_id=session_id, owner=owner)
+
     def has_any_access(self, email: str) -> bool:
         if email == self.settings.owner_email:
             return True
@@ -629,7 +813,7 @@ class Access:
         shares = self.shares.active_for(principal.email)
         return [
             {
-                "id": f"{SHARE_SPACE_PREFIX}{share.id}",
+                "id": share.space,
                 "name": share.name,
                 "kind": share.kind,
                 "role": self._user_role(shares, share.segments),
@@ -644,9 +828,19 @@ class Access:
         segments = base + relative
         if relative and kind == "file":
             raise NoAccess("沒有權限")  # 單一檔案的分享底下沒有東西
+        via_link = False
         if principal.kind == "user":
             assert principal.email is not None
             role = self._user_role(self.shares.active_for(principal.email), segments)
+        elif principal.kind == "link":
+            via_link = True
+            if principal.owner:
+                role, via_link = rules.OWNER, False
+            elif principal.email and not self.people.disabled(principal.email):
+                # 被分享的人經由連結進來：取分享與連結兩者較高的權限。
+                shared = self._user_role(self.shares.active_for(principal.email), segments)
+                if shared is not None and rules.ROLE_RANK[shared] > rules.ROLE_RANK[role or rules.VIEWER]:
+                    role, via_link = shared, False
         needed = {READ: rules.VIEWER, WRITE: rules.EDITOR, DELETE: rules.EDITOR, MANAGE: rules.OWNER}[action]
         if not rules.role_allows(role, needed):
             raise NoAccess("沒有權限" if action == READ else f"你的權限是「{rules.ROLE_NAMES.get(role or '', '無')}」，不能這樣做")
@@ -654,7 +848,7 @@ class Access:
             raise Forbidden("不能刪除分享或連結的起點本身")
         if action == WRITE and kind == "dir" and not relative:
             raise BadRequest("要指定檔案的位置")
-        return Grant(segments=segments, base=base, role=role or rules.VIEWER, kind=kind)
+        return Grant(segments=segments, base=base, role=role or rules.VIEWER, kind=kind, via_link=via_link)
 
     def _space(self, principal: Principal, space: str) -> tuple[tuple[str, ...], str, str | None]:
         if principal.kind == "owner":
@@ -665,16 +859,16 @@ class Access:
             link = principal.link
             if space != LINK_SPACE or link is None:
                 raise NoAccess("沒有權限")
+            if link.signed_in and not principal.email:
+                raise NoAccess("這個連結要登入才能看")
+            if principal.email and self.people.disabled(principal.email):
+                raise NoAccess("你的帳號已被停用")
             return link.segments, link.kind, link.role
         if principal.kind == "user" and principal.email and space.startswith(SHARE_SPACE_PREFIX):
             if self.people.disabled(principal.email):
                 raise NoAccess("你的帳號已被停用")
-            try:
-                share_id = int(space[len(SHARE_SPACE_PREFIX) :])
-            except ValueError:
-                raise NoAccess("沒有權限") from None
             for share in self.shares.active_for(principal.email):
-                if share.id == share_id:
+                if share.space == space:
                     return share.segments, share.kind, share.role
         raise NoAccess("沒有權限（分享可能已被收回）")
 

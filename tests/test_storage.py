@@ -394,7 +394,18 @@ def test_restore_conflict_and_alternate_location(storage, data_dir):
     assert (data_dir / "a.txt").read_bytes() == b"v2"
 
 
+def test_trash_is_kept_forever_by_default(storage, settings, clock):
+    """預設 0 天＝不自動清：擁有者自己清。仍然算進用量。"""
+    assert settings.trash_retention is None
+    put(storage, "f.bin", b"x" * 10)
+    storage.delete(("f.bin",), "test")
+    clock.advance(days=3650)
+    assert storage.trash_purge_expired() == 0
+    assert len(storage.trash_list()) == 1 and settings.usage_bytes == 10
+
+
 def test_trash_purges_after_retention(storage, root, settings, clock):
+    settings.set_int("trash_retention_days", 30)
     put(storage, "f.bin", b"x" * 10)
     storage.delete(("f.bin",), "test")
     clock.advance(days=29)
@@ -498,6 +509,7 @@ def test_cleanup_tmp_keeps_active_uploads(storage, root, data_dir):
 
 
 def test_run_maintenance(storage, root, clock, settings):
+    settings.set_int("trash_retention_days", 30)
     put(storage, "old.txt", b"x" * 10)
     put(storage, "keep.txt", b"y" * 20)
     storage.delete(("old.txt",), "test")

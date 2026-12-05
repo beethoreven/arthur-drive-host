@@ -566,7 +566,8 @@ def cmd_trash(ctx: Context, args: argparse.Namespace) -> None:
             for item in items
         ]
         print_table(["編號", "時間", "原因", "誰", "大小", "原本的位置"], rows)
-        print(f"保留 {info['retention_days']} 天後自動清掉。")
+        days = info["retention_days"]
+        print(f"保留 {days} 天後自動清掉。" if days else "不會自動清掉（要清的話用 trash empty）。")
     elif args.trash_command == "restore":
         body = {"to": args.to} if args.to else {}
         result = client.call("POST", f"/admin/v1/trash/{quoted(args.id)}/restore", body)
@@ -635,37 +636,41 @@ def cmd_link(ctx: Context, args: argparse.Namespace) -> None:
     client = ctx.admin()
     if args.link_command == "add":
         body: dict[str, object] = {"path": args.path, "expires_days": None if args.no_expiry else args.days}
+        if args.signed_in or args.edit:
+            body["access"] = rules.LINK_SIGNED_IN
         if args.edit:
             body.update(role=rules.EDITOR, quota_bytes=int(args.quota_mb * 1024**2))
         link = client.call("POST", "/admin/v1/links", body)["link"]
-        print(f"已建立 {link['path']} 的公開連結（{'不會到期' if not link['expires_at'] else '到 ' + local_text(link['expires_at'])}）。")
+        kind = "不公開（要登入）" if link["access"] == rules.LINK_SIGNED_IN else "公開（不用登入）"
+        print(f"已建立 {link['path']} 的{kind}連結（{'不會到期' if not link['expires_at'] else '到 ' + local_text(link['expires_at'])}）。")
         print(link["url"] or "還沒設定網頁的網址：設好之後用 link list 看連結。")
     elif args.link_command == "list":
         links = client.call("GET", "/admin/v1/links")["links"]
         if not links:
-            print("還沒有公開連結。")
+            print("還沒有連結。")
             return
         rows = [
             (
                 link["id"],
                 link["path"],
+                "不公開" if link["access"] == rules.LINK_SIGNED_IN else "公開",
                 local_text(link["expires_at"]) if link["expires_at"] else "不會到期",
                 f"編輯（上限 {rules.format_bytes(link['quota_bytes'])}，已用 {rules.format_bytes(link['used_bytes'] or 0)}）"
                 if link["role"] == rules.EDITOR
-                else "檢視",
+                else ("檢視（升級時從編輯降成檢視）" if link.get("downgraded") else "檢視"),
                 local_text(link["last_opened_at"]),
                 "可以用" if link["active"] else ("已到期" if link["expired"] else f"已停用（{link['disabled_reason_text'] or '手動'}）"),
                 link["url"] or "—",
             )
             for link in links
         ]
-        print_table(["編號", "項目", "到期", "權限", "最後打開", "狀態", "網址"], rows)
+        print_table(["編號", "項目", "種類", "到期", "權限", "最後打開", "狀態", "網址"], rows)
     elif args.link_command in ("disable", "enable"):
         link = client.call("POST", f"/admin/v1/links/{args.id}/{args.link_command}")["link"]
-        print(f"{link['path']} 的公開連結{'已啟用' if link['active'] else '已停用'}。")
+        print(f"{link['path']} 的連結{'已啟用' if link['active'] else '已停用'}。")
     elif args.link_command == "remove":
         client.call("DELETE", f"/admin/v1/links/{args.id}")
-        print("已刪除這條公開連結。")
+        print("已刪除這條連結。")
 
 
 def cmd_events(ctx: Context, args: argparse.Namespace) -> None:
@@ -820,18 +825,21 @@ def build_parser() -> argparse.ArgumentParser:
     share_commands.add_parser("remove", help="收回").add_argument("id", type=int)
     share.set_defaults(handler=cmd_share)
 
-    link = commands.add_parser("link", help="公開連結（有連結就能看）")
+    link = commands.add_parser("link", help="連結（公開：有連結就能看；不公開：有連結再登入）")
     link_commands = link.add_subparsers(dest="link_command", required=True, metavar="動作")
-    link_add = link_commands.add_parser("add", help="建立公開連結")
+    link_add = link_commands.add_parser("add", help="建立連結（預設公開、只能檢視）")
     link_add.add_argument("path")
     link_add.add_argument("--days", type=int, default=rules.LINK_DEFAULT_DAYS, help=f"幾天後到期（預設 {rules.LINK_DEFAULT_DAYS}）")
     link_add.add_argument("--no-expiry", action="store_true", help="不會到期")
-    link_add.add_argument("--edit", action="store_true", help="拿到連結的人可以上傳、覆蓋、刪除（只限資料夾，要有 --quota-mb）")
+    link_add.add_argument("--signed-in", action="store_true", help="不公開：拿到連結的人要用 Google 帳號登入才能看")
+    link_add.add_argument(
+        "--edit", action="store_true", help="可以上傳、覆蓋、刪除（只限資料夾；一定是不公開，資料夾上限見 --quota-mb）"
+    )
     link_add.add_argument(
         "--quota-mb", type=float, default=rules.LINK_QUOTA_DEFAULT_BYTES / 1024**2,
         help=f"可以編輯時資料夾的上限，單位 MB（預設 {rules.LINK_QUOTA_DEFAULT_BYTES // 1024**2}）",
     )
-    link_commands.add_parser("list", help="列出公開連結")
+    link_commands.add_parser("list", help="列出連結")
     for action, text in (("disable", "停用"), ("enable", "重新啟用"), ("remove", "刪除")):
         link_commands.add_parser(action, help=text).add_argument("id", type=int)
     link.set_defaults(handler=cmd_link)

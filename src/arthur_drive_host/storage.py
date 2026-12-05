@@ -6,9 +6,9 @@
 經過阿舍雲的寫入有三個保證：
 - 正式位置只會出現完整的檔案。上傳先寫進 .arthur-drive\\tmp，核對大小與
   SHA-256 之後才原子改名過去。
-- 覆蓋與刪除先進垃圾桶（.arthur-drive\\trash\\<編號>\\<原本的名稱>），保留
-  30 天（可以在阿舍雲管理裡改）。直接用檔案總管刪的走 Windows 的資源回收筒，
-  不經過這裡。
+- 覆蓋與刪除先進垃圾桶（.arthur-drive\\trash\\<編號>\\<原本的名稱>），預設不自動清
+  （可以在阿舍雲管理裡設保留天數）。直接用檔案總管刪的走 Windows 的資源回收筒，
+  不經過這裡；兩邊都從阿舍雲管理的「刪掉的東西」救回（見 recycle.py）。
 - 空間上限在讀取上傳內容之前就檢查。用量包含垃圾桶；直接用檔案總管放
   進來的檔案不擋（也擋不住），超過上限只會讓之後經過阿舍雲的上傳被拒絕。
 
@@ -46,6 +46,8 @@ from arthur_drive_host.core.paths import (
     split_path,
 )
 from arthur_drive_host.db import Database, Events
+from arthur_drive_host.explorer import OwnWrites
+from arthur_drive_host.filetypes import type_name
 from arthur_drive_host.settings import Settings
 from arthur_drive_host.timeutil import from_timestamp_ns, to_iso, utcnow
 
@@ -383,6 +385,8 @@ class Storage:
         self._active_tmp: set[str] = set()
         self._locks = PathLocks()
         self.listeners: list[Listener] = []
+        self.own_writes = OwnWrites()
+        """動手改雲端資料夾之前先登記：監看檔案總管的改動時，服務自己做的不重複記（見 explorer.py）。"""
 
     # ------------------------------------------------------------ 啟動與維護
 
@@ -448,6 +452,7 @@ class Storage:
             "name": target.segments[-1] if target.segments else "",
             "path": target.display,
             "type": "dir" if target.is_dir else "file",
+            "type_name": type_name(target.segments[-1] if target.segments else "", is_dir=target.is_dir),
             "mtime": iso_from_ns(target.mtime_ns),
         }
         if target.is_file:
@@ -479,12 +484,20 @@ class Storage:
                 if is_link(st):
                     continue
                 if stat.S_ISDIR(st.st_mode):
-                    entries.append({"name": entry.name, "type": "dir", "mtime": iso_from_ns(st.st_mtime_ns)})
+                    entries.append(
+                        {
+                            "name": entry.name,
+                            "type": "dir",
+                            "type_name": type_name(entry.name, is_dir=True),
+                            "mtime": iso_from_ns(st.st_mtime_ns),
+                        }
+                    )
                 elif stat.S_ISREG(st.st_mode):
                     entries.append(
                         {
                             "name": entry.name,
                             "type": "file",
+                            "type_name": type_name(entry.name),
                             "size": st.st_size,
                             "mtime": iso_from_ns(st.st_mtime_ns),
                         }
@@ -581,6 +594,7 @@ class Storage:
             self._insert_trash_row(trash_id, segments, kind, size, actor, "delete")
             try:
                 os.mkdir(slot)
+                self.own_writes.claim(segments, subtree=True)
                 os.rename(target.path, destination)
             except OSError as exc:
                 _rmdir_quietly(slot)
@@ -647,6 +661,8 @@ class Storage:
                 raise Exists(f"{target.display} 已經有同名的項目")
             if not self.root.resolve(new[:-1]).is_dir:
                 raise NotFound("要放的資料夾不存在")
+            self.own_writes.claim(old, subtree=True)
+            self.own_writes.claim(new, subtree=True)
             try:
                 os.rename(source.path, target.path)
             except FileNotFoundError:
@@ -686,6 +702,7 @@ class Storage:
                     self._ensure_parent_dirs(upload.segments)
                 elif not self.root.resolve(upload.segments[:-1]).is_dir:
                     raise NotFound("要放的資料夾不存在了")
+                self.own_writes.claim(upload.segments)
                 if target.is_file and target.size == upload.size and self._hash_or_none(target) == digest:
                     _remove_quietly(upload.tmp_path)
                     state = "unchanged"
@@ -781,8 +798,9 @@ class Storage:
     def _ensure_dirs(self, segments: Sequence[str]) -> None:
         """一段一段建好 segments 的每一層資料夾。路上遇到檔案或連結就拒絕。"""
         current = self.root.path
-        for segment in segments:
+        for depth, segment in enumerate(segments, start=1):
             current = os.path.join(current, segment)
+            self.own_writes.claim(tuple(segments)[:depth])
             try:
                 os.mkdir(current)
             except FileExistsError:
@@ -913,6 +931,7 @@ class Storage:
                 if target.exists:
                     raise Exists(f"{target.display} 已經有同名的項目，請指定其他位置")
                 self._ensure_parent_dirs(segments)
+                self.own_writes.claim(segments, subtree=True)
                 try:
                     os.rename(source, target.path)
                 except OSError as exc:
@@ -924,7 +943,10 @@ class Storage:
         return {"path": target.display, "trash_id": trash_id, "kind": row["kind"], "size": row["size"]}
 
     def trash_purge_expired(self) -> int:
-        cutoff = to_iso(self._clock() - self.settings.trash_retention)
+        retention = self.settings.trash_retention
+        if retention is None:  # 0 天：不自動清
+            return 0
+        cutoff = to_iso(self._clock() - retention)
         rows = self.db.connection().execute("SELECT id FROM trash WHERE deleted_at < ?", (cutoff,)).fetchall()
         removed = sum(1 for row in rows if self._remove_trash_item(row["id"]))
         if removed:

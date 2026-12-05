@@ -36,8 +36,10 @@ HTTP_ERROR_CODES = {
 }
 
 
-def error(status: int, code: str, message: str, *, retry_after: int | None = None) -> Response:
-    response = jsonify({"error": code, "message": message})
+def error(
+    status: int, code: str, message: str, *, retry_after: int | None = None, extra: dict | None = None
+) -> Response:
+    response = jsonify({"error": code, "message": message, **(extra or {})})
     response.status_code = status
     if retry_after is not None:
         response.headers["Retry-After"] = str(retry_after)
@@ -96,7 +98,8 @@ def install_common(app: Flask) -> None:
 
     @app.errorhandler(StorageError)
     def storage_error(exc: StorageError):
-        return error(exc.status, exc.code, exc.message, retry_after=exc.retry_after)
+        # extra：可以照實告訴呼叫端的補充（例如救回時同名已存在，建議的新名稱）。
+        return error(exc.status, exc.code, exc.message, retry_after=exc.retry_after, extra=exc.extra)
 
     @app.errorhandler(PathError)
     def path_error(exc: PathError):

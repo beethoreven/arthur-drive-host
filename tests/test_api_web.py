@@ -473,3 +473,17 @@ def test_changing_the_owner_signs_out_both_addresses(web, configured, photos):
     assert caller("PATCH", "/admin/v1/settings", json={"owner_email": FRIEND}).status_code == 200
     assert web.get("/web/v1/me", headers=friend_headers).status_code == 401
     assert web.get("/web/v1/me", headers=owner_headers).status_code == 401
+
+
+# ---------------------------------------------------------------- 分享的網址（#space=s<編號>）
+
+
+def test_owner_opening_a_share_url_is_told_where_it_is(web, configured, photos):
+    space = share(configured, "相片")
+    owner = login(web, OWNER)
+    reply = web.get(f"/web/v1/shares/{space[1:]}/location", headers=owner)
+    assert reply.status_code == 200 and reply.json == {"space": "drive", "path": "相片", "kind": "dir", "active": True}
+    assert web.get("/web/v1/shares/999/location", headers=owner).status_code == 404
+    friend = login(web, FRIEND)
+    assert web.get(f"/web/v1/shares/{space[1:]}/location", headers=friend).status_code == 403, "被分享的人不該知道上層的路徑"
+    assert web.get(f"/web/v1/spaces/{space}/entries", headers=friend).status_code == 200, "被分享的人照舊用 s<編號> 打開"

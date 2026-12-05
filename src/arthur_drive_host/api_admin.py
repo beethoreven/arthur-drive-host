@@ -85,6 +85,19 @@ def create_admin_app(service: Service) -> Flask:
     def storage():
         return service.require_storage()
 
+    def with_actor_names(events: list[dict[str, object]]) -> list[dict[str, object]]:
+        """紀錄的操作者有信箱（web:<信箱>、link:<編號>:<信箱>）時，附上那個人顯示的名字（actor_name）。"""
+        names = service.people.names() if service.storage is not None else {}
+        for event in events:
+            actor = str(event["actor"])
+            email = None
+            if actor.startswith("web:"):
+                email = actor[4:]
+            elif actor.startswith("link:") and actor.count(":") >= 2:
+                email = actor.split(":", 2)[2]
+            event["actor_name"] = names.get(email, email) if email else None
+        return events
+
     def body() -> dict:
         return read_json() if (request.content_length or 0) > 0 else {}
 
@@ -136,7 +149,7 @@ def create_admin_app(service: Service) -> Flask:
                 "owner_email": settings.owner_email,
                 "web_url": settings.web_url,
             },
-            "recent_events": service.events.recent(10),
+            "recent_events": with_actor_names(service.events.recent(10)),
             "last_checks": service.last_checks,
             # 還沒有雲端資料夾時（第一次，或資料庫被清空）才列：阿舍雲管理照這個提供還原。
             "restore_candidates": service.backups.candidates() if not settings.data_root else [],
@@ -175,7 +188,7 @@ def create_admin_app(service: Service) -> Flask:
             service.restore(name)
         except FileNotFoundError as exc:
             raise NotFound(str(exc)) from None
-        service.events.record(ACTOR, "restore", None, backup=name, data_root=settings.data_root)
+        service.events.record(ACTOR, "restore_backup", None, backup=name, data_root=settings.data_root)
         return {"state": service.state, "data_root": settings.data_root, "ports": service.ports()}
 
     # ------------------------------------------------------------ 設定
@@ -380,19 +393,28 @@ def create_admin_app(service: Service) -> Flask:
             raise NotFound(f"找不到：{target.display or '/'}")
         share_counts = service.shares.counts_by_path()
         link_counts = service.links.counts_by_path()
-        here = {
-            "path": join_path(segments),
-            "local_path": target.path,
-            "shares": share_counts.get(path_key(segments), 0),
-            "links": link_counts.get(path_key(segments), 0),
-        }
+        signed_in_counts = service.links.counts_by_path(access=rules.LINK_SIGNED_IN)
+        shared_with = service.shares.emails_by_path()
+        names = service.people.names()
+
+        def sharing(key: str) -> dict[str, object]:
+            links = link_counts.get(key, 0)
+            signed_in = signed_in_counts.get(key, 0)
+            return {
+                "shares": share_counts.get(key, 0),
+                # 分享給誰（顯示的名字，照名字排序）：檔案頁的分享狀態寫名字，不只寫幾筆。
+                "share_names": sorted((names.get(email, email) for email in shared_with.get(key, [])), key=str.casefold),
+                "links": links,
+                "public_links": links - signed_in,
+                "signed_in_links": signed_in,
+            }
+
+        here = {"path": join_path(segments), "local_path": target.path, **sharing(path_key(segments))}
         if not target.is_dir:
             return {**store.describe(target), **here, "entries": None}
         entries = store.list_dir(target)
         for entry in entries:
-            key = path_key(segments + (str(entry["name"]),))
-            entry["shares"] = share_counts.get(key, 0)
-            entry["links"] = link_counts.get(key, 0)
+            entry.update(sharing(path_key(segments + (str(entry["name"]),))))
         return {"type": "dir", **here, "entries": entries}
 
     @app.post("/admin/v1/files/<action>")
@@ -432,16 +454,57 @@ def create_admin_app(service: Service) -> Flask:
 
     # ------------------------------------------------------------ 分享
 
-    def share_dict(share) -> dict[str, object]:
+    def share_url(share) -> str | None:
+        # 直接打開那一筆分享（網頁認得 #space=s<組的編號>，同一組的人共用；沒登入時網址留著，登入後照它打開）。
+        web_url = settings.web_url
+        return f"{web_url}#space={share.space}" if web_url else None
+
+    def share_dict(share, names: dict[str, str] | None = None) -> dict[str, object]:
         item = share.to_dict()
         item["disabled_reason_text"] = REASON_NAMES.get(share.disabled_reason or "", share.disabled_reason)
-        item["url"] = settings.web_url
+        item["url"] = share_url(share)
+        item["person_name"] = service.people.label(share.email, names)
         return item
+
+    def group_dicts(shares, names: dict[str, str]) -> list[dict[str, object]]:
+        """同一個項目、同一個權限的分享合成一筆（分享頁一筆一行）。成員照名字排序。"""
+        groups: dict[object, list] = {}
+        for share in shares:
+            groups.setdefault(share.group_id if share.group_id is not None else f"row{share.id}", []).append(share)
+        result = []
+        for members in groups.values():
+            first = members[0]
+            listed = sorted(
+                (share_dict(member, names) for member in members), key=lambda m: (str(m["person_name"]).casefold(), m["email"])
+            )
+            active = [m for m in listed if m["active"]]
+            result.append(
+                {
+                    "id": first.group_id,
+                    "space": first.space,
+                    "path": first.path,
+                    "name": first.name,
+                    "kind": first.kind,
+                    "role": first.role,
+                    "url": share_url(first),
+                    "created_at": min(member.created_at for member in members),
+                    "active": bool(active),
+                    "members_text": "、".join(str(m["person_name"]) for m in listed),
+                    "members": listed,
+                }
+            )
+        return result
 
     @app.get("/admin/v1/shares")
     def list_shares():
         storage()
-        return {"shares": [share_dict(share) for share in service.shares.list()], "web_url": settings.web_url}
+        names = service.people.names()
+        shares = service.shares.list()
+        return {
+            "shares": [share_dict(share, names) for share in shares],
+            "groups": group_dicts(shares, names),
+            "web_url": settings.web_url,
+        }
 
     @app.post("/admin/v1/shares")
     def add_share():
@@ -455,6 +518,28 @@ def create_admin_app(service: Service) -> Flask:
             actor=ACTOR,
         )
         return {"share": share_dict(share)}, 201
+
+    @app.post("/admin/v1/shares/batch")
+    def add_shares():
+        """一次加好幾個人：emails 是用半形逗號分隔的信箱（也接受清單）。dry_run 時只回傳會怎樣、不寫入；
+        正式送出時全部檢查過才在一個交易裡寫入。"""
+        storage()
+        data = body()
+        segments = segments_of(data.get("path"), allow_root=False)
+        emails = data.get("emails", "")
+        if isinstance(emails, list) and all(isinstance(item, str) for item in emails):
+            emails = ",".join(emails)
+        if not isinstance(emails, str):
+            raise BadRequest("emails 要是用半形逗號分隔的信箱（字串），或信箱的清單")
+        role = str(data.get("role", ""))
+        if data.get("dry_run"):
+            result: dict[str, object] = {**service.shares.plan_many(segments, emails, role), "group_id": None}
+        else:
+            result = service.shares.create_many(segments, emails, role, actor=ACTOR)
+        members = service.shares.group_of(segments, rules.validate_role(role))
+        result["url"] = share_url(members[0]) if members else None
+        result["group_id"] = members[0].group_id if members else result["group_id"]
+        return result
 
     @app.patch("/admin/v1/shares/<int:share_id>")
     def change_share(share_id: int):
@@ -499,15 +584,39 @@ def create_admin_app(service: Service) -> Flask:
 
         if owner:
             person(owner)
+        names = service.people.names()
         for email, row in service.people.rows().items():
             entry = person(email)
-            entry.update(name=row["name"], disabled=row["disabled_at"] is not None, last_login_at=row["last_login_at"])
+            entry.update(
+                name=row["name"],
+                display_name=row["display_name"],
+                disabled=row["disabled_at"] is not None,
+                last_login_at=row["last_login_at"],
+            )
         for share in service.shares.list():
-            person(share.email)["shares"].append(share_dict(share))
+            person(share.email)["shares"].append(share_dict(share, names))
         for session in service.sessions.list():
             person(session.email)["sessions"].append(session.to_dict())
+        for entry in people.values():
+            entry.setdefault("display_name", None)
+            # 顯示的名字：擁有者設的 > Google 登入時拿到的 > 信箱。
+            entry["label"] = names.get(str(entry["email"]), str(entry["email"]))
         ordered = sorted(people.values(), key=lambda item: (not item["owner"], str(item["email"])))
         return {"people": ordered}
+
+    @app.patch("/admin/v1/people/<email>")
+    def edit_person(email: str):
+        """改這個人的名字（擁有者自己設的；空的＝不設）。"""
+        email = rules.validate_email(email)
+        data = body()
+        if "display_name" not in data:
+            raise BadRequest("要給 display_name（空字串或 null＝不設）")
+        value = data["display_name"]
+        if value is not None and not isinstance(value, str):
+            raise BadRequest("display_name 要是字串")
+        name = service.people.set_display_name(email, value)
+        service.events.record(ACTOR, "person_name", None, email=email, name=name)
+        return {"email": email, "display_name": name, "label": service.people.label(email)}
 
     @app.post("/admin/v1/people/<email>/<action>")
     def person_action(email: str, action: str):
@@ -554,6 +663,7 @@ def create_admin_app(service: Service) -> Flask:
         item["url"] = f"{web_url}#link={link.code}" if web_url and link.code else None
         item["code_lost"] = link.code is None
         item["used_bytes"] = service.require_folder_quotas().usage(link.segments) if link.editable else None
+        item["downgraded"] = link.downgraded_at is not None
         return item
 
     def expiry_from(data: dict) -> dt.datetime | None:
@@ -582,6 +692,7 @@ def create_admin_app(service: Service) -> Flask:
             actor=ACTOR,
             role=data.get("role", rules.VIEWER),
             quota_bytes=data.get("quota_bytes"),
+            access=data.get("access", rules.LINK_PUBLIC),
         )
         return {"link": link_dict(link)}, 201
 
@@ -598,16 +709,43 @@ def create_admin_app(service: Service) -> Flask:
         data = body()
         expiry = "expires_at" in data or "expires_days" in data
         permission = "role" in data
-        if not expiry and not permission:
-            raise BadRequest("要給 expires_at、expires_days 或 role（可以編輯時再加 quota_bytes）")
+        if not expiry and not permission and "access" not in data:
+            raise BadRequest("要給 expires_at、expires_days、access 或 role（可以編輯時再加 quota_bytes）")
         # 全部先檢查完才寫：到期時間填錯時，權限也不會先被改掉。
         link = service.links.update(
             link_id,
             permission=(data["role"], data.get("quota_bytes")) if permission else None,
             expiry=(expiry_from(data),) if expiry else None,
+            access=data.get("access"),
             actor=ACTOR,
         )
         return {"link": link_dict(link)}
+
+    @app.get("/admin/v1/links/<int:link_id>/visitors")
+    def link_visitors(link_id: int):
+        """不公開的連結：誰（信箱）打開過、第一次與最後一次的時間、打開了幾次。只看還留在活動紀錄裡的（90 天）。"""
+        storage()
+        service.links.get(link_id)
+        visitors: dict[str, dict[str, object]] = {}
+        names = service.people.names()
+        before = None
+        while True:
+            batch = service.events.query(limit=1000, before_id=before, actor=f"link:{link_id}", action="link_open")
+            for event in batch:
+                email = event["detail"].get("email")
+                if not email:
+                    continue
+                entry = visitors.setdefault(
+                    str(email),
+                    {"email": email, "name": names.get(str(email), str(email)), "first_at": event["at"], "last_at": event["at"], "count": 0},
+                )
+                entry["count"] = int(entry["count"]) + 1
+                entry["first_at"] = event["at"]  # 由新到舊，最後看到的是最早的
+            if len(batch) < 1000:
+                break
+            before = batch[-1]["id"]
+        ordered = sorted(visitors.values(), key=lambda item: str(item["last_at"]), reverse=True)
+        return {"visitors": ordered}
 
     @app.delete("/admin/v1/links/<int:link_id>")
     def remove_link(link_id: int):
@@ -640,6 +778,43 @@ def create_admin_app(service: Service) -> Flask:
     def empty_trash():
         return {"removed": storage().trash_empty(actor=ACTOR)}
 
+    # ------------------------------------------------------------ 刪掉的東西（阿舍雲垃圾桶＋Windows 資源回收筒）
+
+    @app.get("/admin/v1/deleted")
+    def list_deleted():
+        store = storage()
+        items = service.require_deleted().list()
+        report = store.usage_report(with_trash=True)
+        return {
+            "items": items,
+            "retention_days": settings.get_int("trash_retention_days"),
+            "trash_folder": store.root.trash_dir,
+            "trash_count": report["trash_count"],
+            "trash_size": report["trash_size"],
+        }
+
+    def rename_flag(data: dict) -> bool:
+        value = data.get("rename", False)
+        if not isinstance(value, bool):
+            raise BadRequest("rename 要是 true 或 false")
+        return value
+
+    @app.post("/admin/v1/deleted/restore")
+    def restore_deleted():
+        data = body()
+        item_id = data.get("id")
+        if not isinstance(item_id, str) or not item_id:
+            raise BadRequest("要給 id（從 GET /admin/v1/deleted 來）")
+        return service.require_deleted().restore(item_id, rename=rename_flag(data), actor=ACTOR)
+
+    @app.post("/admin/v1/events/<int:event_id>/restore")
+    def restore_event(event_id: int):
+        data = body()
+        event = service.events.get(event_id)
+        if event is None:
+            raise NotFound("活動紀錄裡沒有這一筆（可能超過 90 天被清掉了）")
+        return service.require_deleted().restore_event(event, rename=rename_flag(data), actor=ACTOR)
+
     @app.post("/admin/v1/usage/rescan")
     def rescan():
         store = storage()
@@ -660,13 +835,13 @@ def create_admin_app(service: Service) -> Flask:
                 raise BadRequest(f"{name} 要是整數") from None
 
         return {
-            "events": service.events.query(
+            "events": with_actor_names(service.events.query(
                 limit=number("limit") or 100,
                 before_id=number("before"),
                 actor=request.args.get("actor") or None,
                 action=request.args.get("action") or None,
                 text=request.args.get("q") or None,
-            )
+            ))
         }
 
     @app.get("/admin/v1/checks")

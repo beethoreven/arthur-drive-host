@@ -224,7 +224,7 @@ def test_file_actions_keep_shares_and_trash_in_step(admin, service, data_dir, ph
     assert not (data_dir / "整理" / "照片").exists()
     assert not service.shares.list()[0].active, "經過阿舍雲刪掉的項目，分享跟著停用"
     trash = admin("GET", "/admin/v1/trash").json
-    assert [item["id"] for item in trash["items"]] == [deleted["trash_id"]] and trash["retention_days"] == 30
+    assert [item["id"] for item in trash["items"]] == [deleted["trash_id"]] and trash["retention_days"] == 0, "預設不自動清"
     assert admin("POST", f"/admin/v1/trash/{deleted['trash_id']}/restore").status_code == 200
     assert (data_dir / "整理" / "照片" / "a.jpg").is_file()
     assert service.shares.list()[0].active, "從垃圾桶救回，分享跟著恢復"
@@ -264,7 +264,7 @@ def test_trash_purge_and_empty(admin, data_dir):
 def test_shares(admin, service, photos):
     admin("PATCH", "/admin/v1/settings", json={"web_url": "https://someone.github.io/"})
     created = share(admin, email="Friend@Gmail.com").json["share"]
-    assert created["email"] == FRIEND and created["url"] == "https://someone.github.io/"
+    assert created["email"] == FRIEND and created["url"] == f"https://someone.github.io/#space=s{created['id']}", "直接打開那一筆分享"
     assert share(admin, path="").status_code == 400, "不能把整個雲端硬碟開給別人"
     assert share(admin, role="owner").status_code == 400
     assert share(admin, email="not-an-email").status_code == 400

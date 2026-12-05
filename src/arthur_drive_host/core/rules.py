@@ -26,7 +26,10 @@ QUOTA_DEFAULT_GB = 500
 MIN_FREE_DISK_GB = 20
 MIN_FREE_DISK_BYTES = MIN_FREE_DISK_GB * GB
 
-TRASH_RETENTION_DAYS = 30
+TRASH_RETENTION_DAYS = 0
+"""垃圾桶保留天數的預設：0＝不自動清（擁有者自己清）。仍然算進空間上限。"""
+OLD_TRASH_RETENTION_DEFAULT = 30
+"""0.2.0 以前的預設值。升級到資料庫版本 6 時，還是這個值的設定改成 0。"""
 EVENT_RETENTION = dt.timedelta(days=90)
 
 # 別人（被分享的人）經過網頁上傳的單一檔案上限。你自己不受這個限制。
@@ -37,7 +40,7 @@ SETTING_LIMITS: dict[str, tuple[int, int, int]] = {
     "quota_gb": (QUOTA_MIN_GB, QUOTA_MAX_GB, QUOTA_DEFAULT_GB),
     "min_free_disk_gb": (1, 1000, MIN_FREE_DISK_GB),
     "others_file_limit_mb": (1, 100 * 1024, OTHERS_FILE_LIMIT_MB),
-    "trash_retention_days": (1, 365, TRASH_RETENTION_DAYS),
+    "trash_retention_days": (0, 3650, TRASH_RETENTION_DAYS),
     # 預設的埠號刻意放在 Windows 隨機分配的範圍（49152–65535）之外：那個範圍裡的埠，
     # 系統隨時會分給別的連線（包括服務自己的管理入口，它用 0 請系統挑），Hyper-V／WSL 也會整段保留，
     # 開機後偶爾就綁不上。
@@ -48,7 +51,7 @@ SETTING_NAMES = {
     "quota_gb": "空間上限（GB）",
     "min_free_disk_gb": "硬碟至少要留的空間（GB）",
     "others_file_limit_mb": "別人上傳的單檔上限（MB）",
-    "trash_retention_days": "垃圾桶保留天數",
+    "trash_retention_days": "垃圾桶保留天數（0＝不自動清）",
     "private_port": "私人入口的埠號",
     "public_port": "公開入口的埠號",
 }
@@ -79,6 +82,9 @@ SESSION_TOUCH_INTERVAL = dt.timedelta(hours=1)
 """「最後使用時間」最多每小時寫一次資料庫（過期是以 90 天計，一小時的誤差無關緊要）。"""
 TICKET_TTL = dt.timedelta(seconds=60)
 """下載用的一次性票，發出後多久內有效。"""
+LINK_PUBLIC, LINK_SIGNED_IN = "public", "signed_in"
+LINK_ACCESSES = (LINK_PUBLIC, LINK_SIGNED_IN)
+"""連結的兩種：公開（不用登入，一定只能檢視）、不公開（拿到連結再用任何 Google 帳號登入，可以設檢視或編輯）。"""
 LINK_DEFAULT_DAYS = 30
 """公開連結預設多久後到期。"""
 LINK_OPEN_TOUCH = dt.timedelta(minutes=1)
@@ -86,7 +92,7 @@ LINK_OPEN_TOUCH = dt.timedelta(minutes=1)
 LINK_QUOTA_MIN_BYTES = 10 * 1024**2
 LINK_QUOTA_MAX_BYTES = 1000 * 1024**3
 LINK_QUOTA_DEFAULT_BYTES = 1024**3
-"""可以編輯的公開連結一定要有資料夾的上限（拿到連結的人不用登入，不設上限就能把空間灌滿）：10 MB 到 1000 GB，預設 1 GB。"""
+"""可以編輯的（不公開）連結一定要有資料夾的上限（任何 Google 帳號都能登入，不設上限就能把空間灌滿）：10 MB 到 1000 GB，預設 1 GB。"""
 FOLDER_USAGE_TTL = dt.timedelta(seconds=60)
 """資料夾的用量算一次要整個走過資料夾：算好後這麼久之內直接用（經過阿舍雲的上傳即時加上去），
 直接用檔案總管放進去的最晚這麼久之後算進來。"""

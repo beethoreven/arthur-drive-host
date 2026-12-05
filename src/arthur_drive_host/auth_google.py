@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import dataclasses
 import re
-import ssl
 import threading
 import time
 import urllib.error
@@ -21,6 +20,8 @@ import urllib.request
 from google.auth import exceptions as google_exceptions
 from google.auth import transport
 from google.oauth2 import id_token
+
+from arthur_drive_host.tls import default_context
 
 CLOCK_SKEW_SECONDS = 10
 FETCH_TIMEOUT = 10.0
@@ -64,7 +65,7 @@ class UrllibRequest(transport.Request):
 
     def __init__(self, *, timeout: float = FETCH_TIMEOUT) -> None:
         self._timeout = timeout
-        self._context = ssl.create_default_context()
+        self._context = default_context()
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, _Response]] = {}
 

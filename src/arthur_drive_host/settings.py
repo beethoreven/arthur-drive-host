@@ -92,8 +92,10 @@ class Settings:
         return self.get_int("others_file_limit_mb") * rules.MB
 
     @property
-    def trash_retention(self) -> dt.timedelta:
-        return dt.timedelta(days=self.get_int("trash_retention_days"))
+    def trash_retention(self) -> dt.timedelta | None:
+        """垃圾桶裡的東西放多久之後自動清掉；None＝不自動清（設成 0 天）。"""
+        days = self.get_int("trash_retention_days")
+        return dt.timedelta(days=days) if days > 0 else None
 
     @property
     def usage_bytes(self) -> int:

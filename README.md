@@ -50,7 +50,7 @@ arthur-drive/                      （專案外層，本身不部署）
           權限 → 路徑安全層 → 存放 → 雲端資料夾
 ```
 
-服務裡另外有兩件常駐的事：清醒管理（時段內撐住不睡、時段開始時叫醒電腦），以及維護工作（服務啟動與每個時段開始時：清暫存、清過期的垃圾桶、紀錄與登入憑證、重新計算用量）。
+服務裡另外有三件常駐的事：清醒管理（時段內撐住不睡、時段開始時叫醒電腦）、監看雲端資料夾（檔案總管做的改動寫進活動紀錄），以及維護工作（服務啟動與每個時段開始時：清暫存、清過期的垃圾桶（有設保留天數時）、紀錄與登入憑證、重新計算用量）。
 
 資料放在兩個地方：
 
@@ -66,7 +66,7 @@ arthur-drive/                      （專案外層，本身不部署）
 ├── …你自己放的任何檔案…
 └── .arthur-drive\                 （隱藏；服務自己用，三個入口都碰不到）
     ├── tmp\                       （上傳中的暫存檔）
-    └── trash\<編號>\<原本的名稱>    （垃圾桶，預設留 30 天）
+    └── trash\<編號>\<原本的名稱>    （垃圾桶，預設不自動清）
 ```
 
 ### 為什麼自己寫服務，不用現成的檔案伺服器
@@ -185,12 +185,23 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 
 - 擁有者（設定裡的 Google 帳號）看得到、改得了全部，另外可以建資料夾、改名、移動。
 - 被分享的人只能用「某一筆分享＋底下的相對路徑」定址，寫不出分享範圍以外的路徑，連上層資料夾的名字都看不到。權限往下繼承；同一個人有好幾筆分享涵蓋同一個位置時取最高的。檢視＝清單、預覽、下載；編輯＝再加上傳新檔、覆蓋、刪除（進垃圾桶）。不能改名、移動、建資料夾，也不能再分享。
-- 公開連結預設只能讀。資料夾的連結可以設成「編輯」（上傳、覆蓋、刪除；跟被分享的人一樣不能改名、移動、建資料夾），這時一定要設資料夾的上限（10 MB 到 1000 GB）：那個資料夾現在的總大小，加上原本在那裡、現在在垃圾桶的項目，都算在內，不然拿到連結的人可以一直上傳再刪除，把垃圾桶塞滿整個阿舍雲的空間；擁有者清掉垃圾桶就空出來。上傳前與上傳時各查一次，正在傳的先算進去，同時好幾個上傳也不會一起超過。檢查的是涵蓋那個位置的每一條可以編輯的連結：同一個資料夾開兩條連結、或資料夾裡面又開一條上限比較大的連結，每一條的上限都要守住，換一條連結繞不過去。資料夾的用量算一次要整個走過資料夾，所以照資料夾記下來 60 秒，經過阿舍雲的上傳即時加上去，移動、救回、清垃圾桶之後重算；走資料夾不在全服務共用的鎖裡做。資料夾在檔案總管裡改名或搬走後，舊位置的垃圾不再算進來。網址帶 256 位元的隨機碼（放在網頁網址的 `#` 後面，不會送到 GitHub），預設 30 天到期。資料庫裡只存隨機碼的 SHA-256（查詢用）與用 Windows DPAPI 加密過的隨機碼（阿舍雲管理顯示網址用，只有這台電腦的這個 Windows 使用者解得開）：資料庫或備份被複製走，裡面的連結不能直接用。在別台電腦或用別的使用者還原備份時，連結照樣能用，只是阿舍雲管理顯示不出網址，要再傳給別人就重新建一條；「最後被打開的時間」最多每分鐘寫一次。
+- 三層，跟分享一樣是對某個檔案或資料夾設，資料夾往下涵蓋裡面的東西：
+  - **公開**：有連結就能看，不用登入，一定只能檢視、下載（可以編輯的公開連結在升級到 0.3.0 時降成檢視，`links.downgraded_at` 記下時間、活動紀錄記一筆 `link_downgraded`）。
+  - **不公開**：要有連結、而且用任何 Google 帳號登入才能看。沒有連結的人登入了也看不到：從不公開連結進來的登入（`POST /web/v1/auth/login` 帶 `link`）即使那個帳號沒有被分享任何東西也能成功，但發的登入憑證只看得到那條連結。請求同時帶連結（`X-Arthur-Link`）與登入憑證；沒登入回 401 `login_required`。每次被打開都記下是誰（`link_open`，actor 是 `link:<編號>:<信箱>`），第一次登入另記一筆 `first_login`；管理入口的 `GET /admin/v1/links/<編號>/visitors` 列出誰打開過。
+  - **隱私**：只有被分享的人（上一項的分享）。被分享的人經由連結進來時，取分享與連結兩者較高的權限；那時不受連結的資料夾上限限制。
+  - 授權仍然只經過 `Access.authorize`；停用的帳號經由連結也擋。
+- 不公開的資料夾連結可以設成「編輯」（上傳、覆蓋、刪除；跟被分享的人一樣不能改名、移動、建資料夾），這時一定要設資料夾的上限（10 MB 到 1000 GB）：那個資料夾現在的總大小，加上原本在那裡、現在在垃圾桶的項目，都算在內，不然拿到連結的人可以一直上傳再刪除，把垃圾桶塞滿整個阿舍雲的空間；擁有者清掉垃圾桶就空出來。上傳前與上傳時各查一次，正在傳的先算進去，同時好幾個上傳也不會一起超過。檢查的是涵蓋那個位置的每一條可以編輯的連結：同一個資料夾開兩條連結、或資料夾裡面又開一條上限比較大的連結，每一條的上限都要守住，換一條連結繞不過去。資料夾的用量算一次要整個走過資料夾，所以照資料夾記下來 60 秒，經過阿舍雲的上傳即時加上去，移動、救回、清垃圾桶之後重算；走資料夾不在全服務共用的鎖裡做。資料夾在檔案總管裡改名或搬走後，舊位置的垃圾不再算進來。網址帶 256 位元的隨機碼（放在網頁網址的 `#` 後面，不會送到 GitHub），預設 30 天到期。資料庫裡只存隨機碼的 SHA-256（查詢用）與用 Windows DPAPI 加密過的隨機碼（阿舍雲管理顯示網址用，只有這台電腦的這個 Windows 使用者解得開）：資料庫或備份被複製走，裡面的連結不能直接用。在別台電腦或用別的使用者還原備份時，連結照樣能用，只是阿舍雲管理顯示不出網址，要再傳給別人就重新建一條；「最後被打開的時間」最多每分鐘寫一次。
 - 網頁入口的每一條路由都經過同一個授權函式（`Access.authorize`）。
 - 分享與連結記的是「路徑＋當時那個項目的身分」。路徑上的東西不見了、或換成另一個，就自動停用並在阿舍雲管理標出來，不會默默套到後來新建的同名資料夾上：
   - 資料夾：嚴格比對 NTFS 的檔案編號（改名、搬動都不變，刪掉再建同名的就不同）。
   - 單一檔案：只要那個位置還是一個檔案就算。實測（NTFS）：暫存檔＋`os.replace`（阿舍雲自己的覆蓋也是）、暫存檔＋`ReplaceFileW`（Office 一類）、刪舊檔再改名，三種常見的存檔方式都會換掉檔案編號；嚴格比對的話，對方每存一次檔分享就失效。
 - 經過阿舍雲（阿舍雲管理、網頁）的改名與移動，分享與連結會跟著改路徑；直接在檔案總管搬動的，路徑對不上就停用，在阿舍雲管理裡可以重新套用到現在那個項目。
+
+- 分享的網址（阿舍雲管理複製給對方的那個）是 `<網頁網址>#space=s<分享編號>`，直接打開那一筆分享；對方還沒登入時網址留著，登入後照它打開。擁有者自己點這種網址時，網頁向 `GET /web/v1/shares/<編號>/location`（只給擁有者）問那筆分享在雲端硬碟裡的位置，改成打開那裡。
+- 檢查頁的「機器名稱」：名稱的第一段不含這台電腦的名稱與 Windows 的使用者名稱時是 ✓（仍附「會被公開記錄在憑證透明度紀錄裡」的說明），含的話才是 !。檢查頁連一次公開入口、向 Google 拿公開憑證時，HTTPS 在 Windows 上只信任憑證庫的 ROOT 區（`tls.py`，原因見用戶端模組的 README）。
+
+- 同一個項目、同一個權限的分享是一筆（資料庫版本 7 的 `shares.group_id`），對象可以有好幾個人、共用一條網址（`#space=s<組的編號>`）；檢視與編輯是兩筆。每個人仍是一列：收回一個人、停用一個人的帳號只影響他；移除最後一個人＝整筆不見。同一個人對同一個項目只會在一個權限裡，改權限＝移到另一個權限的那一筆。組的編號照計數器發、不重用（舊網址不會打開新的分享）。升級時把同項目、同權限、同項目身分的列合成一組。管理入口的 `GET /admin/v1/shares` 多了 `groups`（一筆一項、成員照名字排序、`members_text`）。一次加好幾個人用 `POST /admin/v1/shares/batch`：`emails` 是用半形逗號分隔的信箱（前後的空白、換行都接受），`dry_run` 時只回傳會怎樣（`added`、`moved`（已經在另一個權限裡，會改權限）、`invalid`、`duplicates`、`already`），正式送出時全部檢查過才在一個交易裡寫入，活動紀錄每個人一筆，中途失敗就整批都不寫。
+- 人員的名字：擁有者可以替每個人設名字（`PATCH /admin/v1/people/<信箱>`，`people.display_name`）。顯示的順序是擁有者設的名字 > Google 登入時拿到的名字 > 信箱；管理入口回傳的分享、人員、連結的「誰打開過」、活動紀錄（`actor_name`）、檔案清單的 `share_names` 都附上這個名字。
 
 ### 路徑安全層：先解析，再檢查，不用框架的 safe_join
 
@@ -220,7 +231,7 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 
 ### 空間上限：經手的即時加減，定期整個掃一次
 
-- 範圍 100–1000 GB，預設 500 GB，只寫在 `core/rules.py` 一處；阿舍雲管理向服務問範圍來畫設定畫面，範圍外的值會被拒絕。其他可以調的數字也在那裡：硬碟至少要留的空間（預設 20 GB）、別人上傳的單檔上限（預設 1 GB）、垃圾桶保留天數（預設 30 天）、兩個入口的埠號。
+- 範圍 100–1000 GB，預設 500 GB，只寫在 `core/rules.py` 一處；阿舍雲管理向服務問範圍來畫設定畫面，範圍外的值會被拒絕。其他可以調的數字也在那裡：硬碟至少要留的空間（預設 20 GB）、別人上傳的單檔上限（預設 1 GB）、垃圾桶保留天數（預設 0＝不自動清，由你自己清；升級時還是舊預設 30 天的改成 0）、兩個入口的埠號。
 - 算進用量的：雲端資料夾裡所有檔案，包括垃圾桶與正在上傳的（先預留）。
 - 服務經手的寫入與刪除即時加減；服務啟動、每個清醒時段開始、按「重新計算」時把整個資料夾掃一次，把你直接用檔案總管放進來的也算進去。
 - 直接用檔案總管放進來的檔案不擋，也擋不住。超過上限只會讓之後經過阿舍雲的上傳被拒絕（507 `quota_exceeded`，在讀內容之前），不會自動刪任何東西，也不會為了騰空間清垃圾桶：不然有編輯權的人可以靠塞檔案把垃圾桶裡的東西擠掉。把上限調到比目前用量低也可以，效果一樣。
@@ -259,7 +270,7 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 
 ### 資料庫的備份：資料庫被清空時救得回來
 
-- 為什麼要：雲端的檔案在雲端資料夾裡，但雲端資料夾的位置、程式的金鑰（雜湊）、分享、公開連結、人員都只記在資料庫裡。資料庫一旦被清空或換掉，服務就會當成第一次啟動，要你重新選資料夾，金鑰、分享、連結全部失效。實際遇過一次：防毒軟體的自動沙箱執行安裝檔的那幾分鐘內，資料庫變成只有空的資料表，原因沒能重現。
+- 為什麼要：雲端的檔案在雲端資料夾裡，但雲端資料夾的位置、程式的金鑰（雜湊）、分享、公開連結、人員都只記在資料庫裡。資料庫一旦被清空或換掉，服務就會當成第一次啟動，要你重新選資料夾，金鑰、分享、連結全部失效。實際遇過一次「服務說還沒設定」：管理指令是從一個 MSIX 封裝的桌面 App 裡的終端機執行的，Windows 把那個 App 的 `%LocalAppData%` 虛擬化，`setup` 寫進的是只有那個 App 看得到的副本，服務讀的真正的資料庫根本沒改到（見已知限制）。
 - 做法（`backup.py`）：在設定資料夾的 `backups\` 存兩種備份。`latest.db` 在管理入口上每次改了設定、程式、清醒時段、分享、人員、登入憑證、公開連結之後存（檔案操作、垃圾桶不算：檔案本身在雲端資料夾裡）；服務啟動、停止，以及服務沒在執行時的 `setup` 也存。`daily-日期.db` 每天第一次有機會時存一份，留最近 7 天。
 - 用 SQLite 的備份 API 複製，拿到的是一致的快照，服務不用停；備份檔用一般的日誌模式，單一個檔案就是全部。
 - 資料庫裡沒有雲端資料夾的位置時不存：被清空的資料庫不能把好的備份蓋掉。
@@ -271,6 +282,25 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 
 - 記下來的：上傳、刪除、建資料夾、改名、移動、救回、清除；下載與預覽（只記真的送出內容的；HEAD、304 不記，從中斷處續傳另記一筆）；網頁登入、公開連結被打開；被拒絕的請求；管理入口上的每一個變更（設定、程式、分享、連結、人員、清醒時段）。留 90 天，在阿舍雲管理的「紀錄」頁或 `arthur-drive-host events` 看。
 - 為了不讓每個請求都寫磁碟：程式的「最後上線時間」最多每分鐘更新一次，登入憑證的「最後使用時間」最多每小時一次，公開連結的「最後被打開的時間」最多每分鐘一次；公開入口被拒絕的請求每分鐘最多記 30 筆。
+
+### 檔案總管的改動也進活動紀錄
+
+- 服務用 `ReadDirectoryChangesW`（`winapi.DirectoryChanges`，重疊 I/O，等的時候同時等停止的事件，沒事時不輪詢）監看整個雲端資料夾。新增、修改、改名、移動、刪除各記一筆，actor 一律是 `explorer`（阿舍雲管理顯示成「你（在檔案總管）」）：能直接動這個資料夾的只有這台電腦上的你。阿舍雲管理的紀錄頁可以「只看檔案總管」。
+- 服務自己的寫入不重複記：上傳、搬移、垃圾桶、建資料夾在動手前登記（`OwnWrites.claim`，10 秒內有效），監看收到時對掉；`.arthur-drive` 整個略過。
+- 同一個位置 2 秒內的事件合併（`explorer.ChangeAggregator`，純計算、有測試）：存檔軟體常見的「寫暫存檔→刪舊檔→暫存檔改名」記成一筆「修改」，暫存檔本身不記；跨資料夾的搬動（Windows 回報成一邊刪除、一邊新增）同一批裡名稱相同的配成「移動」；資料夾底下的項目併進資料夾那一筆，同一個資料夾一批超過 20 筆記成「新增 N 個項目」。
+- 看不到的時候照實記一筆「這段期間的改動沒有記到」（`explorer_missed`）：緩衝區溢位、服務沒在跑（關機、服務停了；從上次停止監看的時間算到這次開始）、監看出錯。檔案總管的改動也讓資料夾上限的用量重算。
+
+### 刪掉的東西：垃圾桶與資源回收筒一起救
+
+- 經過阿舍雲刪的（網頁、程式、阿舍雲管理、被蓋掉的舊版本）進阿舍雲的垃圾桶；在檔案總管刪的進 Windows 的資源回收筒（雲端資料夾所在磁碟的 `$Recycle.Bin\<使用者的 SID>`）。`recycle.DeletedItems` 把兩邊合成一份清單（`GET /admin/v1/deleted`），資源回收筒裡只列原本在雲端資料夾裡的：讀 `$I` 檔（版本 1、2 的格式）得到原本的位置、大小、刪除時間，`$R` 是內容。
+- 同一個救回（`POST /admin/v1/deleted/restore`）：垃圾桶的照原本的救回；資源回收筒的把 `$R` 改名回原本的位置、刪掉 `$I`，跟檔案總管的「還原」結果相同，救回來的才算進用量。上層資料夾不見了自動重建。資源回收筒裡的其他東西不動、也不清。
+- 救不回來就說清楚：原位置已經有同名的回 409 `exists`，附建議的新名稱（`suggested_name`，例如「報告 (救回).docx」），帶 `rename: true` 再送一次就用那個名稱救回；內容已經不在（資源回收筒被清了、阿舍雲的垃圾桶被清掉）回 410 `gone` 與原因。
+- 從活動紀錄救（`POST /admin/v1/events/<編號>/restore`）：經過阿舍雲的刪除與覆蓋照紀錄裡的垃圾桶編號找；檔案總管的刪除到資源回收筒找同一個位置、刪除時間差 10 分鐘以內最接近的那一項，找不到就說明可能的原因（資源回收筒清掉了、當初就沒進資源回收筒：檔案太大直接永久刪除、Shift+Delete）。
+- 垃圾桶預設不自動清（使用者的決定），仍然算進空間上限：不然有編輯權的人可以一直上傳再刪除塞爆硬碟。
+
+### 檔案的類型名稱
+
+- 清單（`list_dir`、`describe`）的每一項多了 `type_name`：資料夾是「資料夾」，檔案是 Windows 檔案總管「類型」欄的那個字（`SHGetFileInfoW` 加 `SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME`，只看副檔名、不讀檔案，照副檔名快取），沒有副檔名是「檔案」，沒有登記的副檔名照檔案總管寫成「XYZ 檔案」。網頁與阿舍雲管理顯示的是同一個字，三個入口的清單都有（用戶端模組不用它）。
 
 ### 打包成執行檔
 
@@ -323,7 +353,10 @@ arthur-drive-host/
 │   ├── api_program.py          私人入口 /api/v1
 │   ├── api_web.py              公開入口 /web/v1
 │   ├── api_common.py           三個入口共用：錯誤格式、送出檔案
-│   ├── access.py               分享、公開連結、人員，以及唯一的授權函式
+│   ├── access.py               分享、連結（公開／不公開）、人員，以及唯一的授權函式
+│   ├── explorer.py             監看雲端資料夾：檔案總管的改動進活動紀錄
+│   ├── recycle.py              刪掉的東西：垃圾桶＋Windows 資源回收筒、救回
+│   ├── filetypes.py            檔案的類型名稱（檔案總管的「類型」）
 │   ├── folder_quota.py         可以編輯的連結的資料夾上限：用量、預留、檢查
 │   ├── protect.py              公開連結隨機碼的加密（Windows DPAPI）
 │   ├── auth_google.py          驗證 Google 的 ID token
@@ -358,13 +391,16 @@ arthur-drive-host/
 - PUT 在讀內容之前被拒絕時，伺服器送出回應就關連線（cheroot 不會先把剩下的內容讀完再關），用戶端偶爾讀不到拒絕的回應、只看到連線中斷。上傳前的檢查已經擋掉絕大多數情況，這只會發生在兩步之間空間剛好被用完時。
 - 公開入口沒登入的請求只有全域的次數上限：有人一直送登入請求時，所有人都暫時登入不了（已經登入的人不受影響），一直送其他沒登入的請求時，還沒登入的人也會暫時被擋（拿著有效連結的請求另外照連結各自計算，不受影響）。等確認 Funnel 會帶訪客的位址再改成每個位址各自計算。
 - 一次性下載票只放在記憶體裡，服務重新啟動後還沒用的票全部失效（本來就只有 60 秒）。
-- 直接在檔案總管搬動或改名分享中的項目，分享會停用，要到阿舍雲管理重新套用。
+- 直接在檔案總管搬動或改名分享中的項目，分享會停用，要到阿舍雲管理重新套用（活動紀錄會記下那次搬動，但分享不會跟著移）。
+- 檔案總管的改動：服務登記自己的寫入之後 10 秒內，同一個位置上別的程式做的改動會被當成服務自己的而不記；一次刪掉的很多個項目只記一筆，要從「刪掉的東西」頁一項一項救回；暫存檔換名合併的判斷看的是 2 秒內的事件，存得很慢的軟體可能記成「刪除＋新增」。
+- 從活動紀錄救回檔案總管的刪除，是照位置與時間到資源回收筒裡找最接近的那一項；同一個位置在 10 分鐘內刪了好幾次時，救回的可能是別次刪的那一份。
 - 經過 Funnel 傳大檔案的實際速度還沒量過。
 - `doctor` 解析 Tailscale 狀態的部分，是照 `tailscale status --json` 與 `tailscale serve status --json` 的欄位寫的，還沒有對過各版本的實際輸出。
 - 可以編輯的連結：上傳開始之後才停用連結、改成檢視、調低資料夾的上限、關掉公開入口的總開關，進行中的上傳照樣完成；之後的請求才照新的設定。程式的「允許從網際網路連」與空間上限也一樣。
 - 資料夾的上限：直接用檔案總管放進那個資料夾的檔案，最晚 60 秒後才算進來。內容跟位置上的檔案完全一樣的重傳，只有帶了檢查碼（`X-Arthur-Sha256`）才不算；網頁不在瀏覽器裡算檢查碼，所以接近上限時，從網頁重傳同一個檔案也會被擋。
 - 用量掃描期間經過阿舍雲的寫入，掃完後加回去；掃描已經算到的那幾筆會多算一次，直到下一次掃描。
 - 資料庫被清空後在設定頁按了「開始」而不是「還原」，舊的 `latest.db` 會改名成 `kept-<時間>.db` 留著（不會被新的資料庫蓋掉），但設定好之後阿舍雲管理不再提供還原：要還原的話，先停掉服務，把那份備份複製成設定資料夾裡的 `arthur-drive.db`（先刪掉 `-wal`、`-shm`）。
+- 從 MSIX 封裝的 App（例如某些桌面 App 內建的終端機）執行管理指令或服務時，Windows 會把 `%LocalAppData%` 虛擬化：寫進設定資料夾的東西只有那個 App 看得到（在 `%LocalAppData%\Packages\<套件>\LocalCache\Local\ArthurDrive`），讀的時候那份副本會蓋過真正的檔案。要管理真正的設定請用一般的終端機或阿舍雲管理，或用 `--home` 指到 `%LocalAppData%` 以外的地方。
 - 雲端資料夾所在的硬碟沒有備援，重要的東西要另外有一份。
 
 ---
@@ -504,9 +540,9 @@ Google 用戶端、GitHub Pages、Funnel 怎麼準備，見專案外層 README �
 | `share add <位置> <Google 帳號> [--role viewer\|editor]` | 把檔案或資料夾開給某個 Google 帳號（預設檢視） |
 | `share list` | 列出分享（含已停用的與原因） |
 | `share remove <編號>` | 收回 |
-| `link add <位置> [--days <天數>] [--no-expiry] [--edit [--quota-mb <MB>]]` | 建立公開連結（預設 30 天後到期、只能檢視；`--edit` 讓拿到連結的人可以上傳、刪除，只限資料夾，資料夾上限預設 1024 MB） |
-| `link list` | 列出公開連結 |
-| `link disable <編號>`／`link enable <編號>`／`link remove <編號>` | 停用／重新啟用／刪除公開連結 |
+| `link add <位置> [--days <天數>] [--no-expiry] [--signed-in] [--edit [--quota-mb <MB>]]` | 建立連結（預設公開、30 天後到期、只能檢視；`--signed-in` 是不公開，要登入才能看；`--edit` 讓拿到連結又登入的人可以上傳、刪除，只限資料夾、一定是不公開，資料夾上限預設 1024 MB） |
+| `link list` | 列出連結（公開或不公開） |
+| `link disable <編號>`／`link enable <編號>`／`link remove <編號>` | 停用／重新啟用／刪除連結 |
 | `events [--limit <筆數>] [--actor <身分>] [--action <動作>] [--search <文字>]` | 最近的活動紀錄（預設 30 筆）。身分例如 `admin`、`app:diary`、`web:someone@gmail.com` |
 
 改分享的權限、重新套用停用的分享、整個人停用、撤銷登入，在阿舍雲管理裡做。
@@ -604,7 +640,7 @@ the web app in a browser
           permissions → path safety layer → storage → cloud folder
 ```
 
-Two more things run inside the service all the time: awake management (holding the PC awake during the windows, waking it when a window starts) and maintenance (at service start and at the start of every window: clearing temporary files, purging expired trash, log entries and sessions, recounting usage).
+Three more things run inside the service all the time: awake management (holding the PC awake during the windows, waking it when a window starts), watching the cloud folder (changes made in File Explorer go into the activity log), and maintenance (at service start and at the start of every window: clearing temporary files, purging expired trash when a retention is set, log entries and sessions, recounting usage).
 
 Data lives in two places:
 
@@ -620,7 +656,7 @@ Data lives in two places:
 ├── …any files you put there…
 └── .arthur-drive\                 (hidden; for the service itself, out of reach of all three entrances)
     ├── tmp\                       (temporary files of uploads in progress)
-    └── trash\<id>\<original name>  (the trash, kept 30 days by default)
+    └── trash\<id>\<original name>  (the trash, never purged automatically by default)
 ```
 
 ### Why write a service instead of using an existing file server
@@ -739,12 +775,23 @@ Funnel host names land in Certificate Transparency logs, so the public entrance'
 
 - The owner (the Google account in the settings) sees and can change everything, and can also create folders, rename and move.
 - People you share with can only address things as "one share + a path below it", so they cannot even write a path outside the share and cannot see the names of the folders above it. Permissions are inherited downward; when several of a person's shares cover the same place, the highest wins. Viewer = list, preview, download; editor = additionally upload new files, overwrite, and delete (into the trash). No renaming, moving, creating folders or resharing.
-- Public links read only by default. A folder's link can be set to "edit" (upload, overwrite, delete; like people it is shared with, it cannot rename, move or create folders), and then it must have a folder limit (10 MB to 1000 GB): the folder's current total size plus the items that were in it and are now in the trash all count, otherwise whoever has the link could keep uploading and deleting until the trash fills all of arthur-drive's space; emptying the trash frees it. The limit is checked before an upload and when it starts, counting uploads in progress, so several at once cannot jointly exceed it. Every editable link covering the location is checked: with two links to the same folder, or a link with a larger limit inside the folder, every link's limit holds, so switching links does not get around it. Measuring a folder means walking all of it, so the result is remembered per folder for 60 seconds, uploads through arthur-drive are added at once, and it is measured again after moves, restores and trash removal; the walk is not done under any lock the whole service shares. Once the folder is renamed or moved in File Explorer, trash from its old location no longer counts. The address carries a 256-bit random code (after the `#` in the web app's address, so it is never sent to GitHub) and expires after 30 days by default. The database stores only the code's SHA-256 (for lookups) and the code encrypted with Windows DPAPI (so the manager can show the address; only this Windows user on this PC can decrypt it): if the database or a backup is copied away, its links cannot be used directly. When a backup is restored on another PC or by another user, the links still work, but the manager cannot show their addresses; create a new link to pass one on again; the "last opened" time is written at most once a minute.
+- Three levels, set on a file or folder like shares, with a folder covering everything inside:
+  - **Public**: anyone with the link can view, no sign-in, and it is always view and download only (editable public links were turned into view-only links when upgrading to 0.3.0; `links.downgraded_at` records when, and the activity log gets a `link_downgraded` entry).
+  - **Unlisted**: you need the link *and* a sign-in with any Google account. Signing in without the link shows nothing: a sign-in that comes through an unlisted link (`POST /web/v1/auth/login` with `link`) succeeds even if the account has nothing shared with it, but the session it gets can only see that link. Requests carry both the link (`X-Arthur-Link`) and the session token; without a sign-in the answer is 401 `login_required`. Every open records who it was (`link_open`, with the actor `link:<id>:<email>`), and the first sign-in gets its own `first_login` entry; `GET /admin/v1/links/<id>/visitors` on the admin entrance lists who has opened it.
+  - **Private**: only the people it is shared with (the shares above). A person with a share who comes through a link gets the higher of the two roles, and then the link's folder limit does not apply to them.
+  - Authorization still goes through `Access.authorize` only; a disabled account is blocked through links too.
+- An unlisted folder link can be set to "edit" (upload, overwrite, delete; like people it is shared with, it cannot rename, move or create folders), and then it must have a folder limit (10 MB to 1000 GB): the folder's current total size plus the items that were in it and are now in the trash all count, otherwise whoever has the link could keep uploading and deleting until the trash fills all of arthur-drive's space; emptying the trash frees it. The limit is checked before an upload and when it starts, counting uploads in progress, so several at once cannot jointly exceed it. Every editable link covering the location is checked: with two links to the same folder, or a link with a larger limit inside the folder, every link's limit holds, so switching links does not get around it. Measuring a folder means walking all of it, so the result is remembered per folder for 60 seconds, uploads through arthur-drive are added at once, and it is measured again after moves, restores and trash removal; the walk is not done under any lock the whole service shares. Once the folder is renamed or moved in File Explorer, trash from its old location no longer counts. The address carries a 256-bit random code (after the `#` in the web app's address, so it is never sent to GitHub) and expires after 30 days by default. The database stores only the code's SHA-256 (for lookups) and the code encrypted with Windows DPAPI (so the manager can show the address; only this Windows user on this PC can decrypt it): if the database or a backup is copied away, its links cannot be used directly. When a backup is restored on another PC or by another user, the links still work, but the manager cannot show their addresses; create a new link to pass one on again; the "last opened" time is written at most once a minute.
 - Every route of the web entrance goes through the same authorization function (`Access.authorize`).
 - Shares and links record "the path + the identity of the item at the time". When the item at the path disappears or is replaced by another, the share is disabled automatically and flagged in the manager, rather than silently applying to a same-named folder created later:
   - Folders: the NTFS file ID must match exactly (renaming and moving keep it; deleting and recreating a same-named folder changes it).
   - Single files: it counts as long as that location is still a file. Measured on NTFS: temporary file + `os.replace` (which arthur-drive's own overwrite uses), temporary file + `ReplaceFileW` (Office and the like), and deleting the old file then renaming all change the file ID; with exact matching, every save by the other person would break the share.
 - Renames and moves done through arthur-drive (the manager, the web app) carry shares and links along; things moved directly in File Explorer no longer match their path and get disabled, and can be reapplied to the current item in the manager.
+
+- A share's address (the one the manager copies for the other person) is `<web app address>#space=s<share id>`, which opens that share directly; if they are not signed in yet the address is kept and opened after sign-in. When the owner opens such an address, the web app asks `GET /web/v1/shares/<id>/location` (owner only) where the share is in the drive and opens that instead.
+- The checks page's "機器名稱" (machine name) is ✓ when the first part of the name contains neither this PC's name nor the Windows user name (still with the note that it is recorded publicly in certificate transparency logs), and ! only when it does. When the checks page connects to the public entrance once, and when fetching Google's public certificates, HTTPS on Windows trusts only the ROOT store of the Windows certificate store (`tls.py`; the client module's README explains why).
+
+- Shares of the same item with the same role are one share (`shares.group_id`, database version 7): it can have several people, who use one address (`#space=s<group id>`); view and edit are two shares. Each person is still a row: revoking one person or disabling one account affects only them, and removing the last person removes the share. A person has only one role per item; changing it moves them to the other role's share. Group ids come from a counter and are never reused (an old address never opens a new share). The upgrade merges rows with the same item, role and item identity. `GET /admin/v1/shares` on the admin entrance has `groups` (one entry per share, members sorted by name, `members_text`). Several people are added at once with `POST /admin/v1/shares/batch`: `emails` is a list of addresses separated by half-width commas (surrounding spaces and line breaks are accepted); with `dry_run` it only reports what would happen (`added`, `moved` (already in the other role, will change), `invalid`, `duplicates`, `already`), and the real call checks everything and then writes in one transaction, with one activity-log entry per person and nothing written if anything fails partway.
+- People's names: the owner can give each person a name (`PATCH /admin/v1/people/<email>`, `people.display_name`). The order is the owner's name > the name Google gave at sign-in > the email; the admin entrance attaches it to shares, people, a link's visitors, the activity log (`actor_name`) and the file listing's `share_names`.
 
 ### Path safety layer: resolve first, then check, no framework safe_join
 
@@ -774,7 +821,7 @@ Werkzeug's `safe_join` is not used: one Windows bypass after another has been fo
 
 ### Storage quota: live adjustments for what passes through, full recounts at set times
 
-- The range is 100–1000 GB with a default of 500 GB, written in exactly one place, `core/rules.py`; the manager asks the service for the range to draw its settings screen, and out-of-range values are rejected. The other adjustable numbers live there too: the free space the disk must keep (default 20 GB), the per-file limit for uploads by others (default 1 GB), the trash retention (default 30 days), and the two entrances' ports.
+- The range is 100–1000 GB with a default of 500 GB, written in exactly one place, `core/rules.py`; the manager asks the service for the range to draw its settings screen, and out-of-range values are rejected. The other adjustable numbers live there too: the free space the disk must keep (default 20 GB), the per-file limit for uploads by others (default 1 GB), the trash retention (default 0 = never purged automatically, you empty it yourself; on upgrade a value still at the old default of 30 days becomes 0), and the two entrances' ports.
 - Usage counts every file in the cloud folder, including the trash and uploads in progress (reserved in advance).
 - Writes and deletes made through the service adjust usage immediately; at service start, at the start of every awake window, and when you press "recount" the whole folder is counted again, which picks up files you put in directly with File Explorer.
 - Files put in directly with File Explorer are not blocked, and cannot be. Going over the quota only makes later uploads through arthur-drive fail (507 `quota_exceeded`, before any content is read). Nothing is deleted automatically, not even the trash to make room: otherwise someone with edit rights could push things out of the trash by filling the space. Setting the quota below current usage is allowed and has the same effect.
@@ -813,7 +860,7 @@ Werkzeug's `safe_join` is not used: one Windows bypass after another has been fo
 
 ### Database backups: recoverable when the database is wiped
 
-- Why: the cloud's files live in the cloud folder, but the cloud folder's location, program keys (hashed), shares, public links and people are recorded only in the database. If the database is wiped or replaced, the service behaves as on its first start and asks for a folder again, and every key, share and link stops working. This happened once: within the few minutes in which antivirus auto-sandboxing ran the installer, the database ended up with nothing but empty tables; the cause could not be reproduced.
+- Why: the cloud's files live in the cloud folder, but the cloud folder's location, program keys (hashed), shares, public links and people are recorded only in the database. If the database is wiped or replaced, the service behaves as on its first start and asks for a folder again, and every key, share and link stops working. It looked like this happened once (the service said it was not set up yet): the admin commands had been run from a terminal inside an MSIX-packaged desktop app, Windows virtualizes that app's `%LocalAppData%`, so `setup` wrote to a copy only that app could see and the real database the service reads was never changed (see Known limitations).
 - How (`backup.py`): two kinds of backup in the settings folder's `backups\`. `latest.db` is saved after every change on the admin entrance to settings, programs, the awake schedule, shares, people, sessions and public links (file operations and the trash don't count: the files themselves are in the cloud folder), and also when the service starts and stops, and by `setup` when the service is not running. `daily-<date>.db` is saved at the first chance each day; the last 7 days are kept.
 - Copies use SQLite's backup API, which gives a consistent snapshot without stopping the service; backup files use the ordinary journal mode, so the single file is the whole backup.
 - Nothing is saved while the database has no cloud folder location: a wiped database must not overwrite a good backup.
@@ -825,6 +872,25 @@ Werkzeug's `safe_join` is not used: one Windows bypass after another has been fo
 
 - What gets recorded: uploads, deletes, new folders, renames, moves, restores, purges; downloads and previews (only those that actually send content: HEAD and 304 are not recorded, and resuming an interrupted download is a record of its own); web sign-ins and public links being opened; rejected requests; and every change made on the admin entrance (settings, programs, shares, links, people, the awake schedule). Kept for 90 days; see them on the manager's 紀錄 (log) page or with `arthur-drive-host events`.
 - So that not every request writes to disk: a program's "last seen" time is updated at most once a minute, a session token's "last used" time at most once an hour, and a public link's "last opened" time at most once a minute; rejected requests on the public entrance are recorded at most 30 per minute.
+
+### Changes made in File Explorer go into the activity log too
+
+- The service watches the whole cloud folder with `ReadDirectoryChangesW` (`winapi.DirectoryChanges`, overlapped I/O that waits on the stop event at the same time; nothing polls when nothing happens). Adds, modifications, renames, moves and deletes each get an entry, always with the actor `explorer` (shown in the manager as "you (in File Explorer)"): only you, on this PC, can touch the folder directly. The manager's log page can show File Explorer's changes only.
+- The service's own writes are not recorded twice: uploads, moves, the trash and new folders register before they act (`OwnWrites.claim`, valid for 10 seconds), and the watcher drops matching events; `.arthur-drive` is skipped entirely.
+- Events at the same location within 2 seconds are merged (`explorer.ChangeAggregator`, pure logic with tests): the common "write a temporary file, delete the old one, rename the temporary file" save becomes one "modify" and the temporary file itself is not recorded; a move across folders (reported by Windows as a delete here and an add there) is paired by name within the same batch; items inside a folder are folded into the folder's entry, and more than 20 in one folder in one batch become "added N items".
+- When it cannot see, it says so with one entry, "changes during this period were not recorded" (`explorer_missed`): a buffer overflow, the service not running (shut down or stopped; from when watching last stopped to when it starts again), or a watcher error. Changes in File Explorer also make the folder-limit usage recount.
+
+### Deleted items: the trash and the Recycle Bin restore in one place
+
+- Deletes through arthur-drive (the web app, programs, the manager, overwritten old versions) go to arthur-drive's trash; deletes in File Explorer go to the Windows Recycle Bin (`$Recycle.Bin\<user SID>` on the cloud folder's drive). `recycle.DeletedItems` merges both into one list (`GET /admin/v1/deleted`), listing only Recycle Bin items that were in the cloud folder: the `$I` file (formats 1 and 2) gives the original location, size and deletion time, and `$R` is the content.
+- One restore (`POST /admin/v1/deleted/restore`): trash items restore as before; Recycle Bin items rename `$R` back to the original location and delete `$I`, the same result as File Explorer's "Restore", and only count toward usage once restored. Missing parent folders are recreated. Nothing else in the Recycle Bin is touched or emptied.
+- When it can't restore, it says why: an item with the same name already at the original location gives 409 `exists` with a suggested new name (`suggested_name`, such as "報告 (救回).docx"), and sending again with `rename: true` restores under that name; content that is gone (the Recycle Bin or arthur-drive's trash was emptied) gives 410 `gone` with the reason.
+- Restoring from the activity log (`POST /admin/v1/events/<id>/restore`): deletes and overwrites through arthur-drive are found by the trash id in the entry; a File Explorer delete looks in the Recycle Bin for the same location with the closest deletion time within 10 minutes, and when nothing matches the answer explains the likely reasons (the Recycle Bin was emptied, or it never went there: a file too large is deleted permanently, or Shift+Delete).
+- The trash is not purged automatically by default (the owner's decision), and still counts toward the quota: otherwise someone with edit rights could fill the disk by uploading and deleting over and over.
+
+### File type names
+
+- Every listing item (`list_dir`, `describe`) has a `type_name`: "資料夾" for folders, and for files the word in File Explorer's "Type" column (`SHGetFileInfoW` with `SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME`, which looks at the extension only and never reads the file, cached per extension), "檔案" without an extension, and "XYZ 檔案" for an unregistered extension, as File Explorer writes it. The web app and the manager show the same word; all three entrances' listings carry it (the client module doesn't use it).
 
 ### Building the executable
 
@@ -877,7 +943,10 @@ arthur-drive-host/
 │   ├── api_program.py          private entrance /api/v1
 │   ├── api_web.py              public entrance /web/v1
 │   ├── api_common.py           shared by the three entrances: error format, sending files
-│   ├── access.py               shares, public links, people, and the one authorization function
+│   ├── access.py               shares, links (public / unlisted), people, and the one authorization function
+│   ├── explorer.py             watching the cloud folder: File Explorer's changes go into the activity log
+│   ├── recycle.py              deleted items: the trash plus the Windows Recycle Bin, and restoring them
+│   ├── filetypes.py            file type names (File Explorer's "Type" column)
 │   ├── folder_quota.py         folder limits for editable links: usage, reservations, checks
 │   ├── protect.py              encryption of public link codes (Windows DPAPI)
 │   ├── auth_google.py          verifying Google ID tokens
@@ -912,13 +981,16 @@ arthur-drive-host/
 - When a PUT is rejected before its content is read, the server closes the connection right after the response (cheroot doesn't read the rest of the body before closing), so the client occasionally misses the rejection and only sees the connection drop. The pre-upload check catches almost every case; this only happens when the space runs out between the two steps.
 - Anonymous requests on the public entrance have only global rate limits: while someone keeps sending sign-in requests, nobody can sign in for the moment (people already signed in are unaffected), and while someone keeps sending other anonymous requests, people not yet signed in are blocked for the moment too (requests with a valid link are counted per link instead and are unaffected). Once it is confirmed that Funnel passes on the visitor's address, the limits can count per address.
 - One-time download tickets live only in memory, so a service restart invalidates every unused ticket (they only last 60 seconds anyway).
-- Moving or renaming a shared item directly in File Explorer disables the share; reapply it in the manager.
+- Moving or renaming a shared item directly in File Explorer disables the share; reapply it in the manager (the activity log records the move, but the share does not follow it).
+- File Explorer's changes: for 10 seconds after the service registers one of its own writes, changes another program makes at the same location are taken as the service's own and not recorded; many items deleted at once are recorded as one entry, so restore them one by one from the Deleted items page; merging temporary-file renames looks at events within 2 seconds, so a very slow save may be recorded as a delete plus an add.
+- Restoring a File Explorer delete from the activity log looks in the Recycle Bin for the closest item at the same location by time; if the same location was deleted several times within 10 minutes, the copy restored may be from a different delete.
 - The real speed of large transfers through Funnel has not been measured.
 - The part of `doctor` that parses Tailscale's state was written from the fields of `tailscale status --json` and `tailscale serve status --json` and hasn't been checked against real output from every version.
 - Editable links: disabling a link, switching it to view-only, lowering the folder limit or turning off the public entrance's master switch after an upload has started lets that upload finish; later requests follow the new settings. The same goes for a program's "allow from the internet" and the space limit.
 - Folder limits: files put straight into the folder with File Explorer count after up to 60 seconds. A re-upload identical to the file already there is not counted only when it carries a checksum (`X-Arthur-Sha256`); the web app does not compute checksums in the browser, so near the limit, re-uploading the same file from the web app is refused too.
 - Writes through arthur-drive during a usage scan are added back after the scan; the few the scan already saw are counted twice until the next scan.
 - If, after the database was wiped, Start is pressed on the setup page instead of Restore, the old `latest.db` is renamed to `kept-<time>.db` and kept (the new database does not overwrite it), but once set up the manager no longer offers a restore: to restore, stop the service and copy that backup to `arthur-drive.db` in the settings folder (delete `-wal` and `-shm` first).
+- Running admin commands or the service from an MSIX-packaged app (such as a terminal built into some desktop apps) makes Windows virtualize `%LocalAppData%`: what it writes to the settings folder only that app can see (under `%LocalAppData%\Packages\<package>\LocalCache\Local\ArthurDrive`), and when reading, that copy hides the real files. Use an ordinary terminal or the manager to manage the real settings, or point `--home` outside `%LocalAppData%`.
 - The disk holding the cloud folder has no redundancy; keep a separate copy of anything important.
 
 ## Part A. How it normally runs: leave it to the manager
@@ -1054,9 +1126,9 @@ All are `arthur-drive-host <command>` (`.venv\Scripts\arthur-drive-host` when ru
 | `share add <location> <Google account> [--role viewer\|editor]` | Share a file or folder with a Google account (viewer by default) |
 | `share list` | List shares (including disabled ones and why) |
 | `share remove <id>` | Revoke |
-| `link add <location> [--days <days>] [--no-expiry] [--edit [--quota-mb <MB>]]` | Create a public link (expires after 30 days and is view-only by default; `--edit` lets whoever has it upload and delete, folders only, with a folder limit of 1024 MB by default) |
-| `link list` | List public links |
-| `link disable <id>` / `link enable <id>` / `link remove <id>` | Disable / enable again / delete a public link |
+| `link add <location> [--days <days>] [--no-expiry] [--signed-in] [--edit [--quota-mb <MB>]]` | Create a link (public, expiring after 30 days and view-only by default; `--signed-in` makes it unlisted, needing a sign-in; `--edit` lets whoever has it and signs in upload and delete, folders only and always unlisted, with a folder limit of 1024 MB by default) |
+| `link list` | List links (public or unlisted) |
+| `link disable <id>` / `link enable <id>` / `link remove <id>` | Disable / enable again / delete a link |
 | `events [--limit <n>] [--actor <identity>] [--action <action>] [--search <text>]` | Recent activity log entries (30 by default). Identities look like `admin`, `app:diary`, `web:someone@gmail.com` |
 
 Changing a share's role, reapplying a disabled share, disabling a person entirely and revoking sign-ins are done in the manager.

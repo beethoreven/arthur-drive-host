@@ -1,6 +1,7 @@
-"""可以編輯的公開連結：拿到連結的人不用登入就能上傳、覆蓋、刪除，受資料夾的上限限制。
+"""可以編輯的連結：只有不公開（拿到連結、再用任何 Google 帳號登入）的資料夾連結可以編輯，
+拿到的人能上傳、覆蓋、刪除，受資料夾的上限限制。公開（不用登入）的連結一定只能檢視。
 
-上限一定要有（不然拿到連結的人能把整個阿舍雲灌滿）；刪掉、蓋掉的舊檔進垃圾桶後也算在上限裡，
+上限一定要有（任何 Google 帳號都能登入，不然能把整個阿舍雲灌滿）；刪掉、蓋掉的舊檔進垃圾桶後也算在上限裡，
 一直上傳再刪除也繞不過去。
 """
 
@@ -44,9 +45,24 @@ def inbox(data_dir):
     return folder
 
 
+VISITOR = "visitor@gmail.com"
+
+
+def link_headers(service, link, email=VISITOR):
+    """經由不公開連結的請求：同時帶連結的隨機碼與登入憑證（登入的流程見 test_link_access.py）。"""
+    _, token = service.sessions.create(email, "test")
+    return {"X-Arthur-Link": link.code, "Authorization": f"Bearer {token}"}
+
+
+def signed_in_editor(service, path=("收件匣",), quota=10 * MB):
+    return service.links.create(
+        path, expires_at=None, actor="test", role=rules.EDITOR, quota_bytes=quota, access=rules.LINK_SIGNED_IN
+    )
+
+
 def editable(service, quota=10 * MB):
-    link = service.links.create(("收件匣",), expires_at=None, actor="test", role=rules.EDITOR, quota_bytes=quota)
-    return link, {"X-Arthur-Link": link.code}
+    link = signed_in_editor(service, quota=quota)
+    return link, link_headers(service, link)
 
 
 @pytest.fixture
@@ -73,8 +89,10 @@ def test_editable_link_uploads_overwrites_and_deletes(web, configured, inbox):
     assert web.delete("/web/v1/spaces/link/entries/new.txt", headers=headers).status_code == 200
     assert not (inbox / "new.txt").exists()
 
-    actions = [event["action"] for event in configured.events.query(actor=f"link:{link.id}")]
+    found = configured.events.query(actor=f"link:{link.id}")
+    actions = [event["action"] for event in found]
     assert "upload" in actions and "delete" in actions, "拿到連結的人做的事都記在這條連結名下"
+    assert {event["actor"] for event in found} == {f"link:{link.id}:{VISITOR}"}, "也記下是誰（登入的帳號）"
     listing = web.get("/web/v1/spaces/link/entries", headers=headers).json
     assert listing["role"] == "editor" and listing["quota"]["limit"] == 10 * MB
 
@@ -118,13 +136,18 @@ def test_owner_and_viewer_links_are_not_limited_by_folder_quota(web, configured,
 
 
 def test_editable_link_needs_a_folder_and_a_quota(configured, inbox):
+    signed_in = {"access": rules.LINK_SIGNED_IN}
     with pytest.raises(BadRequest, match="上限"):
-        configured.links.create(("收件匣",), expires_at=None, actor="test", role=rules.EDITOR)
+        configured.links.create(("收件匣",), expires_at=None, actor="test", role=rules.EDITOR, **signed_in)
     with pytest.raises(BadRequest, match="資料夾"):
-        configured.links.create(("收件匣", "old.txt"), expires_at=None, actor="test", role=rules.EDITOR, quota_bytes=MB * 20)
+        configured.links.create(
+            ("收件匣", "old.txt"), expires_at=None, actor="test", role=rules.EDITOR, quota_bytes=MB * 20, **signed_in
+        )
     for quota in (rules.LINK_QUOTA_MIN_BYTES - 1, rules.LINK_QUOTA_MAX_BYTES + 1, True, "10"):
         with pytest.raises(ValueError):
-            configured.links.create(("收件匣",), expires_at=None, actor="test", role=rules.EDITOR, quota_bytes=quota)
+            configured.links.create(("收件匣",), expires_at=None, actor="test", role=rules.EDITOR, quota_bytes=quota, **signed_in)
+    with pytest.raises(BadRequest, match="公開的連結"):
+        configured.links.create(("收件匣",), expires_at=None, actor="test", role=rules.EDITOR, quota_bytes=MB * 20)
     link = configured.links.create(("收件匣",), expires_at=None, actor="test", role=rules.VIEWER, quota_bytes=MB * 20)
     assert link.quota_bytes is None, "檢視的連結不帶上限"
 
@@ -139,12 +162,18 @@ def test_changing_a_link_to_view_only_takes_effect_on_the_next_request(web, conf
 
 
 def test_admin_creates_and_changes_editable_links(admin, service, inbox):
-    created = admin("POST", "/admin/v1/links", json={"path": "收件匣", "role": "editor", "quota_bytes": 20 * MB})
+    signed_in = {"access": "signed_in"}
+    created = admin("POST", "/admin/v1/links", json={"path": "收件匣", "role": "editor", "quota_bytes": 20 * MB, **signed_in})
     assert created.status_code == 201, created.json
     link = created.json["link"]
     assert link["role"] == "editor" and link["quota_bytes"] == 20 * MB and link["used_bytes"] == 10
-    assert admin("POST", "/admin/v1/links", json={"path": "收件匣", "role": "editor"}).status_code == 400
-    assert admin("POST", "/admin/v1/links", json={"path": "收件匣", "role": "owner", "quota_bytes": 20 * MB}).status_code == 400
+    assert link["access"] == "signed_in"
+    assert admin("POST", "/admin/v1/links", json={"path": "收件匣", "role": "editor", **signed_in}).status_code == 400
+    assert admin("POST", "/admin/v1/links", json={"path": "收件匣", "role": "owner", "quota_bytes": 20 * MB, **signed_in}).status_code == 400
+    public_editor = admin("POST", "/admin/v1/links", json={"path": "收件匣", "role": "editor", "quota_bytes": 20 * MB})
+    assert public_editor.status_code == 400, "公開的連結不能編輯"
+    to_public = admin("PATCH", f"/admin/v1/links/{link['id']}", json={"access": "public"})
+    assert to_public.status_code == 400, "可以編輯的連結不能直接改成公開（要先改成檢視）"
     changed = admin("PATCH", f"/admin/v1/links/{link['id']}", json={"role": "viewer"}).json["link"]
     assert changed["role"] == "viewer" and changed["quota_bytes"] is None and changed["used_bytes"] is None
     viewer = admin("POST", "/admin/v1/links", json={"path": "收件匣"}).json["link"]
@@ -165,6 +194,8 @@ def test_older_database_gets_link_permission_columns(tmp_path):
     conn.execute("ALTER TABLE links DROP COLUMN role")
     conn.execute("ALTER TABLE links DROP COLUMN quota_bytes")
     conn.execute("ALTER TABLE links DROP COLUMN code_secret")
+    conn.execute("ALTER TABLE links DROP COLUMN access")
+    conn.execute("ALTER TABLE links DROP COLUMN downgraded_at")
     conn.execute(
         "INSERT INTO links(code, path, path_key, kind, item_id, created_at) VALUES('old-code', 'a', 'a', 'dir', '1-2', 'x')"
     )
@@ -175,10 +206,10 @@ def test_older_database_gets_link_permission_columns(tmp_path):
     db = Database(path)
     try:
         row = db.connection().execute("SELECT * FROM links").fetchone()
-        assert (row["role"], row["quota_bytes"]) == ("viewer", None)
+        assert (row["role"], row["quota_bytes"], row["access"]) == ("viewer", None, "public")
         assert row["code"] == link_code_hash("old-code") and "old-code" not in (row["code_secret"] or "")
         version = db.connection().execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-        assert int(version["value"]) == SCHEMA_VERSION == 5
+        assert int(version["value"]) == SCHEMA_VERSION == 7
         root = tmp_path / "root"
         (root / "a").mkdir(parents=True)
         links = Links(db, DataRoot(str(root)), Events(db))
@@ -214,8 +245,8 @@ def test_a_link_inside_another_link_is_held_to_both_quotas(web, configured, inbo
     """資料夾裡面又開一條上限比較大的連結：放進裡面的東西照樣算進外面那條的上限。"""
     limit = rules.LINK_QUOTA_MIN_BYTES
     editable(configured, quota=limit)
-    inner = configured.links.create(("收件匣", "sub"), expires_at=None, actor="test", role=rules.EDITOR, quota_bytes=limit * 10)
-    headers = {"X-Arthur-Link": inner.code}
+    inner = signed_in_editor(configured, ("收件匣", "sub"), quota=limit * 10)
+    headers = link_headers(configured, inner)
     assert put(web, "a.bin", b"a" * (limit - 10 - 100), headers).status_code == 201
     check = web.post("/web/v1/spaces/link/uploads", json={"path": "b.bin", "size": 200}, headers=headers)
     assert check.status_code == 507, "外面那條連結的上限也要守住"
@@ -226,8 +257,8 @@ def test_disabled_links_do_not_hold_back_uploads(web, configured, inbox):
     limit = rules.LINK_QUOTA_MIN_BYTES
     outer, _ = editable(configured, quota=limit)
     configured.links.set_enabled(outer.id, False, actor="test")
-    inner = configured.links.create(("收件匣", "sub"), expires_at=None, actor="test", role=rules.EDITOR, quota_bytes=limit * 10)
-    assert put(web, "a.bin", b"a" * limit, {"X-Arthur-Link": inner.code}).status_code == 201
+    inner = signed_in_editor(configured, ("收件匣", "sub"), quota=limit * 10)
+    assert put(web, "a.bin", b"a" * limit, link_headers(configured, inner)).status_code == 201
 
 
 def test_identical_reupload_near_the_quota_is_allowed_with_a_checksum(web, configured, inbox):
@@ -269,7 +300,7 @@ def test_folder_usage_is_remembered_and_follows_changes(configured, inbox, data_
 
 def test_a_rejected_patch_changes_nothing(admin, service, inbox):
     """權限與到期時間一起改、其中一項不合時，兩項都不改（不會只改到一半）。"""
-    link = admin("POST", "/admin/v1/links", json={"path": "收件匣", "expires_days": 30}).json["link"]
+    link = admin("POST", "/admin/v1/links", json={"path": "收件匣", "expires_days": 30, "access": "signed_in"}).json["link"]
     reply = admin("PATCH", f"/admin/v1/links/{link['id']}", json={"role": "editor", "quota_bytes": 20 * MB, "expires_days": 0})
     assert reply.status_code == 400
     after = service.links.get(link["id"])
@@ -290,7 +321,7 @@ def test_link_ids_are_never_reused(configured, inbox):
 
 
 def test_links_cannot_upload_shortcuts_or_programs(web, configured, inbox):
-    """拿連結的人（不用登入）不能放捷徑、程式這類檔案：檔案總管打開資料夾就會去讀捷徑的圖示，打開程式就會執行。"""
+    """經由連結的人不能放捷徑、程式這類檔案：檔案總管打開資料夾就會去讀捷徑的圖示，打開程式就會執行。"""
     _, headers = editable(configured)
     for name in ("x.url", "Report.PDF.lnk", "a.library-ms", "setup.exe", "run.BAT", "desktop.ini"):
         check = web.post("/web/v1/spaces/link/uploads", json={"path": name, "size": 1}, headers=headers)

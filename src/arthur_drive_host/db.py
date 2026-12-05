@@ -21,12 +21,17 @@ from collections.abc import Callable, Iterator
 from arthur_drive_host.protect import protect
 from arthur_drive_host.timeutil import to_iso, utcnow
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 """1：第一階段。2：加上人員、分享、公開連結、登入憑證（只新增資料表，舊的資料庫直接升級）。
 3：程式加上「允許從網際網路連」（apps.public_at，舊的資料庫補欄位，預設不允許）。
 4：公開連結加上權限與資料夾的上限（links.role、links.quota_bytes，舊的連結是檢視、沒有上限）。
 5：公開連結的隨機碼改存雜湊與加密過的值（links.code_secret，舊的連結在升級時轉換）；Google 帳號的
-   身分編號（identities，第一次登入時記下）。"""
+   身分編號（identities，第一次登入時記下）。
+6：連結分成公開（不用登入，一定只能檢視）與不公開（拿到連結再用 Google 帳號登入，可以編輯）：links.access。
+   升級時，原本可以編輯的公開連結降成只能檢視（links.downgraded_at 記下時間，活動紀錄各記一筆）；
+   垃圾桶保留天數還是舊預設（30）的改成 0（不自動清）。
+7：同一個項目、同一個權限的分享合成一筆（shares.group_id，每個人仍是一列，個別收回）；人員可以由擁有者
+   設名字（people.display_name）。升級時把同項目、同權限、同項目身分的列合成一組。"""
 
 
 def link_code_hash(code: str) -> str:
@@ -91,7 +96,8 @@ CREATE TABLE IF NOT EXISTS people(
     name TEXT,
     created_at TEXT NOT NULL,
     disabled_at TEXT,
-    last_login_at TEXT
+    last_login_at TEXT,
+    display_name TEXT
 );
 CREATE TABLE IF NOT EXISTS shares(
     id INTEGER PRIMARY KEY,
@@ -104,6 +110,7 @@ CREATE TABLE IF NOT EXISTS shares(
     created_at TEXT NOT NULL,
     disabled_at TEXT,
     disabled_reason TEXT,
+    group_id INTEGER,
     UNIQUE(path_key, email)
 );
 CREATE INDEX IF NOT EXISTS shares_email ON shares(email);
@@ -121,7 +128,9 @@ CREATE TABLE IF NOT EXISTS links(
     last_opened_at TEXT,
     role TEXT NOT NULL DEFAULT 'viewer',
     quota_bytes INTEGER,
-    code_secret TEXT
+    code_secret TEXT,
+    access TEXT NOT NULL DEFAULT 'public',
+    downgraded_at TEXT
 );
 CREATE TABLE IF NOT EXISTS identities(
     email TEXT PRIMARY KEY,
@@ -255,7 +264,55 @@ class Database:
                             "UPDATE links SET code = ?, code_secret = ? WHERE id = ?",
                             (link_code_hash(row["code"]), protect(row["code"]), row["id"]),
                         )
+                if "access" not in columns:
+                    _upgrade_to_6(conn)
+                if "group_id" not in {column["name"] for column in conn.execute("PRAGMA table_info(shares)")}:
+                    _upgrade_to_7(conn)
                 conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),))
+
+
+def _upgrade_to_6(conn: sqlite3.Connection) -> None:
+    """版本 6：公開／不公開。舊的連結都是公開（不用登入）的；公開的連結一定只能檢視，
+    所以原本可以編輯的降成檢視（使用者的決定），活動紀錄各記一筆，阿舍雲管理的公開連結頁標出來。"""
+    from arthur_drive_host.core import rules
+
+    conn.execute("ALTER TABLE links ADD COLUMN access TEXT NOT NULL DEFAULT 'public'")
+    conn.execute("ALTER TABLE links ADD COLUMN downgraded_at TEXT")
+    now = to_iso(utcnow())
+    for row in conn.execute("SELECT id, path, quota_bytes FROM links WHERE role = 'editor'").fetchall():
+        conn.execute(
+            "UPDATE links SET role = 'viewer', quota_bytes = NULL, downgraded_at = ? WHERE id = ?", (now, row["id"])
+        )
+        conn.execute(
+            "INSERT INTO events(at, actor, action, path, detail) VALUES(?, 'system', 'link_downgraded', ?, ?)",
+            (now, row["path"], json.dumps({"id": row["id"], "quota_bytes": row["quota_bytes"]}, ensure_ascii=False)),
+        )
+    conn.execute(
+        "UPDATE settings SET value = ? WHERE key = 'trash_retention_days' AND value = ?",
+        (json.dumps(rules.TRASH_RETENTION_DAYS), json.dumps(rules.OLD_TRASH_RETENTION_DEFAULT)),
+    )
+
+
+def _upgrade_to_7(conn: sqlite3.Connection) -> None:
+    """版本 7：同一個項目（同一個身分）、同一個權限的分享合成一組；人員的名字由擁有者設。"""
+    conn.execute("ALTER TABLE shares ADD COLUMN group_id INTEGER")
+    columns = {column["name"] for column in conn.execute("PRAGMA table_info(people)")}
+    if "display_name" not in columns:
+        conn.execute("ALTER TABLE people ADD COLUMN display_name TEXT")
+    groups: dict[tuple[str, str, str], int] = {}
+    for row in conn.execute("SELECT id, path_key, role, item_id FROM shares ORDER BY id").fetchall():
+        key = (row["path_key"], row["role"], row["item_id"])
+        if key not in groups:
+            groups[key] = next_counter(conn, "share_group_id")
+        conn.execute("UPDATE shares SET group_id = ? WHERE id = ?", (groups[key], row["id"]))
+
+
+def next_counter(conn: sqlite3.Connection, name: str) -> int:
+    """計數器的下一個值（用過的不再用）。要在呼叫的人的交易裡。"""
+    conn.execute(
+        "INSERT INTO counters(name, value) VALUES(?, 1) ON CONFLICT(name) DO UPDATE SET value = value + 1", (name,)
+    )
+    return int(conn.execute("SELECT value FROM counters WHERE name = ?", (name,)).fetchone()[0])
 
 
 class Events:
@@ -289,12 +346,18 @@ class Events:
         action: str | None = None,
         text: str | None = None,
     ) -> list[dict[str, object]]:
-        """由新到舊。before_id 用來往前翻頁；actor、action 完全相符；text 比對位置與細節。"""
+        """由新到舊。before_id 用來往前翻頁；actor、action 完全相符；text 比對位置與細節。
+
+        actor 給 link:<編號> 時，也包括登入後經由這條連結的人（link:<編號>:<信箱>）。
+        """
         clauses, params = [], []
         if before_id is not None:
             clauses.append("id < ?")
             params.append(before_id)
-        if actor:
+        if actor and actor.startswith("link:") and actor.count(":") == 1:
+            clauses.append("(actor = ? OR substr(actor, 1, ?) = ?)")
+            params.extend([actor, len(actor) + 1, actor + ":"])
+        elif actor:
             clauses.append("actor = ?")
             params.append(actor)
         if action:
@@ -313,6 +376,18 @@ class Events:
             {**dict(row), "detail": json.loads(row["detail"]) if row["detail"] else {}}
             for row in rows
         ]
+
+    def get(self, event_id: int) -> dict[str, object] | None:
+        row = self.db.connection().execute(
+            "SELECT id, at, actor, action, path, detail FROM events WHERE id = ?", (event_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return {**dict(row), "detail": json.loads(row["detail"]) if row["detail"] else {}}
+
+    def latest_at(self) -> str | None:
+        row = self.db.connection().execute("SELECT MAX(at) FROM events").fetchone()
+        return row[0] if row else None
 
     def purge_before(self, cutoff_iso: str) -> int:
         cursor = self.db.connection().execute("DELETE FROM events WHERE at < ?", (cutoff_iso,))
