@@ -80,6 +80,19 @@ def test_many_items_in_one_folder_become_add_many():
     assert summary(agg.flush(10)) == [("delete_many", "收件匣", None, 10)]
 
 
+def test_deletes_list_each_top_level_item_for_keeping_a_copy():
+    agg = make(dirs=())
+    feed(agg, [(REMOVED, "a.txt"), (REMOVED, "資料夾"), (REMOVED, "資料夾/裡面.txt")])
+    changes = agg.flush(5)
+    assert sorted(summary(changes)) == [("delete", "a.txt", None, 1), ("delete", "資料夾", None, 2)]
+    assert sorted(item for change in changes for item in change.items) == [("a.txt",), ("資料夾",)], (
+        "資料夾底下的不另外列：留複本時整個資料夾一起"
+    )
+    feed(agg, [(REMOVED, f"收件匣/{n}.jpg") for n in range(5)])
+    [many] = agg.flush(10)
+    assert many.action == "delete_many" and sorted(many.items) == [("收件匣", f"{n}.jpg") for n in range(5)]
+
+
 def test_a_rename_waits_for_both_sides():
     agg = make()
     agg.feed(RENAMED_OLD, ("a.txt",), 0.0)
@@ -117,10 +130,12 @@ def watcher(service, monkeypatch):
     from arthur_drive_host import explorer
 
     monkeypatch.setattr(explorer, "MERGE_WINDOW", 0.5)
+    handed: list[tuple[str, ...]] = []
     watch = explorer.ExplorerWatcher(
         service.root, service.events, service.require_storage().own_writes, service.settings,
-        on_change=service.require_folder_quotas().invalidate,
+        on_change=service.require_folder_quotas().invalidate, on_deleted=handed.append,
     )
+    watch.deleted_items = handed
     watch._aggregator._window = 0.5
     watch.start()
     yield watch
@@ -140,6 +155,7 @@ def test_watching_records_changes_made_directly(service, watcher, data_dir):
     assert wait_for(lambda: ("rename", "a.txt", "b.txt", None) in explorer_events(service))
     (data_dir / "b.txt").unlink()
     assert wait_for(lambda: ("delete", "b.txt", None, None) in explorer_events(service))
+    assert wait_for(lambda: ("b.txt",) in watcher.deleted_items), "刪除交給留複本的那一邊"
     (data_dir / "大量").mkdir()
     time.sleep(1.0)
     for n in range(40):

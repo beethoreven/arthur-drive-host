@@ -281,7 +281,7 @@ def create_admin_app(service: Service) -> Flask:
             service.db.connection().execute("DELETE FROM hashes")
             notes.append(
                 "換資料夾不會搬動任何檔案；舊資料夾裡的垃圾桶不會跟過來（還在舊資料夾的 .arthur-drive\\trash 裡），"
-                "指到舊位置的分享與公開連結對不上新資料夾裡的項目時會自動停用"
+                "指到舊位置的分享與連結對不上新資料夾裡的項目時會自動停用"
             )
         if staged:
             service.events.record(ACTOR, "settings", None, **staged)
@@ -654,7 +654,7 @@ def create_admin_app(service: Service) -> Flask:
         service.events.record(ACTOR, "session_revoke", None, id=session_id)
         return {"removed": 1}
 
-    # ------------------------------------------------------------ 公開連結
+    # ------------------------------------------------------------ 連結
 
     def link_dict(link) -> dict[str, object]:
         item = link.to_dict(service.clock())

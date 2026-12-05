@@ -2,7 +2,7 @@
 
 ## arthur-drive-host — 阿舍雲服務
 
-阿舍雲在 host（放雲端資料夾的那台 Windows 電腦）上執行的服務：管雲端資料夾裡的檔案、程式的金鑰、垃圾桶、空間上限、清醒時段與喚醒，以及網頁的 Google 登入、分享與公開連結。它有三個入口：阿舍雲管理用的管理入口、你的程式經由 `tailscale serve` 連進來的私人入口、網頁經由 Tailscale Funnel 連進來的公開入口。這份文件分成兩個獨立的部分，請依需求閱讀:
+阿舍雲在 host（放雲端資料夾的那台 Windows 電腦）上執行的服務：管雲端資料夾裡的檔案、程式的金鑰、垃圾桶、空間上限、清醒時段與喚醒，以及網頁的 Google 登入、分享與連結。它有三個入口：阿舍雲管理用的管理入口、你的程式經由 `tailscale serve` 連進來的私人入口、網頁經由 Tailscale Funnel 連進來的公開入口。這份文件分成兩個獨立的部分，請依需求閱讀:
 
 - **[專案報告](#專案報告)**：為什麼這樣設計、遇到什麼問題、怎麼解的
 - **[架設 SOP](#架設-sop)**：平常怎麼執行、怎麼從原始碼安裝與啟動、有哪些管理指令、怎麼跑測試與打包
@@ -44,7 +44,7 @@ arthur-drive/                      （專案外層，本身不部署）
   ─▶ 127.0.0.1:47421                                私人入口 /api/v1：程式的金鑰
 瀏覽器裡的網頁
   ─ https://<host 的名稱>.<tailnet>.ts.net（Tailscale Funnel，443；網際網路上誰都連得到）
-  ─▶ 127.0.0.1:47422                                公開入口 /web/v1：Google 登入，或公開連結
+  ─▶ 127.0.0.1:47422                                公開入口 /web/v1：Google 登入，或連結
                          │
                          ▼
           權限 → 路徑安全層 → 存放 → 雲端資料夾
@@ -56,7 +56,7 @@ arthur-drive/                      （專案外層，本身不部署）
 
 ```
 %LocalAppData%\ArthurDrive\         （服務自己的資料，不在雲端資料夾裡）
-├── arthur-drive.db                （SQLite：設定、程式金鑰的雜湊、分享、公開連結、人員、登入憑證的雜湊、
+├── arthur-drive.db                （SQLite：設定、程式金鑰的雜湊、分享、連結、人員、登入憑證的雜湊、
 │                                    垃圾桶、檢查碼快取、活動紀錄）
 ├── runtime.json                   （執行中才有：管理入口的埠號與權杖、各入口的埠號、狀態）
 └── logs\host.log                  （滿 20 MB 時舊的改名成 host.log.old）
@@ -75,7 +75,7 @@ arthur-drive/                      （專案外層，本身不部署）
 
 ### 三個入口，各自是獨立的程式
 
-- 三個入口各有一個 cheroot 伺服器、各聽各的埠，全部只聽 127.0.0.1。公開入口裡根本沒有管理的路由，不是「有但擋掉」：路由寫錯一條，也不會在網際網路上多出一個管理功能。公開入口上有兩個各自驗身分的 Flask 程式：`/api/` 開頭的交給程式的 API（只認金鑰，見「程式也能走公開入口」），其他的交給網頁的 API（認 Google 登入憑證與公開連結）。
+- 三個入口各有一個 cheroot 伺服器、各聽各的埠，全部只聽 127.0.0.1。公開入口裡根本沒有管理的路由，不是「有但擋掉」：路由寫錯一條，也不會在網際網路上多出一個管理功能。公開入口上有兩個各自驗身分的 Flask 程式：`/api/` 開頭的交給程式的 API（只認金鑰，見「程式也能走公開入口」），其他的交給網頁的 API（認 Google 登入憑證與連結）。
 - 管理入口的埠號每次由系統挑。私人入口預設 47421、公開入口預設 47422，可以在設定裡改。預設值刻意放在 Windows 隨機分配的範圍（49152–65535）之外：那個範圍裡的埠，系統隨時會分給別的連線（包括服務自己的管理入口），Hyper-V／WSL 也會整段保留，開機後偶爾就綁不上。
 - 啟動順序與交接：管理入口最先開，接著依序印出這幾行（每行都立刻送出），阿舍雲管理照它們判斷狀態，格式要兩邊一起改：
 
@@ -159,9 +159,9 @@ curl.exe -X DELETE -H "Authorization: Bearer <金鑰>" <網址>/api/v1/entries/2
 
 Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的網址人人知道：
 
-- 不用登入就碰得到的只有 ping、登入、登入狀態，以及拿著公開連結或一次性下載票的請求。其他請求沒帶有效的登入憑證就是 401，什麼都列不出來。
+- 不用登入就碰得到的只有 ping、登入、登入狀態，以及拿著連結（不公開的還要登入）或一次性下載票的請求。其他請求沒帶有效的登入憑證就是 401，什麼都列不出來。
 - 公開入口有總開關，預設關著：關著時每個請求（包括程式的請求）都回 503 `public_disabled`。在阿舍雲管理的設定裡打開。
-- 沒帶有效登入憑證或連結的請求，全部加起來每分鐘最多 120 個（權杖桶，可以一次用完，應付網頁剛打開時的一小波請求），超過回 429；登入（每次都要向 Google 驗證）全部加起來每分鐘最多 20 次；登入請求的內容最多 16 KB。拿著有效公開連結的請求，每一條連結各自每分鐘最多 600 個：連結會被轉貼，不能讓拿到的人一直送請求、讓服務一直讀磁碟、寫資料庫（網頁一次上傳一百個檔案大約兩三百個請求，一次用得完）。
+- 沒帶有效登入憑證或連結的請求，全部加起來每分鐘最多 120 個（權杖桶，可以一次用完，應付網頁剛打開時的一小波請求），超過回 429；登入（每次都要向 Google 驗證）全部加起來每分鐘最多 20 次；登入請求的內容最多 16 KB。拿著有效連結的請求，每一條連結各自每分鐘最多 600 個：連結會被轉貼，不能讓拿到的人一直送請求、讓服務一直讀磁碟、寫資料庫（網頁一次上傳一百個檔案大約兩三百個請求，一次用得完）。
 - 只有全域的上限，沒有「每個位址」的上限：Funnel 轉進來的請求帶不帶訪客的位址還沒確認，`X-Forwarded-For` 不信任。
 - 被拒絕的請求寫進活動紀錄，每分鐘最多 30 筆，超過的只計數、併進下一筆。私人入口每次拒絕都記一筆是因為前面有 Tailscale 擋著；這裡不設上限的話，任何人都能靠一直送請求讓這台電腦一直寫磁碟。
 - 踩到的坑：一開始 CORS 的預檢請求（OPTIONS）也算進沒登入的上限。網頁一次上傳幾百個檔案，每個網址各一次預檢，就把額度用光，已經登入的人每個動作都卡住；有人一直亂送請求也一樣。預檢與拿著有效下載票的請求都不碰資料庫，改成不算在內。
@@ -181,7 +181,7 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 - 權限不靠登入憑證：每個請求都現查分享與人員是否停用，收回權限下一個請求就生效。
 - 抓 Google 公開憑證的那一段不用 google-auth 附的 requests，改用標準函式庫的 urllib：requests 用自帶的憑證包（certifi），不讀 Windows 的憑證庫；防毒軟體檢查 HTTPS 時換上的憑證只在 Windows 的憑證庫裡，用 certifi 會驗證失敗。Python 的 `ssl` 在 Windows 上會讀系統的憑證庫。公開憑證照回應的 Cache-Control 快取（最多 6 小時），鎖只包住讀寫快取的那一小段，不包住網路請求。
 
-### 分享與公開連結
+### 分享與連結
 
 - 擁有者（設定裡的 Google 帳號）看得到、改得了全部，另外可以建資料夾、改名、移動。
 - 被分享的人只能用「某一筆分享＋底下的相對路徑」定址，寫不出分享範圍以外的路徑，連上層資料夾的名字都看不到。權限往下繼承；同一個人有好幾筆分享涵蓋同一個位置時取最高的。檢視＝清單、預覽、下載；編輯＝再加上傳新檔、覆蓋、刪除（進垃圾桶）。不能改名、移動、建資料夾，也不能再分享。
@@ -270,8 +270,8 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 
 ### 資料庫的備份：資料庫被清空時救得回來
 
-- 為什麼要：雲端的檔案在雲端資料夾裡，但雲端資料夾的位置、程式的金鑰（雜湊）、分享、公開連結、人員都只記在資料庫裡。資料庫一旦被清空或換掉，服務就會當成第一次啟動，要你重新選資料夾，金鑰、分享、連結全部失效。實際遇過一次「服務說還沒設定」：管理指令是從一個 MSIX 封裝的桌面 App 裡的終端機執行的，Windows 把那個 App 的 `%LocalAppData%` 虛擬化，`setup` 寫進的是只有那個 App 看得到的副本，服務讀的真正的資料庫根本沒改到（見已知限制）。
-- 做法（`backup.py`）：在設定資料夾的 `backups\` 存兩種備份。`latest.db` 在管理入口上每次改了設定、程式、清醒時段、分享、人員、登入憑證、公開連結之後存（檔案操作、垃圾桶不算：檔案本身在雲端資料夾裡）；服務啟動、停止，以及服務沒在執行時的 `setup` 也存。`daily-日期.db` 每天第一次有機會時存一份，留最近 7 天。
+- 為什麼要：雲端的檔案在雲端資料夾裡，但雲端資料夾的位置、程式的金鑰（雜湊）、分享、連結、人員都只記在資料庫裡。資料庫一旦被清空或換掉，服務就會當成第一次啟動，要你重新選資料夾，金鑰、分享、連結全部失效。實際遇過一次「服務說還沒設定」：管理指令是從一個 MSIX 封裝的桌面 App 裡的終端機執行的，Windows 把那個 App 的 `%LocalAppData%` 虛擬化，`setup` 寫進的是只有那個 App 看得到的副本，服務讀的真正的資料庫根本沒改到（見已知限制）。
+- 做法（`backup.py`）：在設定資料夾的 `backups\` 存兩種備份。`latest.db` 在管理入口上每次改了設定、程式、清醒時段、分享、人員、登入憑證、連結之後存（檔案操作、垃圾桶不算：檔案本身在雲端資料夾裡）；服務啟動、停止，以及服務沒在執行時的 `setup` 也存。`daily-日期.db` 每天第一次有機會時存一份，留最近 7 天。
 - 用 SQLite 的備份 API 複製，拿到的是一致的快照，服務不用停；備份檔用一般的日誌模式，單一個檔案就是全部。
 - 資料庫裡沒有雲端資料夾的位置時不存：被清空的資料庫不能把好的備份蓋掉。
 - 被清空後重新設定過的資料庫也不能蓋掉：每個資料庫建立時產生一個 `db_id`（記在 `meta` 資料表，從備份還原時跟著換掉），`latest.db` 是另一個 `db_id` 存的就改名成 `kept-<時間>.db` 留著（留最近 5 份），也列在可以還原的備份裡。阿舍雲管理在設定頁有備份可以還原時按「開始」，會先問「確定不還原」（預設取消）。
@@ -280,8 +280,8 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 
 ### 活動紀錄
 
-- 記下來的：上傳、刪除、建資料夾、改名、移動、救回、清除；下載與預覽（只記真的送出內容的；HEAD、304 不記，從中斷處續傳另記一筆）；網頁登入、公開連結被打開；被拒絕的請求；管理入口上的每一個變更（設定、程式、分享、連結、人員、清醒時段）。留 90 天，在阿舍雲管理的「紀錄」頁或 `arthur-drive-host events` 看。
-- 為了不讓每個請求都寫磁碟：程式的「最後上線時間」最多每分鐘更新一次，登入憑證的「最後使用時間」最多每小時一次，公開連結的「最後被打開的時間」最多每分鐘一次；公開入口被拒絕的請求每分鐘最多記 30 筆。
+- 記下來的：上傳、刪除、建資料夾、改名、移動、救回、清除；下載與預覽（只記真的送出內容的；HEAD、304 不記，從中斷處續傳另記一筆）；網頁登入、連結被打開；被拒絕的請求；管理入口上的每一個變更（設定、程式、分享、連結、人員、清醒時段）。留 90 天，在阿舍雲管理的「紀錄」頁或 `arthur-drive-host events` 看。
+- 為了不讓每個請求都寫磁碟：程式的「最後上線時間」最多每分鐘更新一次，登入憑證的「最後使用時間」最多每小時一次，連結的「最後被打開的時間」最多每分鐘一次；公開入口被拒絕的請求每分鐘最多記 30 筆。
 
 ### 檔案總管的改動也進活動紀錄
 
@@ -290,12 +290,14 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 - 同一個位置 2 秒內的事件合併（`explorer.ChangeAggregator`，純計算、有測試）：存檔軟體常見的「寫暫存檔→刪舊檔→暫存檔改名」記成一筆「修改」，暫存檔本身不記；跨資料夾的搬動（Windows 回報成一邊刪除、一邊新增）同一批裡名稱相同的配成「移動」；資料夾底下的項目併進資料夾那一筆，同一個資料夾一批超過 20 筆記成「新增 N 個項目」。
 - 看不到的時候照實記一筆「這段期間的改動沒有記到」（`explorer_missed`）：緩衝區溢位、服務沒在跑（關機、服務停了；從上次停止監看的時間算到這次開始）、監看出錯。檔案總管的改動也讓資料夾上限的用量重算。
 
-### 刪掉的東西：垃圾桶與資源回收筒一起救
+### 垃圾桶：檔案總管刪的也留一份
 
-- 經過阿舍雲刪的（網頁、程式、阿舍雲管理、被蓋掉的舊版本）進阿舍雲的垃圾桶；在檔案總管刪的進 Windows 的資源回收筒（雲端資料夾所在磁碟的 `$Recycle.Bin\<使用者的 SID>`）。`recycle.DeletedItems` 把兩邊合成一份清單（`GET /admin/v1/deleted`），資源回收筒裡只列原本在雲端資料夾裡的：讀 `$I` 檔（版本 1、2 的格式）得到原本的位置、大小、刪除時間，`$R` 是內容。
-- 同一個救回（`POST /admin/v1/deleted/restore`）：垃圾桶的照原本的救回；資源回收筒的把 `$R` 改名回原本的位置、刪掉 `$I`，跟檔案總管的「還原」結果相同，救回來的才算進用量。上層資料夾不見了自動重建。資源回收筒裡的其他東西不動、也不清。
-- 救不回來就說清楚：原位置已經有同名的回 409 `exists`，附建議的新名稱（`suggested_name`，例如「報告 (救回).docx」），帶 `rename: true` 再送一次就用那個名稱救回；內容已經不在（資源回收筒被清了、阿舍雲的垃圾桶被清掉）回 410 `gone` 與原因。
-- 從活動紀錄救（`POST /admin/v1/events/<編號>/restore`）：經過阿舍雲的刪除與覆蓋照紀錄裡的垃圾桶編號找；檔案總管的刪除到資源回收筒找同一個位置、刪除時間差 10 分鐘以內最接近的那一項，找不到就說明可能的原因（資源回收筒清掉了、當初就沒進資源回收筒：檔案太大直接永久刪除、Shift+Delete）。
+- 經過阿舍雲刪的（網頁、程式、阿舍雲管理、被蓋掉的舊版本）進阿舍雲的垃圾桶。在檔案總管刪的照樣進 Windows 的資源回收筒，服務另外**複製**一份進阿舍雲的垃圾桶（`recycle.RecycleKeeper`）：救回一律從阿舍雲的垃圾桶，阿舍雲的手不伸到自己的範圍外。
+- 怎麼找到內容：監看收到檔案總管的刪除後交給留複本的執行緒（佇列，沒事時在佇列上等，不輪詢；複製大資料夾不會卡住監看）。它到雲端資料夾所在磁碟的 `$Recycle.Bin\<使用者的 SID>` 找同一個原本位置、刪除時間跟監看收到的時間差 10 分鐘以內最接近的那一對 `$I`／`$R`（`$I` 讀版本 1、2 的格式，`$I` 裡沒有能跟監看事件對上的編號，只能照位置＋時間），資源回收筒還沒寫好時每 2 秒再找一次、最多 3 次。資料夾整個複製。
+- 資源回收筒只讀：不改名、不刪、不清，也不從那裡救回。複製先寫到暫存區，完成後才改名進垃圾桶，垃圾桶紀錄的刪除時間用 `$I` 記的時間、誰刪的是 `explorer`。同一個 `$I` 不會複製兩次。
+- 找不到就不留複本、不另外提示：Shift+Delete、太大直接永久刪除、服務沒在跑的時候刪的，本來就不在資源回收筒裡。硬碟剩下的空間扣掉複本會低於「至少保留」時也不留。複本算進空間上限（垃圾桶本來就算）：檔案總管的刪除本來就沒有從記下的用量減掉（要等重新計算），所以留複本時也不加，合起來剛好；不因為超過上限而不留。
+- 救回（`POST /admin/v1/deleted/restore`，清單是 `GET /admin/v1/deleted`）：上層資料夾不見了自動重建；原位置已經有同名的回 409 `exists`，附建議的新名稱（`suggested_name`，例如「報告 (救回).docx」），帶 `rename: true` 再送一次就用那個名稱救回；垃圾桶裡已經清掉的回 410 `gone`。
+- 從活動紀錄救（`POST /admin/v1/events/<編號>/restore`）：經過阿舍雲的刪除與覆蓋照紀錄裡的垃圾桶編號找；檔案總管的刪除找同一個位置、刪除時間差 10 分鐘以內的複本，沒有就說明可能的原因（Shift+Delete、太大直接永久刪除、垃圾桶清掉了）。檔案總管一次刪很多個（`delete_many`）的那一筆要到「垃圾桶」頁一項一項救。
 - 垃圾桶預設不自動清（使用者的決定），仍然算進空間上限：不然有編輯權的人可以一直上傳再刪除塞爆硬碟。
 
 ### 檔案的類型名稱
@@ -320,7 +322,7 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 | [talawyd/personal-nas-setup](https://github.com/talawyd/personal-nas-setup) | 開裝置核准、兩步驟驗證、注意金鑰到期；連得上網路的備份會一起被毀 | 上線 SOP 關掉金鑰到期；提醒雲端資料夾沒有備援 |
 | [Tailscale：UpSnap 做 Wake-on-LAN](https://tailscale.com/blog/wake-on-lan-tailscale-upsnap) | Tailscale 叫不醒睡著的電腦，要靠同一個區域網路裡一直開著的裝置 | 固定清醒時段＋用戶端排隊，不做遠端喚醒 |
 | [Tailscale Funnel](https://tailscale.com/kb/1223/funnel)、[Serve](https://tailscale.com/kb/1312/serve) 文件 | 公開的埠只能是 443、8443、10000；`--bg` 重開機後還在；Funnel 的流量不帶身分標頭 | 公開入口 443、私人入口 8443；不信任身分標頭 |
-| [tprynn](https://tprynn.github.io/2023/07/10/tailscale-funnel-scanning.html)、[Attack Research](https://www.attackresearch.com/post/private-until-it-isn-t-frictionless-exposure-via-tailscale-funnels) 的 Funnel 普查 | 主機名稱會進憑證透明度紀錄，數千個節點被列出來，有人整個目錄被看光 | 假設公開入口的網址人人知道：沒登入什麼都列不出來、全域次數上限、公開連結用猜不到的隨機碼、總開關；先改機器名稱；`doctor` 檢查私人入口沒有被開成 Funnel |
+| [tprynn](https://tprynn.github.io/2023/07/10/tailscale-funnel-scanning.html)、[Attack Research](https://www.attackresearch.com/post/private-until-it-isn-t-frictionless-exposure-via-tailscale-funnels) 的 Funnel 普查 | 主機名稱會進憑證透明度紀錄，數千個節點被列出來，有人整個目錄被看光 | 假設公開入口的網址人人知道：沒登入什麼都列不出來、全域次數上限、連結用猜不到的隨機碼、總開關；先改機器名稱；`doctor` 檢查私人入口沒有被開成 Funnel |
 | Syncthing 的 [REST](https://docs.syncthing.net/dev/rest.html) 與 [FAQ](https://docs.syncthing.net/users/faq.html) | 本機的管理介面也要金鑰，並檢查 Host 標頭，擋掉惡意網頁借瀏覽器打本機 | 管理入口照做，另外拒絕帶 Origin 的請求 |
 | [Google：驗證 ID token](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token) | ID token 約一小時過期，是證明「現在登入了」，不是長期的通行證 | 只在登入時驗一次，之後用服務自己發的登入憑證；權限每次現查 |
 | Werkzeug `safe_join` 與 FileBrowser 的弱點（連結見上） | 框架內建的路徑檢查、檔案服務的路徑與分享功能最常出事 | 自己寫嚴格的路徑層；所有路由同一個授權關卡；公開連結只能讀；案例都寫成測試 |
@@ -355,10 +357,10 @@ arthur-drive-host/
 │   ├── api_common.py           三個入口共用：錯誤格式、送出檔案
 │   ├── access.py               分享、連結（公開／不公開）、人員，以及唯一的授權函式
 │   ├── explorer.py             監看雲端資料夾：檔案總管的改動進活動紀錄
-│   ├── recycle.py              刪掉的東西：垃圾桶＋Windows 資源回收筒、救回
+│   ├── recycle.py              垃圾桶：檔案總管刪的從資源回收筒複製一份、救回
 │   ├── filetypes.py            檔案的類型名稱（檔案總管的「類型」）
 │   ├── folder_quota.py         可以編輯的連結的資料夾上限：用量、預留、檢查
-│   ├── protect.py              公開連結隨機碼的加密（Windows DPAPI）
+│   ├── protect.py              連結隨機碼的加密（Windows DPAPI）
 │   ├── auth_google.py          驗證 Google 的 ID token
 │   ├── sessions.py             網頁的登入憑證
 │   ├── limits.py               公開入口的次數上限、被拒絕的紀錄上限、一次性下載票
@@ -392,8 +394,8 @@ arthur-drive-host/
 - 公開入口沒登入的請求只有全域的次數上限：有人一直送登入請求時，所有人都暫時登入不了（已經登入的人不受影響），一直送其他沒登入的請求時，還沒登入的人也會暫時被擋（拿著有效連結的請求另外照連結各自計算，不受影響）。等確認 Funnel 會帶訪客的位址再改成每個位址各自計算。
 - 一次性下載票只放在記憶體裡，服務重新啟動後還沒用的票全部失效（本來就只有 60 秒）。
 - 直接在檔案總管搬動或改名分享中的項目，分享會停用，要到阿舍雲管理重新套用（活動紀錄會記下那次搬動，但分享不會跟著移）。
-- 檔案總管的改動：服務登記自己的寫入之後 10 秒內，同一個位置上別的程式做的改動會被當成服務自己的而不記；一次刪掉的很多個項目只記一筆，要從「刪掉的東西」頁一項一項救回；暫存檔換名合併的判斷看的是 2 秒內的事件，存得很慢的軟體可能記成「刪除＋新增」。
-- 從活動紀錄救回檔案總管的刪除，是照位置與時間到資源回收筒裡找最接近的那一項；同一個位置在 10 分鐘內刪了好幾次時，救回的可能是別次刪的那一份。
+- 檔案總管的改動：服務登記自己的寫入之後 10 秒內，同一個位置上別的程式做的改動會被當成服務自己的而不記；一次刪掉的很多個項目只記一筆，要從「垃圾桶」頁一項一項救回；暫存檔換名合併的判斷看的是 2 秒內的事件，存得很慢的軟體可能記成「刪除＋新增」。
+- 檔案總管刪的複本是照位置與時間到資源回收筒裡找最接近的那一項；同一個位置在 10 分鐘內刪了好幾次時，複製的可能是別次刪的那一份。
 - 經過 Funnel 傳大檔案的實際速度還沒量過。
 - `doctor` 解析 Tailscale 狀態的部分，是照 `tailscale status --json` 與 `tailscale serve status --json` 的欄位寫的，還沒有對過各版本的實際輸出。
 - 可以編輯的連結：上傳開始之後才停用連結、改成檢視、調低資料夾的上限、關掉公開入口的總開關，進行中的上傳照樣完成；之後的請求才照新的設定。程式的「允許從網際網路連」與空間上限也一樣。
@@ -409,7 +411,7 @@ arthur-drive-host/
 
 ## Part A. 平常怎麼執行：交給阿舍雲管理
 
-裝好阿舍雲管理（安裝檔裡已經包含這個服務的執行檔）之後，就不需要這份 SOP 的其他部分：阿舍雲管理在你登入 Windows 後啟動服務、當掉時重新啟動，第一次執行時請你選雲端資料夾，設定、程式金鑰、分享、公開連結都在它的畫面裡做。安裝與 Tailscale 的步驟在專案外層 README 的「上線 SOP」。
+裝好阿舍雲管理（安裝檔裡已經包含這個服務的執行檔）之後，就不需要這份 SOP 的其他部分：阿舍雲管理在你登入 Windows 後啟動服務、當掉時重新啟動，第一次執行時請你選雲端資料夾，設定、程式金鑰、分享、連結都在它的畫面裡做。安裝與 Tailscale 的步驟在專案外層 README 的「上線 SOP」。
 
 想在命令列查看或管理時，可以直接用安裝好的執行檔下指令，例如：
 
@@ -592,7 +594,7 @@ Remove-Item Env:ARTHUR_DRIVE_TEST_HOST_EXE
 
 ## arthur-drive-host — The arthur-drive Service
 
-The service that runs on the host (the Windows PC that holds the cloud folder): it manages the files in the cloud folder, the program keys, the trash, the storage quota, the awake schedule and wake-ups, and the web app's Google sign-in, shares and public links. It has three entrances: the admin entrance used by the manager, the private entrance your programs reach through `tailscale serve`, and the public entrance the web app reaches through Tailscale Funnel. This document has two independent parts; read whichever you need:
+The service that runs on the host (the Windows PC that holds the cloud folder): it manages the files in the cloud folder, the program keys, the trash, the storage quota, the awake schedule and wake-ups, and the web app's Google sign-in, shares and links. It has three entrances: the admin entrance used by the manager, the private entrance your programs reach through `tailscale serve`, and the public entrance the web app reaches through Tailscale Funnel. This document has two independent parts; read whichever you need:
 
 - **[Project Report](#project-report)**: why it is designed this way, what went wrong, how it was fixed
 - **[Setup Guide](#setup-guide)**: how it normally runs, how to install and start it from source, what management commands exist, how to run the tests and build it
@@ -634,7 +636,7 @@ a program on another device
   ─▶ 127.0.0.1:47421                                private entrance /api/v1: program keys
 the web app in a browser
   ─ https://<host name>.<tailnet>.ts.net (Tailscale Funnel, 443; anyone on the internet can reach it)
-  ─▶ 127.0.0.1:47422                                public entrance /web/v1: Google sign-in, or a public link
+  ─▶ 127.0.0.1:47422                                public entrance /web/v1: Google sign-in, or a link
                          │
                          ▼
           permissions → path safety layer → storage → cloud folder
@@ -646,7 +648,7 @@ Data lives in two places:
 
 ```
 %LocalAppData%\ArthurDrive\         (the service's own data, not inside the cloud folder)
-├── arthur-drive.db                (SQLite: settings, program key hashes, shares, public links, people, session token hashes,
+├── arthur-drive.db                (SQLite: settings, program key hashes, shares, links, people, session token hashes,
 │                                    trash, checksum cache, activity log)
 ├── runtime.json                   (only while running: the admin entrance's port and token, each entrance's port, the state)
 └── logs\host.log                  (renamed to host.log.old when it reaches 20 MB)
@@ -665,7 +667,7 @@ The first plan was to use copyparty as it is. It was dropped for two reasons: it
 
 ### Three entrances, each its own application
 
-- Each entrance has its own cheroot server and its own port, all on 127.0.0.1 only. The public entrance contains no admin routes at all, rather than having them and blocking them: one misdeclared route can't add an admin feature to the internet. The public entrance holds two Flask applications that each check identity on their own: paths starting with `/api/` go to the program API (keys only; see "Programs can use the public entrance too"), everything else to the web API (Google session tokens and public links).
+- Each entrance has its own cheroot server and its own port, all on 127.0.0.1 only. The public entrance contains no admin routes at all, rather than having them and blocking them: one misdeclared route can't add an admin feature to the internet. The public entrance holds two Flask applications that each check identity on their own: paths starting with `/api/` go to the program API (keys only; see "Programs can use the public entrance too"), everything else to the web API (Google session tokens and links).
 - The admin entrance's port is picked by the system at every start. The private entrance defaults to 47421 and the public one to 47422, both changeable in the settings. The defaults are deliberately outside Windows' dynamic port range (49152–65535): the system may hand ports in that range to other connections at any time (the service's own admin entrance included), and Hyper-V/WSL reserve whole blocks of it, so binding sometimes fails after a reboot.
 - Start-up order and handover: the admin entrance opens first, then these lines are printed in order (each flushed at once); the manager reads its state from them, so both sides must change the format together:
 
@@ -749,9 +751,9 @@ curl.exe -X DELETE -H "Authorization: Bearer <key>" <url>/api/v1/entries/2026/re
 
 Funnel host names land in Certificate Transparency logs, so the public entrance's address is assumed to be known to everyone:
 
-- Without signing in, only the ping, sign-in, sign-in status, and requests carrying a public link or a one-time download ticket get anywhere. Every other request without a valid session token gets 401, and nothing can be listed.
+- Without signing in, only the ping, sign-in, sign-in status, and requests carrying a link (an unlisted one also needs a sign-in) or a one-time download ticket get anywhere. Every other request without a valid session token gets 401, and nothing can be listed.
 - The public entrance has a master switch, off by default: while it is off, every request (programs' requests included) gets 503 `public_disabled`. Turn it on in the manager's settings.
-- Requests without a valid session token or link are limited to 120 per minute in total (a token bucket that can be spent at once, to absorb the small burst when the web app first opens), with 429 beyond that; sign-ins (each verified with Google) are limited to 20 per minute in total; a sign-in request body is at most 16 KB. Requests carrying a valid public link are limited to 600 per minute for each link: links get passed around, and whoever has one must not be able to keep the service reading the disk and writing the database just by sending requests (a web upload of a hundred files is about two or three hundred requests, which fits at once).
+- Requests without a valid session token or link are limited to 120 per minute in total (a token bucket that can be spent at once, to absorb the small burst when the web app first opens), with 429 beyond that; sign-ins (each verified with Google) are limited to 20 per minute in total; a sign-in request body is at most 16 KB. Requests carrying a valid link are limited to 600 per minute for each link: links get passed around, and whoever has one must not be able to keep the service reading the disk and writing the database just by sending requests (a web upload of a hundred files is about two or three hundred requests, which fits at once).
 - The limits are global only, not per address: whether Funnel passes on the visitor's address is not confirmed yet, and `X-Forwarded-For` is not trusted.
 - Rejected requests are recorded in the activity log at most 30 per minute; the rest are counted and folded into the next record. The private entrance records every rejection because Tailscale stands in front of it; without a cap here, anyone could keep this PC writing to disk just by sending requests.
 - Bug hit: at first, CORS preflight requests (OPTIONS) counted toward the anonymous limit. A web upload of a few hundred files, one preflight per URL, used up the budget and every action of signed-in users stalled; anyone sending junk requests could do the same. Preflights and requests carrying a valid download ticket touch no database, so they no longer count.
@@ -771,7 +773,7 @@ Funnel host names land in Certificate Transparency logs, so the public entrance'
 - Permissions don't ride on the session token: every request checks shares and whether the person is disabled, so a revocation takes effect on the next request.
 - Fetching Google's public certificates does not use the requests transport that comes with google-auth but the standard library's urllib: requests uses its own certificate bundle (certifi) and doesn't read the Windows certificate store, while the certificates antivirus software swaps in when it inspects HTTPS live only in the Windows store, so verification with certifi fails. Python's `ssl` reads the system store on Windows. The public certificates are cached per the response's Cache-Control (at most 6 hours), with the lock covering only the cache read and write, not the network request.
 
-### Shares and public links
+### Shares and links
 
 - The owner (the Google account in the settings) sees and can change everything, and can also create folders, rename and move.
 - People you share with can only address things as "one share + a path below it", so they cannot even write a path outside the share and cannot see the names of the folders above it. Permissions are inherited downward; when several of a person's shares cover the same place, the highest wins. Viewer = list, preview, download; editor = additionally upload new files, overwrite, and delete (into the trash). No renaming, moving, creating folders or resharing.
@@ -860,8 +862,8 @@ Werkzeug's `safe_join` is not used: one Windows bypass after another has been fo
 
 ### Database backups: recoverable when the database is wiped
 
-- Why: the cloud's files live in the cloud folder, but the cloud folder's location, program keys (hashed), shares, public links and people are recorded only in the database. If the database is wiped or replaced, the service behaves as on its first start and asks for a folder again, and every key, share and link stops working. It looked like this happened once (the service said it was not set up yet): the admin commands had been run from a terminal inside an MSIX-packaged desktop app, Windows virtualizes that app's `%LocalAppData%`, so `setup` wrote to a copy only that app could see and the real database the service reads was never changed (see Known limitations).
-- How (`backup.py`): two kinds of backup in the settings folder's `backups\`. `latest.db` is saved after every change on the admin entrance to settings, programs, the awake schedule, shares, people, sessions and public links (file operations and the trash don't count: the files themselves are in the cloud folder), and also when the service starts and stops, and by `setup` when the service is not running. `daily-<date>.db` is saved at the first chance each day; the last 7 days are kept.
+- Why: the cloud's files live in the cloud folder, but the cloud folder's location, program keys (hashed), shares, links and people are recorded only in the database. If the database is wiped or replaced, the service behaves as on its first start and asks for a folder again, and every key, share and link stops working. It looked like this happened once (the service said it was not set up yet): the admin commands had been run from a terminal inside an MSIX-packaged desktop app, Windows virtualizes that app's `%LocalAppData%`, so `setup` wrote to a copy only that app could see and the real database the service reads was never changed (see Known limitations).
+- How (`backup.py`): two kinds of backup in the settings folder's `backups\`. `latest.db` is saved after every change on the admin entrance to settings, programs, the awake schedule, shares, people, sessions and links (file operations and the trash don't count: the files themselves are in the cloud folder), and also when the service starts and stops, and by `setup` when the service is not running. `daily-<date>.db` is saved at the first chance each day; the last 7 days are kept.
 - Copies use SQLite's backup API, which gives a consistent snapshot without stopping the service; backup files use the ordinary journal mode, so the single file is the whole backup.
 - Nothing is saved while the database has no cloud folder location: a wiped database must not overwrite a good backup.
 - Nor may a database set up again after a wipe: each database gets a `db_id` when it is created (in the `meta` table; restoring from a backup replaces it), and when `latest.db` was saved by a different `db_id` it is renamed to `kept-<time>.db` and kept (the last 5 are kept), and listed among the backups that can be restored. If a backup can be restored, pressing Start on the manager's setup page first asks to confirm not restoring (Cancel is the default).
@@ -870,8 +872,8 @@ Werkzeug's `safe_join` is not used: one Windows bypass after another has been fo
 
 ### Activity log
 
-- What gets recorded: uploads, deletes, new folders, renames, moves, restores, purges; downloads and previews (only those that actually send content: HEAD and 304 are not recorded, and resuming an interrupted download is a record of its own); web sign-ins and public links being opened; rejected requests; and every change made on the admin entrance (settings, programs, shares, links, people, the awake schedule). Kept for 90 days; see them on the manager's 紀錄 (log) page or with `arthur-drive-host events`.
-- So that not every request writes to disk: a program's "last seen" time is updated at most once a minute, a session token's "last used" time at most once an hour, and a public link's "last opened" time at most once a minute; rejected requests on the public entrance are recorded at most 30 per minute.
+- What gets recorded: uploads, deletes, new folders, renames, moves, restores, purges; downloads and previews (only those that actually send content: HEAD and 304 are not recorded, and resuming an interrupted download is a record of its own); web sign-ins and links being opened; rejected requests; and every change made on the admin entrance (settings, programs, shares, links, people, the awake schedule). Kept for 90 days; see them on the manager's 紀錄 (log) page or with `arthur-drive-host events`.
+- So that not every request writes to disk: a program's "last seen" time is updated at most once a minute, a session token's "last used" time at most once an hour, and a link's "last opened" time at most once a minute; rejected requests on the public entrance are recorded at most 30 per minute.
 
 ### Changes made in File Explorer go into the activity log too
 
@@ -880,12 +882,14 @@ Werkzeug's `safe_join` is not used: one Windows bypass after another has been fo
 - Events at the same location within 2 seconds are merged (`explorer.ChangeAggregator`, pure logic with tests): the common "write a temporary file, delete the old one, rename the temporary file" save becomes one "modify" and the temporary file itself is not recorded; a move across folders (reported by Windows as a delete here and an add there) is paired by name within the same batch; items inside a folder are folded into the folder's entry, and more than 20 in one folder in one batch become "added N items".
 - When it cannot see, it says so with one entry, "changes during this period were not recorded" (`explorer_missed`): a buffer overflow, the service not running (shut down or stopped; from when watching last stopped to when it starts again), or a watcher error. Changes in File Explorer also make the folder-limit usage recount.
 
-### Deleted items: the trash and the Recycle Bin restore in one place
+### The trash: File Explorer deletes keep a copy too
 
-- Deletes through arthur-drive (the web app, programs, the manager, overwritten old versions) go to arthur-drive's trash; deletes in File Explorer go to the Windows Recycle Bin (`$Recycle.Bin\<user SID>` on the cloud folder's drive). `recycle.DeletedItems` merges both into one list (`GET /admin/v1/deleted`), listing only Recycle Bin items that were in the cloud folder: the `$I` file (formats 1 and 2) gives the original location, size and deletion time, and `$R` is the content.
-- One restore (`POST /admin/v1/deleted/restore`): trash items restore as before; Recycle Bin items rename `$R` back to the original location and delete `$I`, the same result as File Explorer's "Restore", and only count toward usage once restored. Missing parent folders are recreated. Nothing else in the Recycle Bin is touched or emptied.
-- When it can't restore, it says why: an item with the same name already at the original location gives 409 `exists` with a suggested new name (`suggested_name`, such as "報告 (救回).docx"), and sending again with `rename: true` restores under that name; content that is gone (the Recycle Bin or arthur-drive's trash was emptied) gives 410 `gone` with the reason.
-- Restoring from the activity log (`POST /admin/v1/events/<id>/restore`): deletes and overwrites through arthur-drive are found by the trash id in the entry; a File Explorer delete looks in the Recycle Bin for the same location with the closest deletion time within 10 minutes, and when nothing matches the answer explains the likely reasons (the Recycle Bin was emptied, or it never went there: a file too large is deleted permanently, or Shift+Delete).
+- Deletes through arthur-drive (the web app, programs, the manager, overwritten old versions) go to arthur-drive's trash. Deletes in File Explorer still go to the Windows Recycle Bin, and the service also **copies** them into arthur-drive's trash (`recycle.RecycleKeeper`): restoring always comes from arthur-drive's trash, so arthur-drive never reaches outside its own area.
+- How the content is found: when the watcher sees a File Explorer delete it hands it to the copying thread (a queue; when idle it waits on the queue and never polls, and copying a large folder does not hold up the watcher). That thread looks in `$Recycle.Bin\<user SID>` on the cloud folder's drive for the `$I`/`$R` pair with the same original location and the deletion time closest to when the watcher saw it, within 10 minutes (`$I` formats 1 and 2; nothing in `$I` matches an ID from the watcher, so location plus time is all there is). If the Recycle Bin hasn't written it yet it looks again every 2 seconds, up to 3 times. Folders are copied whole.
+- The Recycle Bin is only read: nothing in it is renamed, deleted, emptied or restored from it. The copy is written to the temporary area first and renamed into the trash once complete; the trash entry's deletion time is the one recorded in `$I`, and who deleted it is `explorer`. The same `$I` is never copied twice.
+- When nothing is found, no copy is kept and nothing is shown: Shift+Delete, files too large deleted permanently, and deletes while the service was not running never reach the Recycle Bin. No copy is kept either when it would leave less free disk space than the "keep at least" setting. Copies count toward the quota (the trash always has): a File Explorer delete was never subtracted from the recorded usage (that waits for a recount), so keeping the copy doesn't add it either and the two balance out; going over the quota doesn't stop a copy being kept.
+- Restoring (`POST /admin/v1/deleted/restore`; the list is `GET /admin/v1/deleted`): missing parent folders are recreated; an item with the same name already at the original location gives 409 `exists` with a suggested new name (`suggested_name`, such as "報告 (救回).docx"), and sending again with `rename: true` restores under that name; an item already purged from the trash gives 410 `gone`.
+- Restoring from the activity log (`POST /admin/v1/events/<id>/restore`): deletes and overwrites through arthur-drive are found by the trash id in the entry; a File Explorer delete looks for a copy of the same location within 10 minutes of the deletion time, and when there is none the answer explains the likely reasons (Shift+Delete, too large and deleted permanently, the trash was emptied). An entry for many items deleted at once in File Explorer (`delete_many`) is restored item by item from the trash page.
 - The trash is not purged automatically by default (the owner's decision), and still counts toward the quota: otherwise someone with edit rights could fill the disk by uploading and deleting over and over.
 
 ### File type names
@@ -910,7 +914,7 @@ Werkzeug's `safe_join` is not used: one Windows bypass after another has been fo
 | [talawyd/personal-nas-setup](https://github.com/talawyd/personal-nas-setup) | Turn on device approval and two-factor sign-in, watch for key expiry; a backup reachable over the network can be destroyed along with the original | The Setup Guide disables key expiry; a reminder that the cloud folder has no redundancy |
 | [Tailscale: Wake-on-LAN with UpSnap](https://tailscale.com/blog/wake-on-lan-tailscale-upsnap) | Tailscale can't wake a sleeping PC; it takes an always-on device on the same LAN | Fixed awake window + client queue, no remote wake-up |
 | [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) and [Serve](https://tailscale.com/kb/1312/serve) docs | Public ports can only be 443, 8443, 10000; `--bg` survives reboots; Funnel traffic carries no identity headers | Public entrance on 443, private on 8443; identity headers not trusted |
-| Funnel surveys by [tprynn](https://tprynn.github.io/2023/07/10/tailscale-funnel-scanning.html) and [Attack Research](https://www.attackresearch.com/post/private-until-it-isn-t-frictionless-exposure-via-tailscale-funnels) | Host names land in Certificate Transparency logs; thousands of nodes were listed, and some had whole directories exposed | Assume everyone knows the public entrance address: nothing can be listed without signing in, global rate limits, unguessable codes for public links, a master switch; rename the machine first; `doctor` checks the private entrance is not on Funnel |
+| Funnel surveys by [tprynn](https://tprynn.github.io/2023/07/10/tailscale-funnel-scanning.html) and [Attack Research](https://www.attackresearch.com/post/private-until-it-isn-t-frictionless-exposure-via-tailscale-funnels) | Host names land in Certificate Transparency logs; thousands of nodes were listed, and some had whole directories exposed | Assume everyone knows the public entrance address: nothing can be listed without signing in, global rate limits, unguessable codes for links, a master switch; rename the machine first; `doctor` checks the private entrance is not on Funnel |
 | Syncthing's [REST](https://docs.syncthing.net/dev/rest.html) and [FAQ](https://docs.syncthing.net/users/faq.html) | A local admin interface needs a key too, plus a Host header check, so malicious web pages can't use the browser to call it | Done the same way on the admin entrance, which also refuses requests carrying Origin |
 | [Google: verify the ID token](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token) | The ID token expires in about an hour; it proves "signed in now", not a long-term pass | Verified once at sign-in, then the service's own session token; permissions checked on every request |
 | Werkzeug `safe_join` and FileBrowser vulnerabilities (links above) | Framework path checks and the path and sharing features of file services are where things break most | A strict path layer of our own; one authorization gate for every route; public links read-only; every case as a test |
@@ -945,10 +949,10 @@ arthur-drive-host/
 │   ├── api_common.py           shared by the three entrances: error format, sending files
 │   ├── access.py               shares, links (public / unlisted), people, and the one authorization function
 │   ├── explorer.py             watching the cloud folder: File Explorer's changes go into the activity log
-│   ├── recycle.py              deleted items: the trash plus the Windows Recycle Bin, and restoring them
+│   ├── recycle.py              the trash: copying File Explorer deletes from the Recycle Bin, and restoring
 │   ├── filetypes.py            file type names (File Explorer's "Type" column)
 │   ├── folder_quota.py         folder limits for editable links: usage, reservations, checks
-│   ├── protect.py              encryption of public link codes (Windows DPAPI)
+│   ├── protect.py              encryption of link codes (Windows DPAPI)
 │   ├── auth_google.py          verifying Google ID tokens
 │   ├── sessions.py             the web app's session tokens
 │   ├── limits.py               the public entrance's rate limits, the cap on rejection records, one-time download tickets
@@ -982,8 +986,8 @@ arthur-drive-host/
 - Anonymous requests on the public entrance have only global rate limits: while someone keeps sending sign-in requests, nobody can sign in for the moment (people already signed in are unaffected), and while someone keeps sending other anonymous requests, people not yet signed in are blocked for the moment too (requests with a valid link are counted per link instead and are unaffected). Once it is confirmed that Funnel passes on the visitor's address, the limits can count per address.
 - One-time download tickets live only in memory, so a service restart invalidates every unused ticket (they only last 60 seconds anyway).
 - Moving or renaming a shared item directly in File Explorer disables the share; reapply it in the manager (the activity log records the move, but the share does not follow it).
-- File Explorer's changes: for 10 seconds after the service registers one of its own writes, changes another program makes at the same location are taken as the service's own and not recorded; many items deleted at once are recorded as one entry, so restore them one by one from the Deleted items page; merging temporary-file renames looks at events within 2 seconds, so a very slow save may be recorded as a delete plus an add.
-- Restoring a File Explorer delete from the activity log looks in the Recycle Bin for the closest item at the same location by time; if the same location was deleted several times within 10 minutes, the copy restored may be from a different delete.
+- File Explorer's changes: for 10 seconds after the service registers one of its own writes, changes another program makes at the same location are taken as the service's own and not recorded; many items deleted at once are recorded as one entry, so restore them one by one from the trash page; merging temporary-file renames looks at events within 2 seconds, so a very slow save may be recorded as a delete plus an add.
+- The copy of a File Explorer delete is the Recycle Bin item at the same location closest in time; if the same location was deleted several times within 10 minutes, the copy may be from a different delete.
 - The real speed of large transfers through Funnel has not been measured.
 - The part of `doctor` that parses Tailscale's state was written from the fields of `tailscale status --json` and `tailscale serve status --json` and hasn't been checked against real output from every version.
 - Editable links: disabling a link, switching it to view-only, lowering the folder limit or turning off the public entrance's master switch after an upload has started lets that upload finish; later requests follow the new settings. The same goes for a program's "allow from the internet" and the space limit.
@@ -995,7 +999,7 @@ arthur-drive-host/
 
 ## Part A. How it normally runs: leave it to the manager
 
-Once the manager is installed (its installer already includes this service's executable), you don't need the rest of this guide: the manager starts the service after you sign in to Windows and restarts it if it crashes, asks you to choose the cloud folder on first run, and handles settings, program keys, shares and public links on its screens. Installation and the Tailscale steps are in the Setup Guide of the outer README.
+Once the manager is installed (its installer already includes this service's executable), you don't need the rest of this guide: the manager starts the service after you sign in to Windows and restarts it if it crashes, asks you to choose the cloud folder on first run, and handles settings, program keys, shares and links on its screens. Installation and the Tailscale steps are in the Setup Guide of the outer README.
 
 To look at or manage things from the command line, give commands to the installed executable directly, for example:
 

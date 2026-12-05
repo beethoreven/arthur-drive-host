@@ -1,5 +1,5 @@
 """服務的資料庫（SQLite）：設定、程式的金鑰、垃圾桶、檔案檢查碼的快取、活動紀錄，
-以及網頁用的人員、分享、公開連結、登入憑證。
+以及網頁用的人員、分享、連結、登入憑證。
 
 平常只有服務自己開這個資料庫（管理工作都經過服務的管理入口）。WAL 模式讓
 服務裡同時進行的讀寫互不阻擋，寫入時用 BEGIN IMMEDIATE 先拿到寫入鎖，忙碌時
@@ -35,7 +35,7 @@ SCHEMA_VERSION = 7
 
 
 def link_code_hash(code: str) -> str:
-    """公開連結的隨機碼存進資料庫的樣子（SHA-256）。隨機碼有 256 位元，不用加鹽。"""
+    """連結的隨機碼存進資料庫的樣子（SHA-256）。隨機碼有 256 位元，不用加鹽。"""
     return hashlib.sha256(code.encode("utf-8")).hexdigest()
 
 
@@ -273,7 +273,7 @@ class Database:
 
 def _upgrade_to_6(conn: sqlite3.Connection) -> None:
     """版本 6：公開／不公開。舊的連結都是公開（不用登入）的；公開的連結一定只能檢視，
-    所以原本可以編輯的降成檢視（使用者的決定），活動紀錄各記一筆，阿舍雲管理的公開連結頁標出來。"""
+    所以原本可以編輯的降成檢視（使用者的決定），活動紀錄各記一筆，阿舍雲管理的連結頁標出來。"""
     from arthur_drive_host.core import rules
 
     conn.execute("ALTER TABLE links ADD COLUMN access TEXT NOT NULL DEFAULT 'public'")

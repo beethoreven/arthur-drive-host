@@ -9,6 +9,7 @@
 - 跨資料夾的搬動，Windows 回報成「這裡刪除、那裡新增」：同一批裡名稱相同的配成一筆「移動」。
 - 一次拖進（或刪掉）很多東西時：資料夾底下的項目併進資料夾那一筆，同一個資料夾裡超過 BULK_THRESHOLD 筆
   記成一筆「新增 N 個項目」，不會一個檔案一筆。
+- 刪除另外交給 on_deleted（一個項目一次）：服務到資源回收筒找那一份、複製進阿舍雲垃圾桶（見 recycle.py）。
 - 看不到的時候照實記一筆「這段期間的改動沒有記到」（explorer_missed）：監看的緩衝區溢位、服務沒在跑
   （關機、服務停了）、監看出錯停下來。不假裝完整。
 """
@@ -78,6 +79,8 @@ class Change:
     to: tuple[str, ...] | None = None
     kind: str | None = None
     count: int = 1
+    items: list[tuple[str, ...]] = dataclasses.field(default_factory=list)
+    """刪除（delete、delete_many）：被刪掉的最上層項目，一個一個（給垃圾桶留複本用）。"""
 
 
 @dataclasses.dataclass
@@ -176,7 +179,7 @@ class ChangeAggregator:
                 if not self._is_dir(item.segments):
                     changes.append(Change("modify", item.segments, kind="file"))
             elif item.existed:
-                deletes.append(Change("delete", item.segments))
+                deletes.append(Change("delete", item.segments, items=[item.segments]))
             elif item.exists:
                 adds.append(Change("add", item.segments, kind=self._kind(item.segments)))
         # 跨資料夾的搬動：同一批裡一邊刪除、一邊新增、名稱相同。
@@ -212,7 +215,7 @@ class ChangeAggregator:
                 for top in tops:
                     if path_key(top.segments) == owner:
                         top.count += change.count
-                        break
+                        break  # 資料夾底下的不另外列：留複本時整個資料夾一起
         by_parent: dict[str, list[Change]] = {}
         for change in tops:
             by_parent.setdefault(path_key(change.segments[:-1]), []).append(change)
@@ -220,7 +223,8 @@ class ChangeAggregator:
         for group in by_parent.values():
             if len(group) > self._bulk:
                 total = sum(change.count for change in group)
-                result.append(Change(many, group[0].segments[:-1], count=total))
+                items = [entry for change in group for entry in change.items]
+                result.append(Change(many, group[0].segments[:-1], count=total, items=items))
             else:
                 result.extend(group)
         return result
@@ -255,6 +259,7 @@ class ExplorerWatcher:
         settings,
         *,
         on_change: Callable[[], None] = lambda: None,
+        on_deleted: Callable[[tuple[str, ...]], None] = lambda segments: None,
         clock: Callable[[], dt.datetime] = utcnow,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -263,6 +268,7 @@ class ExplorerWatcher:
         self.own_writes = own_writes
         self.settings = settings
         self._on_change = on_change
+        self._on_deleted = on_deleted
         self._clock = clock
         self._monotonic = monotonic
         self._aggregator = ChangeAggregator(self._is_dir)
@@ -338,6 +344,12 @@ class ExplorerWatcher:
                 record_change(self.events, change)
             except Exception:
                 log.exception("寫入檔案總管的改動失敗：%s", change)
+            if change.action in ("delete", "delete_many"):
+                for segments in change.items:
+                    try:
+                        self._on_deleted(segments)
+                    except Exception:
+                        log.exception("交出要留複本的 %s 失敗", join_path(segments))
         if changes:
             self._on_change()
 

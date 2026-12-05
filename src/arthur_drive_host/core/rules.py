@@ -86,9 +86,9 @@ LINK_PUBLIC, LINK_SIGNED_IN = "public", "signed_in"
 LINK_ACCESSES = (LINK_PUBLIC, LINK_SIGNED_IN)
 """連結的兩種：公開（不用登入，一定只能檢視）、不公開（拿到連結再用任何 Google 帳號登入，可以設檢視或編輯）。"""
 LINK_DEFAULT_DAYS = 30
-"""公開連結預設多久後到期。"""
+"""連結預設多久後到期。"""
 LINK_OPEN_TOUCH = dt.timedelta(minutes=1)
-"""公開連結的「最後被打開的時間」最多每分鐘寫一次。"""
+"""連結的「最後被打開的時間」最多每分鐘寫一次。"""
 LINK_QUOTA_MIN_BYTES = 10 * 1024**2
 LINK_QUOTA_MAX_BYTES = 1000 * 1024**3
 LINK_QUOTA_DEFAULT_BYTES = 1024**3
@@ -100,7 +100,7 @@ FOLDER_USAGE_TTL = dt.timedelta(seconds=60)
 ANONYMOUS_PER_MINUTE = 120
 """公開入口上，沒帶有效登入憑證或連結的請求，全部加起來每分鐘最多處理幾個（超過回 429）。"""
 LINK_PER_MINUTE = 600
-"""拿著有效公開連結的請求，每一條連結每分鐘最多處理幾個（超過回 429）。連結會被轉貼，不能讓拿到的人
+"""拿著有效連結的請求，每一條連結每分鐘最多處理幾個（超過回 429）。連結會被轉貼，不能讓拿到的人
 一直送請求、讓服務一直讀磁碟、寫資料庫。網頁一次上傳一百個檔案大約兩三百個請求，一次用得完。"""
 LOGIN_PER_MINUTE = 20
 """登入（要向 Google 驗證）全部加起來每分鐘最多幾次。"""
@@ -205,7 +205,7 @@ def validate_origin(value: object) -> str:
 def validate_web_url(value: object) -> str:
     """網頁的網址（例如 https://name.github.io/ 或 https://name.github.io/arthur-drive-web/）。
 
-    公開連結與分享的網址都從這裡組出來；它的來源也自動算進允許的網頁來源。
+    連結與分享的網址都從這裡組出來；它的來源也自動算進允許的網頁來源。
     """
     parts = _web_parts(value, "網頁的網址")
     if parts.query or parts.fragment:

@@ -360,7 +360,7 @@ def cmd_status(ctx: Context, args: argparse.Namespace) -> None:
     counts = info["counts"]
     if "shares" in counts:
         print(f"分享：{counts['shares']} 筆使用中" + (f"、{counts['shares_disabled']} 筆已停用" if counts["shares_disabled"] else ""))
-        print(f"公開連結：{counts['links']} 條可以用")
+        print(f"連結：{counts['links']} 條可以用")
 
 
 def _status_offline(home: Home) -> None:

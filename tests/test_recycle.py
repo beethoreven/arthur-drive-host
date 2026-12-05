@@ -1,17 +1,18 @@
-"""刪掉的東西：阿舍雲垃圾桶與 Windows 資源回收筒合成一份清單、同一個救回，以及從活動紀錄救回。
+"""垃圾桶與在檔案總管刪掉的東西：資源回收筒那一份只讀、複製進垃圾桶；救回只從垃圾桶，也能從活動紀錄救回。
 
 資源回收筒大部分的測試用臨時資料夾做一個假的（`$I`／`$R` 的格式照真的寫）；最後一個測試在 Windows 上
-用 SHFileOperation 把檔案真的丟進資源回收筒再救回。
+用 SHFileOperation 把檔案真的丟進資源回收筒。
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import os
+import time
 
 import pytest
 
-from arthur_drive_host.recycle import DeletedItems, Gone, build_info, parse_info
+from arthur_drive_host.recycle import DeletedItems, Gone, RecycleKeeper, build_info, parse_info
 from arthur_drive_host.storage import Exists
 from test_api_admin import make_caller
 
@@ -26,29 +27,42 @@ def bin_dir(tmp_path):
 
 
 @pytest.fixture
-def deleted(service, bin_dir):
-    items = DeletedItems(service.require_storage(), bin_dirs=lambda: [str(bin_dir)])
-    service.deleted = items
-    return items
+def keeper(service, bin_dir, clock):
+    return RecycleKeeper(service.require_storage(), bin_dirs=lambda: [str(bin_dir)], clock=clock, retry_seconds=0)
 
 
-def recycle(bin_dir, data_dir, relative, *, content=b"data", at=None, keep_content=True):
-    """模擬檔案總管把 data_dir/relative 丟進資源回收筒。"""
-    at = at or dt.datetime(2026, 12, 4, 2, 0, tzinfo=UTC)
-    tag = f"{abs(hash(relative)) % 10**6:06d}"
-    extension = os.path.splitext(relative)[1]
+@pytest.fixture
+def deleted(service):
+    return service.require_deleted()
+
+
+def recycle(bin_dir, data_dir, relative, *, content=b"data", at, folder=None, keep_content=True):
+    """模擬檔案總管把 data_dir/relative 丟進資源回收筒。folder：{名稱: 內容} 時 `$R` 是資料夾。"""
+    tag = f"{abs(hash((relative, at))) % 10**6:06d}"
+    extension = "" if folder is not None else os.path.splitext(relative)[1]
     original = os.path.join(str(data_dir), *relative.split("/"))
     info = bin_dir / f"$I{tag}{extension}"
-    info.write_bytes(build_info(original, len(content), at))
+    size = sum(len(v) for v in folder.values()) if folder is not None else len(content)
+    info.write_bytes(build_info(original, size, at))
+    target = bin_dir / f"$R{tag}{extension}"
     if keep_content:
-        (bin_dir / f"$R{tag}{extension}").write_bytes(content)
-    return info
+        if folder is not None:
+            target.mkdir()
+            for name, data in folder.items():
+                (target / name).write_bytes(data)
+        else:
+            target.write_bytes(content)
+    return info, target
 
 
 def put(storage, path, data):
     upload = storage.begin_upload(tuple(path.split("/")), len(data), None, "admin")
     upload.write(data)
     return upload.commit()
+
+
+def snapshot(folder):
+    return sorted((str(p.relative_to(folder)), p.read_bytes() if p.is_file() else None) for p in folder.rglob("*"))
 
 
 def test_info_file_round_trip_and_version_1():
@@ -61,58 +75,99 @@ def test_info_file_round_trip_and_version_1():
     assert parse_info(b"junk") is None
 
 
-def test_one_list_from_both_sources_newest_first(service, deleted, bin_dir, data_dir, clock):
-    storage = service.require_storage()
-    put(storage, "經過阿舍雲.txt", b"aa")
-    storage.delete(("經過阿舍雲.txt",), "web:friend@gmail.com")
-    recycle(bin_dir, data_dir, "檔案總管/舊的.txt", at=clock() - dt.timedelta(hours=1))
-    recycle(bin_dir, data_dir, "檔案總管/新的.txt", at=clock() + dt.timedelta(hours=1))
-    other = bin_dir / "$Iother.txt"
-    other.write_bytes(build_info("D:\\別的地方\\x.txt", 1, clock()))  # 不在雲端資料夾裡的不列
-    items = deleted.list()
-    assert [(item["source"], item["name"]) for item in items] == [
-        ("recycle", "新的.txt"), ("trash", "經過阿舍雲.txt"), ("recycle", "舊的.txt"),
-    ]
-    assert items[0]["original_path"] == "檔案總管/新的.txt" and items[0]["deleted_by"] == "explorer"
-    assert items[1]["deleted_by"] == "web:friend@gmail.com" and all(item["restorable"] for item in items)
+def test_explorer_delete_is_copied_into_the_trash_and_the_recycle_bin_is_left_alone(
+    service, keeper, deleted, bin_dir, data_dir, clock
+):
+    at = clock() - dt.timedelta(seconds=3)
+    recycle(bin_dir, data_dir, "檔案總管/報告.txt", content=b"hello", at=at)
+    before = snapshot(bin_dir)
+    usage = service.settings.usage_bytes
 
+    trash_id = keeper.keep(("檔案總管", "報告.txt"), clock())
 
-def test_restore_from_the_recycle_bin_recreates_missing_parents(service, deleted, bin_dir, data_dir):
-    recycle(bin_dir, data_dir, "不見的資料夾/深處/a.txt", content=b"hello")
+    assert trash_id is not None
+    assert snapshot(bin_dir) == before, "資源回收筒只讀：一個位元組都不動"
     [item] = deleted.list()
+    assert item["id"] == f"trash:{trash_id}" and item["source"] == "trash"
+    assert (item["original_path"], item["kind"], item["size"]) == ("檔案總管/報告.txt", "file", 5)
+    assert item["deleted_by"] == "explorer" and item["reason"] == "explorer"
+    assert dt.datetime.fromisoformat(item["deleted_at"].replace("Z", "+00:00")) == at, "刪除時間用資源回收筒記的，不是複製的時間"
+    assert service.settings.usage_bytes == usage, (
+        "記下的用量不變：檔案總管的刪除沒有減掉，複本進垃圾桶剛好補回（重新計算時照實際的算）"
+    )
+    assert not os.listdir(service.require_storage().root.tmp_dir), "暫存區沒有留下複製用的東西"
+
     result = deleted.restore(str(item["id"]), actor="admin")
-    assert result["path"] == "不見的資料夾/深處/a.txt" and result["source"] == "recycle"
-    assert (data_dir / "不見的資料夾" / "深處" / "a.txt").read_bytes() == b"hello"
-    assert list(bin_dir.iterdir()) == [], "$I 與 $R 都不在資源回收筒裡了（跟檔案總管的「還原」一樣）"
-    assert service.settings.usage_bytes == 5, "資源回收筒不算用量，救回來才算"
-    [event] = service.events.query(action="restore")
-    assert event["detail"]["source"] == "recycle"
+    assert result["path"] == "檔案總管/報告.txt", "上層資料夾不見了也自動重建"
+    assert (data_dir / "檔案總管" / "報告.txt").read_bytes() == b"hello"
+    assert snapshot(bin_dir) == before, "救回也不碰資源回收筒"
 
 
-def test_same_name_already_there_asks_to_restore_under_a_new_name(service, deleted, bin_dir, data_dir):
-    (data_dir / "a.txt").write_bytes(b"new one")
-    recycle(bin_dir, data_dir, "a.txt", content=b"old one")
+def test_a_deleted_folder_is_copied_whole(service, keeper, deleted, bin_dir, data_dir, clock):
+    recycle(bin_dir, data_dir, "相片", folder={"a.jpg": b"aaa", "b.jpg": b"bb"}, at=clock())
+    trash_id = keeper.keep(("相片",), clock())
     [item] = deleted.list()
+    assert (item["kind"], item["size"]) == ("dir", 5)
+    deleted.restore(f"trash:{trash_id}", actor="admin")
+    assert sorted(os.listdir(data_dir / "相片")) == ["a.jpg", "b.jpg"]
+
+
+def test_nothing_in_the_recycle_bin_means_no_copy(service, keeper, deleted, bin_dir, data_dir, clock):
+    recycle(bin_dir, data_dir, "沒有內容.txt", at=clock(), keep_content=False)
+    recycle(bin_dir, data_dir, "太久以前.txt", at=clock() - dt.timedelta(hours=1))
+    other = bin_dir / "$Iother.txt"
+    other.write_bytes(build_info("D:\\別的地方\\x.txt", 1, clock()))  # 不在雲端資料夾裡
+    for name in ("沒有內容.txt", "太久以前.txt", "Shift刪的.txt", "x.txt"):
+        assert keeper.keep((name,), clock()) is None
+    assert deleted.list() == []
+
+
+def test_the_closest_copy_is_kept_and_the_same_one_is_never_kept_twice(service, keeper, deleted, bin_dir, data_dir, clock):
+    recycle(bin_dir, data_dir, "a.txt", content=b"older", at=clock() - dt.timedelta(minutes=5))
+    recycle(bin_dir, data_dir, "a.txt", content=b"newest", at=clock() - dt.timedelta(seconds=2))
+    first = keeper.keep(("a.txt",), clock())
+    second = keeper.keep(("a.txt",), clock())
+    third = keeper.keep(("a.txt",), clock())
+    assert first and second and third is None
+    sizes = sorted(item["size"] for item in deleted.list())
+    assert sizes == [5, 6], "第一次拿最接近的（newest），第二次拿剩下的那一份，之後沒有了"
+
+
+def test_not_enough_disk_space_means_no_copy(service, keeper, deleted, bin_dir, data_dir, clock):
+    recycle(bin_dir, data_dir, "大的.bin", content=b"x" * 10, at=clock())
+    storage = service.require_storage()
+    storage._disk_free = lambda path: service.settings.min_free_disk_bytes + 5
+    assert keeper.keep(("大的.bin",), clock()) is None
+    assert deleted.list() == []
+
+
+def test_the_keeper_thread_copies_in_the_background(service, keeper, deleted, bin_dir, data_dir, clock):
+    recycle(bin_dir, data_dir, "背景.txt", at=clock())
+    keeper.start()
+    try:
+        keeper.submit(("背景.txt",))
+        deadline = time.monotonic() + 10
+        while not deleted.list() and time.monotonic() < deadline:
+            time.sleep(0.05)
+    finally:
+        keeper.stop()
+    assert [item["original_path"] for item in deleted.list()] == ["背景.txt"]
+
+
+def test_same_name_already_there_asks_to_restore_under_a_new_name(service, keeper, deleted, bin_dir, data_dir, clock):
+    recycle(bin_dir, data_dir, "a.txt", content=b"old one", at=clock())
+    trash_id = keeper.keep(("a.txt",), clock())
+    (data_dir / "a.txt").write_bytes(b"new one")
     with pytest.raises(Exists) as caught:
-        deleted.restore(str(item["id"]), actor="admin")
+        deleted.restore(f"trash:{trash_id}", actor="admin")
     assert caught.value.extra["suggested_name"] == "a (救回).txt"
-    result = deleted.restore(str(item["id"]), rename=True, actor="admin")
+    result = deleted.restore(f"trash:{trash_id}", rename=True, actor="admin")
     assert result["path"] == "a (救回).txt" and result["renamed"] is True
     assert (data_dir / "a.txt").read_bytes() == b"new one", "原本的不動"
     assert (data_dir / "a (救回).txt").read_bytes() == b"old one"
 
 
-def test_content_gone_from_the_recycle_bin_is_explained(service, deleted, bin_dir, data_dir):
-    recycle(bin_dir, data_dir, "a.txt", keep_content=False)
-    [item] = deleted.list()
-    assert item["restorable"] is False and "不在" in item["problem"]
-    with pytest.raises(Gone, match="不在"):
-        deleted.restore(str(item["id"]), actor="admin")
-    with pytest.raises(Gone):
-        deleted.restore("recycle:$Inothere.txt", actor="admin")
-
-
-def test_trash_items_restore_through_the_same_entry_and_say_when_purged(service, deleted):
+def test_purged_items_say_so_and_other_ids_are_refused(service, deleted):
     storage = service.require_storage()
     put(storage, "a.txt", b"aa")
     storage.delete(("a.txt",), "admin")
@@ -123,9 +178,11 @@ def test_trash_items_restore_through_the_same_entry_and_say_when_purged(service,
     storage.trash_remove(str(item["id"]).split(":")[1], actor="admin")
     with pytest.raises(Gone, match="清掉"):
         deleted.restore(str(item["id"]), actor="admin")
+    with pytest.raises(Exception, match="不認得"):
+        deleted.restore("recycle:$Ia.txt", actor="admin")
 
 
-def test_restore_from_the_activity_log(service, deleted, bin_dir, data_dir, clock):
+def test_restore_from_the_activity_log(service, keeper, deleted, bin_dir, data_dir, clock):
     storage = service.require_storage()
     admin = make_caller(service)
     put(storage, "版本.txt", b"v1")
@@ -143,23 +200,30 @@ def test_restore_from_the_activity_log(service, deleted, bin_dir, data_dir, cloc
 
     service.events.record("explorer", "delete", "檔案總管刪的.txt")
     recycle(bin_dir, data_dir, "檔案總管刪的.txt", content=b"z", at=clock())
+    keeper.keep(("檔案總管刪的.txt",), clock())
     [explorer_delete] = service.events.query(actor="explorer", action="delete")
     reply = admin("POST", f"/admin/v1/events/{explorer_delete['id']}/restore")
-    assert reply.status_code == 200 and (data_dir / "檔案總管刪的.txt").read_bytes() == b"z"
+    assert reply.status_code == 200 and (data_dir / "檔案總管刪的.txt").read_bytes() == b"z", "從垃圾桶的複本救回"
 
     service.events.record("explorer", "delete", "Shift刪的.txt")
     [gone] = service.events.query(actor="explorer", action="delete", text="Shift")
     reply = admin("POST", f"/admin/v1/events/{gone['id']}/restore")
     assert reply.status_code == 410 and "Shift+Delete" in reply.json["message"]
-    [mkdir] = [e for e in service.events.query(action="upload") if e["detail"]["state"] == "created"]
-    assert admin("POST", f"/admin/v1/events/{mkdir['id']}/restore").status_code == 400
+    service.events.record("explorer", "delete_many", "資料夾", count=30)
+    [many] = service.events.query(action="delete_many")
+    reply = admin("POST", f"/admin/v1/events/{many['id']}/restore")
+    assert reply.status_code == 400 and "垃圾桶" in reply.json["message"]
+    [created] = [e for e in service.events.query(action="upload") if e["detail"]["state"] == "created"]
+    assert admin("POST", f"/admin/v1/events/{created['id']}/restore").status_code == 400
 
 
-def test_admin_deleted_endpoint(service, deleted, bin_dir, data_dir):
+def test_admin_deleted_endpoint_lists_only_the_trash(service, deleted, bin_dir, data_dir, clock):
     admin = make_caller(service)
-    recycle(bin_dir, data_dir, "a.txt")
+    recycle(bin_dir, data_dir, "只在資源回收筒.txt", at=clock())  # 沒有複本的不列
+    put(service.require_storage(), "a.txt", b"aa")
+    service.require_storage().delete(("a.txt",), "admin")
     listing = admin("GET", "/admin/v1/deleted").json
-    assert [item["source"] for item in listing["items"]] == ["recycle"] and listing["retention_days"] == 0
+    assert [item["original_path"] for item in listing["items"]] == ["a.txt"] and listing["retention_days"] == 0
     reply = admin("POST", "/admin/v1/deleted/restore", json={"id": listing["items"][0]["id"]})
     assert reply.status_code == 200 and (data_dir / "a.txt").exists()
 
@@ -188,27 +252,28 @@ def send_to_recycle_bin(path: str) -> None:
 
 
 @pytest.mark.windows
-def test_really_recycled_file_is_listed_and_restored(service, data_dir):
+def test_really_recycled_file_is_copied_into_the_trash(service, data_dir):
     """用預設的資源回收筒位置（雲端資料夾所在磁碟的 $Recycle.Bin\\<SID>）。只碰這個測試自己丟進去的那一項。"""
-    target = data_dir / "丟進資源回收筒.txt"
+    from arthur_drive_host.timeutil import utcnow
+
+    segments = ("丟進資源回收筒.txt",)
+    keeper = RecycleKeeper(service.require_storage(), clock=utcnow, retry_seconds=0.5)
+    target = data_dir / segments[0]
     target.write_bytes(b"recycle me")
     send_to_recycle_bin(str(target))
     assert not target.exists()
-    deleted = service.require_deleted()
+    found = keeper.find(segments, utcnow())
     try:
-        [item] = [i for i in deleted.list() if i["source"] == "recycle" and i["original_path"] == "丟進資源回收筒.txt"]
-        assert item["restorable"] and item["kind"] == "file"
-        deleted.restore(str(item["id"]), actor="admin")
+        assert found is not None, "資源回收筒裡找得到這一項"
+        trash_id = keeper.keep(segments, utcnow())
+        assert trash_id is not None
+        assert os.path.exists(found[1]), "資源回收筒裡的那一份原封不動"
+        service.require_deleted().restore(f"trash:{trash_id}", actor="admin")
         assert target.read_bytes() == b"recycle me"
-        assert not [i for i in deleted.list() if i["original_path"] == "丟進資源回收筒.txt"]
     finally:
-        # 測試失敗時也不要在資源回收筒留下這一項。
-        for leftover in [i for i in deleted.list() if i["source"] == "recycle" and i["original_path"] == "丟進資源回收筒.txt"]:
-            folder = os.path.join(os.path.splitdrive(str(data_dir))[0] + "\\", "$Recycle.Bin")
-            for root, _dirs, files in os.walk(folder):
-                name = str(leftover["id"]).split(":", 1)[1]
-                if name in files:
-                    os.remove(os.path.join(root, name))
-                    content = os.path.join(root, "$R" + name[2:])
-                    if os.path.exists(content):
-                        os.remove(content)
+        # 測試自己丟進去的那一項，不留在資源回收筒裡。
+        if found is not None:
+            info_name, content, _ = found
+            for path in (os.path.join(os.path.dirname(content), info_name), content):
+                if os.path.exists(path):
+                    os.remove(path)

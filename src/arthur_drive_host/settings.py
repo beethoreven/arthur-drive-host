@@ -178,7 +178,7 @@ class Settings:
 
     @property
     def web_url(self) -> str | None:
-        """網頁的網址（放在 GitHub Pages 上）。公開連結與分享的網址都從這裡組出來。"""
+        """網頁的網址（放在 GitHub Pages 上）。連結與分享的網址都從這裡組出來。"""
         return self.get("web_url")
 
     @web_url.setter

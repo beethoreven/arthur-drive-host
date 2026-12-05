@@ -26,7 +26,7 @@ from arthur_drive_host.db import Database, Events
 from arthur_drive_host.explorer import ExplorerWatcher
 from arthur_drive_host.folder_quota import FolderQuotas
 from arthur_drive_host.home import Home
-from arthur_drive_host.recycle import DeletedItems
+from arthur_drive_host.recycle import DeletedItems, RecycleKeeper
 from arthur_drive_host.server import HttpServer, PortUnavailable
 from arthur_drive_host.sessions import Sessions
 from arthur_drive_host.settings import Settings
@@ -111,7 +111,7 @@ class Maintenance:
 class PublicEntrance:
     """公開入口的 WSGI：/api/ 開頭的請求交給程式的 API，其他的交給網頁的 API。
 
-    兩邊各自驗身分：網頁的 API 認 Google 登入憑證與公開連結，程式的 API 只認金鑰。
+    兩邊各自驗身分：網頁的 API 認 Google 登入憑證與連結，程式的 API 只認金鑰。
     """
 
     PROGRAM_PREFIX = "/api/"
@@ -187,6 +187,7 @@ class Service:
         self.folder_quotas: FolderQuotas | None = None
         self.deleted: DeletedItems | None = None
         self.explorer: ExplorerWatcher | None = None
+        self.keeper: RecycleKeeper | None = None
         self.access: Access | None = None
         self.power: PowerBackend | None = None
         self.activity: Activity | None = None
@@ -333,7 +334,7 @@ class Service:
                 power = WindowsPower(manage_power=self._manage_power) if os.name == "nt" else ThreadPower()
             self.root, self.storage, self.shares, self.links = root, storage, shares, links
             self.folder_quotas = folder_quotas
-            self.deleted = DeletedItems(storage, bin_dirs=self._recycle_bin_dirs)
+            self.deleted = DeletedItems(storage)
             self.access = Access(self.settings, shares, links, self.people)
             self.power = power
             self.activity = Activity(on_change=power.signal, clock=self.clock)
@@ -355,9 +356,11 @@ class Service:
                 self.maintenance.trigger()
                 self.awake.start()
                 if self._watch_explorer:
+                    self.keeper = RecycleKeeper(self.storage, bin_dirs=self._recycle_bin_dirs, clock=self.clock)
+                    self.keeper.start()
                     self.explorer = ExplorerWatcher(
                         self.root, self.events, self.storage.own_writes, self.settings,
-                        on_change=self.folder_quotas.invalidate, clock=self.clock,
+                        on_change=self.folder_quotas.invalidate, on_deleted=self.keeper.submit, clock=self.clock,
                     )
                     try:
                         self.explorer.start()
@@ -395,6 +398,9 @@ class Service:
         if self.explorer is not None:
             self.explorer.stop()
             self.explorer = None
+        if self.keeper is not None:
+            self.keeper.stop()
+            self.keeper = None
         if self.awake is not None:
             self.awake.stop()
         if self.maintenance is not None:
@@ -415,6 +421,9 @@ class Service:
         if self.explorer is not None:
             self.explorer.stop()
             self.explorer = None
+        if self.keeper is not None:
+            self.keeper.stop()
+            self.keeper = None
         if self.awake is not None:
             self.awake.stop()
         finished = self.maintenance.join(timeout=MAINTENANCE_STOP_WAIT) if self.maintenance is not None else True

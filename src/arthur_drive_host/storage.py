@@ -7,12 +7,12 @@
 - 正式位置只會出現完整的檔案。上傳先寫進 .arthur-drive\\tmp，核對大小與
   SHA-256 之後才原子改名過去。
 - 覆蓋與刪除先進垃圾桶（.arthur-drive\\trash\\<編號>\\<原本的名稱>），預設不自動清
-  （可以在阿舍雲管理裡設保留天數）。直接用檔案總管刪的走 Windows 的資源回收筒，
-  不經過這裡；兩邊都從阿舍雲管理的「刪掉的東西」救回（見 recycle.py）。
+  （可以在阿舍雲管理裡設保留天數）。直接用檔案總管刪的走 Windows 的資源回收筒；
+  服務從那裡複製一份進垃圾桶（keep_copy，見 recycle.py），救回一律從垃圾桶。
 - 空間上限在讀取上傳內容之前就檢查。用量包含垃圾桶；直接用檔案總管放
   進來的檔案不擋（也擋不住），超過上限只會讓之後經過阿舍雲的上傳被拒絕。
 
-經過阿舍雲的改名、移動、刪除、救回會通知 listeners（分享與公開連結跟著
+經過阿舍雲的改名、移動、刪除、救回會通知 listeners（分享與連結跟著
 移動、停用或恢復）；直接用檔案總管做的，分享下次被用到時才發現對不上而停用。
 """
 
@@ -139,7 +139,7 @@ class QuotaExceeded(StorageError):
 
 
 class FolderFull(StorageError):
-    """可以編輯的公開連結：那個資料夾（含從那裡刪掉、還在垃圾桶裡的）用到了連結的上限。"""
+    """可以編輯的連結：那個資料夾（含從那裡刪掉、還在垃圾桶裡的）用到了連結的上限。"""
 
     status, code = 507, "folder_full"
 
@@ -159,7 +159,7 @@ class Exists(StorageError):
 
 
 class Listener:
-    """經過阿舍雲的改名、移動、刪除、救回之後被呼叫（分享與公開連結用）。預設什麼都不做。"""
+    """經過阿舍雲的改名、移動、刪除、救回之後被呼叫（分享與連結用）。預設什麼都不做。"""
 
     def moved(self, old: tuple[str, ...], new: tuple[str, ...]) -> None:
         return None
@@ -941,6 +941,54 @@ class Storage:
         self.events.record(actor, "restore", target.display, trash_id=trash_id)
         self._notify("restored", segments)
         return {"path": target.display, "trash_id": trash_id, "kind": row["kind"], "size": row["size"]}
+
+    def keep_copy(
+        self, segments: Sequence[str], source: str, *, deleted_at: dt.datetime, actor: str, reason: str
+    ) -> str | None:
+        """把雲端資料夾外面的一份內容（檔案總管刪掉、進了資源回收筒的那一份）複製進垃圾桶，回傳垃圾桶的編號。
+
+        只讀 source、不動它。先複製到暫存區、複製完才整份改名進垃圾桶並寫紀錄，所以垃圾桶裡不會有複製到一半的。
+        硬碟剩下的空間扣掉這一份會低於下限時不複製（回 None）；空間上限不擋：被刪掉的東西本來就算在用量裡。
+        記下的用量不加：檔案總管的刪除沒有減掉用量（要等下一次重新計算），刪掉＋複本進垃圾桶合起來剛好不變。
+        """
+        segments = tuple(segments)
+        if not segments:
+            return None
+        try:
+            kind = "dir" if os.path.isdir(source) else "file"
+            size = tree_size(extended(source)) if kind == "dir" else os.path.getsize(source)
+        except OSError as exc:
+            log.info("讀不到要留複本的 %s：%s", join_path(segments), exc)
+            return None
+        if self._disk_free(self.root.path) - size < self.settings.min_free_disk_bytes:
+            log.warning("硬碟空間不夠，%s 沒有在垃圾桶留複本（%s）", join_path(segments), rules.format_bytes(size))
+            return None
+        staging = os.path.join(self.root.tmp_dir, secrets.token_hex(8) + ".copy")
+        with self._space_lock:
+            self._active_tmp.add(staging)
+        try:
+            os.mkdir(staging)
+            inner = os.path.join(staging, segments[-1])
+            if kind == "dir":
+                shutil.copytree(extended(source), extended(inner), symlinks=True)
+            else:
+                shutil.copy2(extended(source), extended(inner))
+            trash_id, slot = self._new_trash_slot()
+            os.rename(extended(staging), slot)
+        except OSError as exc:
+            log.warning("%s 沒能在垃圾桶留複本：%s", join_path(segments), exc)
+            with contextlib.suppress(OSError):
+                shutil.rmtree(extended(staging), onexc=_clear_readonly_and_retry)
+            return None
+        finally:
+            with self._space_lock:
+                self._active_tmp.discard(staging)
+        self.db.connection().execute(
+            "INSERT INTO trash(id, original_path, kind, size, deleted_at, deleted_by, reason) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (trash_id, join_path(segments), kind, size, to_iso(deleted_at), actor, reason),
+        )
+        self._notify("deleted", segments)
+        return trash_id
 
     def trash_purge_expired(self) -> int:
         retention = self.settings.trash_retention
