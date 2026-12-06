@@ -567,3 +567,41 @@ def test_viewer_can_see_folder_stats_of_the_share_only(web, configured, photos, 
     assert reply.json == {"path": "", "size": 10, "folders": 0, "files": 1}, "只給相對路徑"
     assert web.get("/web/v1/spaces/drive/stats/私人", headers=headers).status_code == 403
     assert web.get("/web/v1/spaces/drive/stats", headers={}).status_code == 401
+
+
+def test_search_finds_names_on_every_level(web, configured, photos, data_dir):
+    (photos / "2026" / "春").mkdir(parents=True)
+    (photos / "2026" / "春" / "A-旅行.JPG").write_bytes(b"12345")
+    (photos / "旅行").mkdir()
+    (photos / "旅行.").write_bytes(b"x")  # 定址不到的名稱不列
+    headers = login(web, OWNER)
+    reply = web.get("/web/v1/spaces/drive/search?q=旅行", headers=headers)
+    assert reply.status_code == 200
+    found = reply.json
+    assert found["truncated"] is False
+    assert [item["path"] for item in found["results"]] == ["相片/旅行", "相片/2026/春/A-旅行.JPG"], "淺的先列"
+    file = found["results"][1]
+    assert file["type"] == "file" and file["size"] == 5 and file["preview"] == "image"
+    assert web.get("/web/v1/spaces/drive/search/相片/2026?q=a-旅", headers=headers).json["results"][0]["path"] == "相片/2026/春/A-旅行.JPG", "不分大小寫，從子資料夾開始找"
+    assert web.get("/web/v1/spaces/drive/search?q=%20", headers=headers).status_code == 400
+    assert web.get("/web/v1/spaces/drive/search/相片/a.jpg?q=a", headers=headers).status_code == 409
+
+
+def test_search_stays_inside_the_share_and_answers_relative_paths(web, configured, photos, data_dir):
+    (data_dir / "私人").mkdir()
+    (data_dir / "私人" / "a-secret.jpg").write_bytes(b"x")
+    (photos / "子").mkdir()
+    (photos / "子" / "a2.jpg").write_bytes(b"x")
+    space = share(configured, "相片")
+    headers = login(web, FRIEND)
+    found = web.get(f"/web/v1/spaces/{space}/search?q=a", headers=headers).json
+    assert sorted(item["path"] for item in found["results"]) == ["a.jpg", "子/a2.jpg"], "不給上層路徑，也找不到分享以外的"
+    assert web.get("/web/v1/spaces/drive/search?q=a", headers=headers).status_code == 403
+
+
+def test_search_stops_at_the_limit(service, data_dir):
+    for index in range(5):
+        (data_dir / f"x{index}.txt").write_bytes(b"")
+    target = service.storage.resolve(())
+    found = service.storage.search(target, "x", limit=3)
+    assert len(found["results"]) == 3 and found["truncated"] is True

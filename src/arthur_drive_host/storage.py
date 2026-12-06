@@ -30,6 +30,8 @@ import shutil
 import stat
 import threading
 import time
+import unicodedata
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from typing import BinaryIO
 
@@ -564,6 +566,71 @@ class Storage:
                         size += st.st_size
                         files += 1
         return {"size": size, "folders": folders, "files": files}
+
+    def search(self, target: Resolved, query: str, *, limit: int = 200, budget_s: float = 10.0) -> dict[str, object]:
+        """在 target 底下（所有層）找名稱含有 query 的資料夾與檔案。
+
+        比對跟網頁的過濾一樣：NFC 正規化後不分大小寫的「含有」。一層一層往下找（淺的先列），
+        規則同 list_dir（略過捷徑、定址不到的名稱、根目錄的內部資料夾）。找到 limit 筆或花超過
+        budget_s 秒就停，truncated 為真，畫面上請使用者把字打得更精確或到下一層再找。
+        回傳的 path 是相對於 target 的路徑。
+        """
+        if not target.exists:
+            raise NotFound(f"找不到：{target.display or '/'}")
+        if not target.is_dir:
+            raise Conflict("這是檔案，不是資料夾")
+        needle = unicodedata.normalize("NFC", query.strip()).casefold()
+        if not needle:
+            raise BadRequest("要給搜尋的文字")
+        deadline = time.monotonic() + budget_s
+        results: list[dict[str, object]] = []
+        truncated = False
+        queue: deque[tuple[str, tuple[str, ...]]] = deque([(target.path, ())])
+        while queue:
+            if time.monotonic() > deadline:
+                truncated = True
+                break
+            current, relative = queue.popleft()
+            try:
+                with os.scandir(current) as iterator:
+                    items = list(iterator)
+            except OSError as exc:
+                if not relative:
+                    raise Forbidden("沒有權限讀取這個資料夾") from exc
+                log.warning("搜尋時讀不到 %s：%s", current, exc)
+                continue
+            for entry in sorted(items, key=lambda item: item.name.casefold()):
+                if not relative and not target.segments and entry.name.casefold() == INTERNAL_DIR_NAME:
+                    continue
+                try:
+                    check_segment(entry.name)
+                    st = entry.stat(follow_symlinks=False)
+                except (PathError, OSError):
+                    continue
+                if is_link(st):
+                    continue
+                is_dir = stat.S_ISDIR(st.st_mode)
+                if not is_dir and not stat.S_ISREG(st.st_mode):
+                    continue
+                segments = (*relative, entry.name)
+                if is_dir:
+                    queue.append((entry.path, segments))
+                if needle in unicodedata.normalize("NFC", entry.name).casefold():
+                    if len(results) >= limit:
+                        truncated = True
+                        queue.clear()
+                        break
+                    found: dict[str, object] = {
+                        "name": entry.name,
+                        "path": "/".join(segments),
+                        "type": "dir" if is_dir else "file",
+                        "type_name": type_name(entry.name, is_dir=is_dir),
+                        "mtime": iso_from_ns(st.st_mtime_ns),
+                    }
+                    if not is_dir:
+                        found["size"] = st.st_size
+                    results.append(found)
+        return {"results": results, "truncated": truncated}
 
     def open_read(self, target: Resolved) -> BinaryIO:
         if not target.exists:

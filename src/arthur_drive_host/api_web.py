@@ -415,6 +415,21 @@ def create_web_app(
         result = storage.stats(storage.resolve(grant.segments))
         return {"path": join_path(grant.relative), **result}
 
+    @app.get("/web/v1/spaces/<space>/search", defaults={"subpath": ""})
+    @app.get("/web/v1/spaces/<space>/search/<path:subpath>")
+    def search(space: str, subpath: str):
+        """在這個資料夾與所有子資料夾裡找名稱。q 是要找的文字；結果的 path 相對於空間（跟清單一樣）。"""
+        principal = require_principal()
+        query = request.args.get("q", "")
+        if len(query) > 200:
+            raise BadRequest("搜尋的文字太長了")
+        grant = authorize(principal, space, split_path(subpath), READ)
+        found = storage.search(storage.resolve(grant.segments), query)
+        for item in found["results"]:
+            item["path"] = join_path([*grant.relative, str(item["path"])])
+            item["preview"] = _preview_kind(str(item["name"])) if item["type"] == "file" else None
+        return found
+
     @app.get("/web/v1/spaces/<space>/content", defaults={"subpath": ""})
     @app.get("/web/v1/spaces/<space>/content/<path:subpath>")
     def preview(space: str, subpath: str):
