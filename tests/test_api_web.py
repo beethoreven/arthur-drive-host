@@ -540,6 +540,48 @@ def test_logout_all_ends_every_session_of_that_account_only(web, configured, pho
     assert web.post("/web/v1/auth/logout-all").status_code == 401
 
 
+def test_share_quota_limits_editors_and_can_be_removed(web, configured, photos):
+    """可以編輯的分享可以設空間上限（照組記），也可以不設；只限經由那筆分享的上傳，擁有者不受限。"""
+    import hashlib
+
+    space = share(configured, "相片", role="editor")
+    group = int(space[1:])
+    headers = login(web, FRIEND)
+    limit = rules.LINK_QUOTA_MIN_BYTES
+    assert web.get(f"/web/v1/spaces/{space}/entries", headers=headers).json.get("quota") is None, "預設不設上限"
+    configured.shares.set_quota(group, limit, actor="test")
+    listing = web.get(f"/web/v1/spaces/{space}/entries", headers=headers).json
+    assert listing["quota"] == {"limit": limit, "used": 10}, "網頁顯示上限與用量（相片裡原本有 10 bytes）"
+
+    check = web.post(f"/web/v1/spaces/{space}/uploads", json={"path": "big.bin", "size": limit}, headers=headers)
+    assert check.status_code == 507 and check.json["error"] == "folder_full"
+    assert web.put(f"/web/v1/spaces/{space}/content/big.bin", data=b"b" * (limit - 9), headers=headers).status_code == 507
+    data = b"r" * (limit - 10)
+    first = web.post(
+        f"/web/v1/spaces/{space}/resumable",
+        json={"path": "r1.bin", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}, headers=headers,
+    )
+    assert first.status_code == 201
+    second = web.post(
+        f"/web/v1/spaces/{space}/resumable",
+        json={"path": "r2.bin", "size": 1, "sha256": hashlib.sha256(b"x").hexdigest()}, headers=headers,
+    )
+    assert second.status_code == 507, "續傳開的時候就預留了分享的上限"
+    owner = login(web, OWNER)
+    assert web.put("/web/v1/spaces/drive/content/相片/owner.bin", data=b"o" * 100, headers=owner).status_code == 201, "擁有者不受限"
+
+    configured.shares.set_quota(group, None, actor="test")
+    assert web.get(f"/web/v1/spaces/{space}/entries", headers=headers).json.get("quota") is None
+    assert web.put(f"/web/v1/spaces/{space}/content/big.bin", data=b"b" * (limit - 9), headers=headers).status_code == 201, "改回不設上限"
+
+
+def test_share_quota_only_for_editable_shares(configured, photos):
+    space = share(configured, "相片", role="viewer")
+    with pytest.raises(Exception, match="不用設空間上限"):
+        configured.shares.set_quota(int(space[1:]), rules.LINK_QUOTA_MIN_BYTES, actor="test")
+    configured.shares.set_quota(int(space[1:]), None, actor="test")  # 不設上限一定可以
+
+
 def test_single_file_share(web, configured, photos):
     space = share(configured, "相片/a.jpg")
     headers = login(web, FRIEND)

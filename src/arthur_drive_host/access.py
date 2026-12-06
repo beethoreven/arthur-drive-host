@@ -411,6 +411,47 @@ class Shares(_Items):
     def get(self, share_id: int) -> Share:
         return _share(self._verify(self._require(share_id)))
 
+    # ------------------------------------------------------------ 空間上限（照組記，沒有就是不設上限）
+
+    def quota(self, group_id: int | None) -> int | None:
+        if group_id is None:
+            return None
+        row = self.db.connection().execute("SELECT quota_bytes FROM share_quotas WHERE group_id = ?", (group_id,)).fetchone()
+        return int(row["quota_bytes"]) if row is not None else None
+
+    def quotas(self) -> dict[int, int]:
+        rows = self.db.connection().execute("SELECT group_id, quota_bytes FROM share_quotas").fetchall()
+        return {int(row["group_id"]): int(row["quota_bytes"]) for row in rows}
+
+    def set_quota(self, group_id: int, quota_bytes: object, *, actor: str) -> int | None:
+        """設一組分享的空間上限；None 是不設上限。只有可以編輯的分享能設（只能檢視的人放不進東西）。"""
+        rows = self._rows("WHERE group_id = ?", (group_id,))
+        if not rows:
+            raise NotFound(f"沒有編號 {group_id} 的分享")
+        if quota_bytes is None:
+            self.db.connection().execute("DELETE FROM share_quotas WHERE group_id = ?", (group_id,))
+        else:
+            if rows[0]["role"] != rules.EDITOR:
+                raise BadRequest("只能檢視的分享不用設空間上限")
+            try:
+                quota = rules.validate_link_quota(quota_bytes)
+            except ValueError as exc:
+                raise BadRequest(str(exc)) from None
+            self.db.connection().execute(
+                "INSERT INTO share_quotas(group_id, quota_bytes) VALUES(?, ?) "
+                "ON CONFLICT(group_id) DO UPDATE SET quota_bytes = excluded.quota_bytes",
+                (group_id, quota),
+            )
+        self.events.record(actor, "share_quota", rows[0]["path"], group_id=group_id, quota_bytes=quota_bytes)
+        return self.quota(group_id)
+
+    def by_space(self, email: str, space: str) -> Share | None:
+        """這個人在這個空間（#space=s…）的那一筆分享。"""
+        for share in self.active_for(email):
+            if share.space == space:
+                return share
+        return None
+
     def list(self, *, email: str | None = None) -> list[Share]:
         """全部（含已停用的）。還在使用中的會先比對一次項目，對不上的在這裡就停用。"""
         rows = self._rows("WHERE email = ?", (email,)) if email else self._rows()

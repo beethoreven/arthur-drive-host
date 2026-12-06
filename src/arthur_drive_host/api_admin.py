@@ -60,7 +60,8 @@ RESTART_SETTINGS = ("data_root", "private_port", "public_port")
 """改了要重新啟動服務才生效的設定。"""
 
 BACKUP_AFTER = ("/admin/v1/setup", "/admin/v1/restore", "/admin/v1/settings", "/admin/v1/apps", "/admin/v1/schedule",
-                "/admin/v1/backup", "/admin/v1/shares", "/admin/v1/people", "/admin/v1/sessions", "/admin/v1/links")
+                "/admin/v1/backup", "/admin/v1/shares", "/admin/v1/share-groups", "/admin/v1/people", "/admin/v1/sessions",
+                "/admin/v1/links")
 """這些路徑的寫入成功之後存一份資料庫的備份。檔案操作、垃圾桶、用量不在裡面：檔案本身在雲端資料夾裡。"""
 
 
@@ -525,7 +526,9 @@ def create_admin_app(service: Service) -> Flask:
         return item
 
     def group_dicts(shares, names: dict[str, str]) -> list[dict[str, object]]:
-        """同一個項目、同一個權限的分享合成一筆（分享頁一筆一行）。成員照名字排序。"""
+        """同一個項目、同一個權限的分享合成一筆（分享頁一筆一行）。成員照名字排序。
+        quota_bytes：空間上限（null 是不設上限）；有設時 used_bytes 是那個資料夾現在用了多少。"""
+        quotas = service.shares.quotas()
         groups: dict[object, list] = {}
         for share in shares:
             groups.setdefault(share.group_id if share.group_id is not None else f"row{share.id}", []).append(share)
@@ -549,6 +552,12 @@ def create_admin_app(service: Service) -> Flask:
                     "active": bool(active),
                     "members_text": "、".join(str(m["person_name"]) for m in listed),
                     "members": listed,
+                    "quota_bytes": quotas.get(first.group_id) if first.group_id is not None else None,
+                    "used_bytes": (
+                        service.require_folder_quotas().usage(first.segments)
+                        if first.group_id in quotas and first.active
+                        else None
+                    ),
                 }
             )
         return result
@@ -604,6 +613,16 @@ def create_admin_app(service: Service) -> Flask:
         storage()
         data = body()
         return {"share": share_dict(service.shares.set_role(share_id, str(data.get("role", "")), actor=ACTOR))}
+
+    @app.put("/admin/v1/share-groups/<int:group_id>/quota")
+    def set_share_quota(group_id: int):
+        """一組分享（同一個項目、可以編輯）的空間上限。quota_bytes 給 null 是不設上限。"""
+        storage()
+        data = body()
+        if "quota_bytes" not in data:
+            raise BadRequest("要給 quota_bytes（位元組；null 是不設上限）")
+        quota = service.shares.set_quota(group_id, data["quota_bytes"], actor=ACTOR)
+        return {"group_id": group_id, "quota_bytes": quota}
 
     @app.post("/admin/v1/shares/<int:share_id>/reapply")
     def reapply_share(share_id: int):

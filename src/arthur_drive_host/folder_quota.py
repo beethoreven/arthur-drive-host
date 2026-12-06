@@ -1,4 +1,4 @@
-"""可以編輯的連結的資料夾上限：用量、正在傳的預留、上傳前的檢查。
+"""資料夾上限（可以編輯的連結、有設上限的分享）：用量、正在傳的預留、上傳前的檢查。
 
 用量＝資料夾現在的總大小＋原本在那個資料夾裡、現在在垃圾桶的項目（擋「一直上傳再刪除」）。
 算一次要整個走過資料夾，所以照資料夾記下來（`rules.FOLDER_USAGE_TTL` 內直接用），
@@ -14,15 +14,24 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 
-from arthur_drive_host.access import Link, Links, _under
+from arthur_drive_host.access import Links, Shares, _under
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import DataRoot, path_key, split_path
 from arthur_drive_host.db import Database
 from arthur_drive_host.storage import FolderFull, Listener, tree_size
+
+
+@dataclasses.dataclass(frozen=True)
+class FolderLimit:
+    """一個要守住的上限：segments 這個資料夾（含垃圾桶裡原本在那裡的）最多 quota_bytes。"""
+
+    segments: tuple[str, ...]
+    quota_bytes: int
 
 
 class FolderQuotas(Listener):
@@ -32,10 +41,12 @@ class FolderQuotas(Listener):
         root: DataRoot,
         db: Database,
         *,
+        shares: Shares | None = None,
         ttl: float = rules.FOLDER_USAGE_TTL.total_seconds(),
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.links = links
+        self.shares = shares
         self.root = root
         self.db = db
         self._ttl = ttl
@@ -99,25 +110,46 @@ class FolderQuotas(Listener):
 
     # ------------------------------------------------------------ 檢查與預留
 
-    def check(self, segments: Sequence[str], size: int) -> None:
-        """要在 segments 放 size 位元組：涵蓋它的每一條可以編輯的連結都還放得下，否則 FolderFull。"""
-        self._check(tuple(segments), size, reserve=False)
+    def limits_for(
+        self, segments: Sequence[str], *, via_link: bool, share_group: int | None = None
+    ) -> list[FolderLimit]:
+        """這次上傳要守住哪些上限：經由連結時是涵蓋它的每一條可以編輯的連結；經由有設上限的分享時是那一組的上限。"""
+        segments = tuple(segments)
+        limits: list[FolderLimit] = []
+        if via_link:
+            for link in self.links.editable_covering(segments):
+                assert link.quota_bytes is not None
+                limits.append(FolderLimit(link.segments, link.quota_bytes))
+        if share_group is not None and self.shares is not None:
+            quota = self.shares.quota(share_group)
+            members = self.shares._rows("WHERE group_id = ? AND disabled_at IS NULL", (share_group,))
+            if quota is not None and members:
+                base = split_path(members[0]["path"])
+                if _under(segments, base):
+                    limits.append(FolderLimit(base, quota))
+        return limits
+
+    def check(self, segments: Sequence[str], size: int, limits: Sequence[FolderLimit]) -> None:
+        """要在 segments 放 size 位元組：每一個上限都還放得下，否則 FolderFull。"""
+        self._check(tuple(segments), size, limits, reserve=False)
 
     @contextlib.contextmanager
-    def reservation(self, segments: Sequence[str], size: int) -> Iterator[None]:
+    def reservation(self, segments: Sequence[str], size: int, limits: Sequence[FolderLimit]) -> Iterator[None]:
         """檢查並預留，離開時放掉。上傳存好時（`uploaded`）用量已經加上去，之後才放掉預留，不會有空檔。"""
-        keys = self.reserve(segments, size)
+        keys = self.reserve(segments, size, limits)
         try:
             yield
         finally:
             self.release(keys, size)
 
-    def reserve(self, segments: Sequence[str], size: int, *, check: bool = True) -> list[str]:
+    def reserve(
+        self, segments: Sequence[str], size: int, limits: Sequence[FolderLimit], *, check: bool = True
+    ) -> list[str]:
         """檢查並預留（續傳的上傳要從開始一直留到傳完或取消，所以不能用 reservation）。
         回傳預留在哪些資料夾，放掉時交給 release。check=False：服務重新啟動時讀回還沒傳完的上傳，照樣留著。"""
         if check:
-            return self._check(tuple(segments), size, reserve=True)
-        keys = [path_key(link.segments) for link in self.links.editable_covering(tuple(segments))]
+            return self._check(tuple(segments), size, limits, reserve=True)
+        keys = list(dict.fromkeys(path_key(limit.segments) for limit in limits))
         with self._lock:
             for key in keys:
                 self._reserved[key] = self._reserved.get(key, 0) + size
@@ -132,17 +164,17 @@ class FolderQuotas(Listener):
                 else:
                     self._reserved.pop(key, None)
 
-    def _check(self, segments: tuple[str, ...], size: int, *, reserve: bool) -> list[str]:
-        covering = self.links.editable_covering(segments)
-        measured = {path_key(link.segments): self.usage(link.segments) for link in covering}
+    def _check(
+        self, segments: tuple[str, ...], size: int, limits: Sequence[FolderLimit], *, reserve: bool
+    ) -> list[str]:
+        measured = {path_key(limit.segments): self.usage(limit.segments) for limit in limits}
         with self._lock:
-            for link in covering:
-                key = path_key(link.segments)
+            for limit in limits:
+                key = path_key(limit.segments)
                 hit = self._cache.get(key)
                 used = (hit[1] if hit is not None else measured[key]) + self._reserved.get(key, 0)
-                assert link.quota_bytes is not None
-                if used + size > link.quota_bytes:
-                    raise _full(link, used)
+                if used + size > limit.quota_bytes:
+                    raise _full(limit.quota_bytes, used)
             if reserve:
                 for key in measured:
                     self._reserved[key] = self._reserved.get(key, 0) + size
@@ -174,11 +206,10 @@ class FolderQuotas(Listener):
     # 刪除不用處理：東西從資料夾搬進垃圾桶，垃圾桶記的是原本的位置，用量不變。
 
 
-def _full(link: Link, used: int) -> FolderFull:
-    assert link.quota_bytes is not None
+def _full(quota_bytes: int, used: int) -> FolderFull:
     return FolderFull(
-        f"這個資料夾的空間已滿：上限 {rules.format_bytes(link.quota_bytes)}，已經用了 {rules.format_bytes(used)}"
+        f"這個資料夾的空間已滿：上限 {rules.format_bytes(quota_bytes)}，已經用了 {rules.format_bytes(used)}"
         "（刪掉的檔案在垃圾桶清掉之前也算在內）",
-        limit=link.quota_bytes,
+        limit=quota_bytes,
         used=used,
     )

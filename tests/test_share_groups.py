@@ -10,6 +10,8 @@ import sqlite3
 
 import pytest
 
+from arthur_drive_host.db import SCHEMA_VERSION
+
 from arthur_drive_host.api_web import create_web_app
 from arthur_drive_host.db import Database
 from test_api_admin import make_caller
@@ -158,7 +160,7 @@ def test_upgrade_merges_rows_of_the_same_item_and_role(tmp_path):
         assert "display_name" in columns
         counter = db.connection().execute("SELECT value FROM counters WHERE name = 'share_group_id'").fetchone()[0]
         assert counter == 3, "之後新開的組從下一個編號起算"
-        assert json.loads("7") == int(db.connection().execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0])
+        assert SCHEMA_VERSION == int(db.connection().execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0])
     finally:
         db.close()
 

@@ -366,7 +366,7 @@ class Service:
             storage.prepare()
             shares = Shares(self.db, root, self.events, clock=self.clock)
             links = Links(self.db, root, self.events, clock=self.clock)
-            folder_quotas = FolderQuotas(links, root, self.db)
+            folder_quotas = FolderQuotas(links, root, self.db, shares=shares)
             # 續傳的上傳要預留資料夾上限，所以在 folder_quotas 之後建。
             resumable = ResumableUploads(storage, clock=self.clock, folder_quotas=folder_quotas)
             resumable.load()

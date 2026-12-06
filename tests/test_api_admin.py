@@ -11,6 +11,8 @@ import os
 
 import pytest
 
+from arthur_drive_host.core import rules
+
 from arthur_drive_host import tailscale
 from arthur_drive_host.api_admin import ADMIN_REJECTIONS_PER_MINUTE, create_admin_app
 from arthur_drive_host.awake import ThreadPower
@@ -283,6 +285,22 @@ def test_restoring_without_shares_does_not_ask(admin, data_dir):
 
 
 # ---------------------------------------------------------------- 分享、人員、公開連結
+
+
+def test_share_group_quota_set_list_and_clear(admin, service, photos):
+    created = share(admin, role="editor").json["share"]
+    group = created["group_id"]
+    [listed] = admin("GET", "/admin/v1/shares").json["groups"]
+    assert listed["quota_bytes"] is None and listed["used_bytes"] is None, "預設不設上限"
+    limit = rules.LINK_QUOTA_MIN_BYTES
+    reply = admin("PUT", f"/admin/v1/share-groups/{group}/quota", json={"quota_bytes": limit})
+    assert reply.status_code == 200 and reply.json["quota_bytes"] == limit
+    [listed] = admin("GET", "/admin/v1/shares").json["groups"]
+    assert listed["quota_bytes"] == limit and listed["used_bytes"] == 1
+    assert admin("PUT", f"/admin/v1/share-groups/{group}/quota", json={"quota_bytes": 5}).status_code == 400, "太小"
+    assert admin("PUT", f"/admin/v1/share-groups/{group}/quota", json={}).status_code == 400
+    assert admin("PUT", "/admin/v1/share-groups/999/quota", json={"quota_bytes": None}).status_code == 404
+    assert admin("PUT", f"/admin/v1/share-groups/{group}/quota", json={"quota_bytes": None}).json["quota_bytes"] is None
 
 
 def test_shares(admin, service, photos):

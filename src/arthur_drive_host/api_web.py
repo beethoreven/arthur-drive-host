@@ -33,6 +33,7 @@ from arthur_drive_host.access import (
     OWNER_SPACE,
     OWNER_SPACE_NAME,
     READ,
+    SHARE_SPACE_PREFIX,
     WRITE,
     Grant,
     NoAccess,
@@ -60,6 +61,7 @@ from arthur_drive_host.storage import (
 )
 
 if TYPE_CHECKING:
+    from arthur_drive_host.folder_quota import FolderLimit
     from arthur_drive_host.service import Service
 
 log = logging.getLogger(__name__)
@@ -260,11 +262,37 @@ def create_web_app(
         )
         return entry
 
-    def folder_quota(principal: Principal) -> dict[str, int] | None:
-        link = principal.link
-        if link is None or not link.editable or link.quota_bytes is None or principal.is_owner:
+    def share_group_of(principal: Principal, space: str) -> int | None:
+        """被分享的人經由分享空間（s…）時，那一組的編號（用來找那一組的空間上限）。"""
+        if principal.kind != "user" or not principal.email or not space.startswith(SHARE_SPACE_PREFIX):
             return None
-        return {"limit": link.quota_bytes, "used": folder_quotas.usage(link.segments)}
+        share = service.shares.by_space(principal.email, space)
+        return share.group_id if share is not None else None
+
+    def upload_limits(principal: Principal, space: str, grant: Grant) -> list[FolderLimit]:
+        """這次上傳要守住的資料夾上限：權限來自連結時是連結的上限，經由有設上限的分享時是分享的上限。擁有者不受限。"""
+        if principal.is_owner or grant.role == rules.OWNER:
+            return []
+        return folder_quotas.limits_for(
+            grant.segments, via_link=grant.via_link, share_group=None if grant.via_link else share_group_of(principal, space)
+        )
+
+    def folder_quota(principal: Principal, space: str) -> dict[str, int] | None:
+        if principal.is_owner:
+            return None
+        link = principal.link
+        if link is not None:
+            if not link.editable or link.quota_bytes is None:
+                return None
+            return {"limit": link.quota_bytes, "used": folder_quotas.usage(link.segments)}
+        group = share_group_of(principal, space)
+        quota = service.shares.quota(group)
+        if quota is None:
+            return None
+        share = service.shares.by_space(principal.email or "", space)
+        if share is None or share.role != rules.EDITOR:
+            return None
+        return {"limit": quota, "used": folder_quotas.usage(share.segments)}
 
     # ------------------------------------------------------------ 不用登入
 
@@ -391,7 +419,7 @@ def create_web_app(
             "email": principal.email,
             "role": rules.EDITOR if effective == rules.OWNER else effective,
             "expires_at": link.expires_at,
-            "quota": folder_quota(principal),
+            "quota": folder_quota(principal, LINK_SPACE),
             "schedule": schedule(),
         }
 
@@ -416,7 +444,7 @@ def create_web_app(
         principal = require_principal()
         grant = authorize(principal, space, split_path(subpath), READ)
         listing = describe(grant, principal, space)
-        quota = folder_quota(principal)
+        quota = folder_quota(principal, space)
         if quota is not None:
             listing["quota"] = quota
         return listing
@@ -560,8 +588,7 @@ def create_web_app(
         grant = authorize(principal, space, split_path(_text(body, "path", allow_empty=True)), WRITE)
         check_size_limit(principal, size)
         check_type(principal, grant.segments)
-        if grant.via_link:
-            folder_quotas.check(grant.segments, size)
+        folder_quotas.check(grant.segments, size, upload_limits(principal, space, grant))
         storage.precheck(grant.segments, size, None, make_parents=True)
         return {"path": join_path(grant.relative), "exists": storage.resolve(grant.segments).is_file}
 
@@ -594,9 +621,10 @@ def create_web_app(
         digest = request.headers.get("X-Arthur-Sha256", "").strip().lower() or None
         if digest is not None and not SHA256_PATTERN.match(digest):
             raise BadRequest("X-Arthur-Sha256 要是 64 個十六進位字元")
-        # 只有權限來自連結的人受資料夾的上限限制。內容跟位置上的檔案完全一樣（帶了檢查碼）時存了也不會變動，不擋。
-        limited = grant.via_link and not (digest and storage.is_identical(grant.segments, size, digest))
-        reservation = folder_quotas.reservation(grant.segments, size) if limited else contextlib.nullcontext()
+        # 經由連結或有設上限的分享才受資料夾的上限限制。內容跟位置上的檔案完全一樣（帶了檢查碼）時存了也不會變動，不擋。
+        limits = upload_limits(principal, space, grant)
+        limited = bool(limits) and not (digest and storage.is_identical(grant.segments, size, digest))
+        reservation = folder_quotas.reservation(grant.segments, size, limits) if limited else contextlib.nullcontext()
         with reservation:
             result = receive_upload(
                 service,
@@ -659,7 +687,9 @@ def create_web_app(
             sha256=sha256,
             overwrite=overwrite,
             make_parents=True,
-            folder_limited=grant.via_link,  # 開的時候就預留資料夾上限，一直留到傳完
+            # 開的時候就預留資料夾上限，一直留到傳完（重新啟動時照這兩個值重新算要守哪些上限）。
+            folder_limited=grant.via_link,
+            share_group=None if grant.via_link else share_group_of(principal, space),
         )
         return resumable_headers(Response(json.dumps(pending.to_dict(), ensure_ascii=False), 201, mimetype="application/json"), pending)
 
