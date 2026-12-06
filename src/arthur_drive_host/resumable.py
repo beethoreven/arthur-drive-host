@@ -26,7 +26,7 @@ from collections.abc import Callable, Iterator
 from typing import BinaryIO
 
 from arthur_drive_host.core import rules
-from arthur_drive_host.storage import BadRequest, ChecksumMismatch, Conflict, Incomplete, NotFound, Storage, StorageError
+from arthur_drive_host.storage import BadRequest, Busy, ChecksumMismatch, Conflict, Incomplete, NotFound, Storage, StorageError
 from arthur_drive_host.timeutil import from_iso, to_iso, utcnow
 
 log = logging.getLogger(__name__)
@@ -296,7 +296,9 @@ class ResumableUploads:
     def _hold(self, pending: Pending) -> Iterator[None]:
         with self._guard:
             if pending.id in self._busy:
-                raise Conflict("這個上傳正在接收另一段內容，等它結束再送")
+                # 用戶端斷線重連時，服務這邊舊的連線可能還在等資料（最多到連線逾時）：
+                # 回 503 busy 讓用戶端稍後再試，不要當成被拒絕而放棄。
+                raise Busy("這個上傳還在接收上一段內容，稍後再試", retry_after=10)
             if pending.id not in self._pending:
                 raise NotFound("找不到這個上傳（可能已經傳完或取消了）")
             self._busy.add(pending.id)

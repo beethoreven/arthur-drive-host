@@ -87,6 +87,19 @@ def test_wrong_offset_says_where_to_resume(web, configured):
     assert no_type.status_code == 415
 
 
+def test_second_patch_while_one_is_receiving_is_busy_not_rejected(web, configured):
+    """用戶端斷線重連時，服務這邊舊的連線可能還在收：回 503 busy（用戶端會稍後再試），不是 409（會被當成拒絕）。"""
+    headers = login(web, OWNER)
+    data = b"abcdefghij"
+    upload_id = start(web, headers, "c.txt", data).json["id"]
+    configured.resumable._busy.add(upload_id)
+    busy = send(web, headers, upload_id, 0, data)
+    assert busy.status_code == 503 and busy.json["error"] == "busy"
+    assert busy.headers.get("Retry-After") == "10"
+    configured.resumable._busy.discard(upload_id)
+    assert send(web, headers, upload_id, 0, data).json["done"] is True
+
+
 def test_disconnect_keeps_what_arrived(configured, data_dir):  # noqa: F811
     """連線在中途斷掉：已經收到的寫進磁碟，下次從那裡接著送。"""
     storage = configured.storage
