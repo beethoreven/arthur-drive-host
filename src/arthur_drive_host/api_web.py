@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import logging
 import re
@@ -76,6 +77,7 @@ EXPOSED_HEADERS = "Retry-After, X-Arthur-Mtime, Upload-Offset, Upload-Length"
 RESUMABLE_CONTENT_TYPE = "application/offset+octet-stream"
 BATCH_ID = re.compile(r"^[0-9A-Za-z-]{8,64}$")
 BATCH_ROOT_MAX = 2000
+LOCAL_ADDRESSES = ("127.0.0.1", "::1")
 
 
 class Unauthorized(StorageError):
@@ -116,6 +118,7 @@ def create_web_app(
     service: Service,
     *,
     anonymous_per_minute: int = rules.ANONYMOUS_PER_MINUTE,
+    anonymous_per_ip: int = rules.ANONYMOUS_PER_IP_PER_MINUTE,
     link_per_minute: int = rules.LINK_PER_MINUTE,
     login_per_minute: int = rules.LOGIN_PER_MINUTE,
     login_per_account: int = rules.LOGIN_PER_ACCOUNT_PER_MINUTE,
@@ -128,6 +131,7 @@ def create_web_app(
     access = service.require_access()
     settings = service.settings
     anonymous = RateLimit(anonymous_per_minute)
+    anonymous_ips = KeyedRateLimit(anonymous_per_ip)
     link_limits: dict[int, RateLimit] = {}
     link_limits_lock = threading.Lock()
     logins = RateLimit(login_per_minute)
@@ -141,10 +145,23 @@ def create_web_app(
 
     # ------------------------------------------------------------ 每個請求的前後
 
+    def visitor_address() -> str:
+        """訪客的位址（照位址計數用，不拿來決定權限）。見 limits.py 開頭的說明。"""
+        remote = request.remote_addr or ""
+        if remote in LOCAL_ADDRESSES:
+            forwarded = [part.strip() for part in request.headers.get("X-Forwarded-For", "").split(",") if part.strip()]
+            if forwarded:
+                candidate = forwarded[-1]
+                try:
+                    return str(ipaddress.ip_address(candidate))
+                except ValueError:
+                    pass
+        return remote
+
     @app.before_request
     def report_forwarding() -> None:
         """服務每次啟動後的第一個公開請求：記下轉送進來時帶了哪些標頭（只記名稱與位址的數目，不記位址）。
-        Funnel 會不會把訪客的位址放進 X-Forwarded-For 還沒確認；確認了才能改成每個位址各自計數。"""
+        沒登入的上限照 X-Forwarded-For 最右邊的位址各算（見 limits.py）；這一行用來確認 Funnel 真的有帶。"""
         if forwarding_reported.is_set():
             return
         forwarding_reported.set()
@@ -155,7 +172,7 @@ def create_web_app(
                 found[name] = len([part for part in value.split(",") if part.strip()])
         tailscale = sorted(name for name in request.headers.keys() if name.lower().startswith("tailscale-"))
         log.info("公開入口的轉送標頭：%s；Tailscale 標頭：%s；連進來的位址是%s",
-                 found or "沒有", tailscale or "沒有", "本機" if request.remote_addr in ("127.0.0.1", "::1") else "其他")
+                 found or "沒有", tailscale or "沒有", "本機" if request.remote_addr in LOCAL_ADDRESSES else "其他")
 
     @app.before_request
     def gate():
@@ -226,6 +243,9 @@ def create_web_app(
             # 登入有自己的上限（每個帳號各算），ping 不碰磁碟與資料庫：都不算在沒登入的共用上限裡，
             # 不然任何人一直送沒有憑證的請求，就讓所有人都登入不了、網頁也以為服務不在線上。
             return None
+        ip_bucket = anonymous_ips.bucket(visitor_address())
+        if not ip_bucket.allow():
+            return error(429, "rate_limited", "請求太多，稍後再試", retry_after=ip_bucket.retry_after())
         if not anonymous.allow():
             return error(429, "rate_limited", "請求太多，稍後再試", retry_after=anonymous.retry_after())
         return None
