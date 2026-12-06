@@ -24,6 +24,7 @@ from arthur_drive_host.backup import Backups
 from arthur_drive_host.core.paths import DataRoot
 from arthur_drive_host.db import Database, Events
 from arthur_drive_host.explorer import ExplorerWatcher
+from arthur_drive_host.folder_backup import FolderBackup
 from arthur_drive_host.folder_quota import FolderQuotas
 from arthur_drive_host.home import Home
 from arthur_drive_host.recycle import DeletedItems, RecycleKeeper
@@ -31,7 +32,7 @@ from arthur_drive_host.resumable import ResumableUploads
 from arthur_drive_host.server import HttpServer, PortUnavailable
 from arthur_drive_host.sessions import Sessions
 from arthur_drive_host.settings import Settings
-from arthur_drive_host.storage import Conflict, Storage, StorageError
+from arthur_drive_host.storage import Conflict, Listener, Storage, StorageError
 from arthur_drive_host.timeutil import to_iso, utcnow
 
 log = logging.getLogger(__name__)
@@ -107,6 +108,25 @@ class Maintenance:
             return True
         thread.join(timeout)
         return not thread.is_alive()
+
+
+class BackupMarker(Listener):
+    """經過阿舍雲的上傳、搬移、刪除、救回之後，替雲端資料夾的備份標「有改動」。"""
+
+    def __init__(self, backup: FolderBackup) -> None:
+        self.backup = backup
+
+    def moved(self, old: tuple[str, ...], new: tuple[str, ...]) -> None:
+        self.backup.mark_dirty()
+
+    def deleted(self, segments: tuple[str, ...]) -> None:
+        self.backup.mark_dirty()
+
+    def restored(self, segments: tuple[str, ...]) -> None:
+        self.backup.mark_dirty()
+
+    def uploaded(self, segments: tuple[str, ...], size: int) -> None:
+        self.backup.mark_dirty()
 
 
 class PublicEntrance:
@@ -190,6 +210,7 @@ class Service:
         self.deleted: DeletedItems | None = None
         self.explorer: ExplorerWatcher | None = None
         self.keeper: RecycleKeeper | None = None
+        self.folder_backup: FolderBackup | None = None
         self.access: Access | None = None
         self.power: PowerBackend | None = None
         self.activity: Activity | None = None
@@ -226,6 +247,11 @@ class Service:
         if self.resumable is None:
             raise SetupRequired(self.setup_problem or "還沒設定雲端資料夾")
         return self.resumable
+
+    def require_folder_backup(self) -> FolderBackup:
+        if self.folder_backup is None:
+            raise SetupRequired(self.setup_problem or "還沒設定雲端資料夾")
+        return self.folder_backup
 
     def require_folder_quotas(self) -> FolderQuotas:
         if self.folder_quotas is None:
@@ -337,7 +363,13 @@ class Service:
             shares = Shares(self.db, root, self.events, clock=self.clock)
             links = Links(self.db, root, self.events, clock=self.clock)
             folder_quotas = FolderQuotas(links, root, self.db)
-            storage.listeners.extend([shares, links, folder_quotas])
+            activity = None  # 下面建好之後才有；備份每一輪開始時才用到
+            folder_backup = FolderBackup(
+                root.path, self.settings, self.events, home=self.home.path, database_backups=self.backups.folder,
+                backups_lock=self.backups.lock, transfer=lambda: activity.transfer(), clock=self.clock,
+                disk_free=self._disk_free,
+            )
+            storage.listeners.extend([shares, links, folder_quotas, BackupMarker(folder_backup)])
             power = self._power_override
             if power is None:
                 power = WindowsPower(manage_power=self._manage_power) if os.name == "nt" else ThreadPower()
@@ -347,7 +379,8 @@ class Service:
             self.deleted = DeletedItems(storage)
             self.access = Access(self.settings, shares, links, self.people)
             self.power = power
-            self.activity = Activity(on_change=power.signal, clock=self.clock)
+            self.activity = activity = Activity(on_change=power.signal, clock=self.clock)
+            self.folder_backup = folder_backup
             self.maintenance = Maintenance(storage, extra=[self.sessions.purge_expired, resumable.purge_expired])
             self.awake = AwakeManager(
                 self.settings, self.activity, power, clock=self.clock, on_window_start=self.maintenance.trigger
@@ -365,12 +398,13 @@ class Service:
             try:
                 self.maintenance.trigger()
                 self.awake.start()
+                self.folder_backup.start()
                 if self._watch_explorer:
                     self.keeper = RecycleKeeper(self.storage, bin_dirs=self._recycle_bin_dirs, clock=self.clock)
                     self.keeper.start()
                     self.explorer = ExplorerWatcher(
                         self.root, self.events, self.storage.own_writes, self.settings,
-                        on_change=self.folder_quotas.invalidate, on_deleted=self.keeper.submit, clock=self.clock,
+                        on_change=self._explorer_changed, on_deleted=self.keeper.submit, clock=self.clock,
                     )
                     try:
                         self.explorer.start()
@@ -398,6 +432,13 @@ class Service:
                 self._abandon_storage()
                 raise
 
+    def _explorer_changed(self) -> None:
+        """檔案總管改了雲端資料夾（或監看漏掉了一段）：資料夾上限重算、備份標「有改動」。"""
+        if self.folder_quotas is not None:
+            self.folder_quotas.invalidate()
+        if self.folder_backup is not None:
+            self.folder_backup.mark_dirty()
+
     def _abandon_storage(self) -> None:
         """開到一半失敗（例如埠號被占用）：收掉已經開始的部分，回到只有管理入口的狀態。"""
         for name in ("public_server", "private_server"):
@@ -411,6 +452,8 @@ class Service:
         if self.keeper is not None:
             self.keeper.stop()
             self.keeper = None
+        if self.folder_backup is not None:
+            self.folder_backup.stop()
         if self.awake is not None:
             self.awake.stop()
         if self.maintenance is not None:
@@ -421,7 +464,7 @@ class Service:
             self.resumable.close()
         self.private_port = self.public_port = None
         self.root = self.storage = self.shares = self.links = self.access = None
-        self.folder_quotas = self.deleted = self.resumable = None
+        self.folder_quotas = self.deleted = self.resumable = self.folder_backup = None
         self.power = self.activity = self.maintenance = self.awake = None
 
     def stop(self) -> None:
@@ -436,6 +479,8 @@ class Service:
         if self.keeper is not None:
             self.keeper.stop()
             self.keeper = None
+        if self.folder_backup is not None:
+            self.folder_backup.stop()
         if self.awake is not None:
             self.awake.stop()
         finished = self.maintenance.join(timeout=MAINTENANCE_STOP_WAIT) if self.maintenance is not None else True

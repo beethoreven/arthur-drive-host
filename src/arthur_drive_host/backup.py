@@ -67,6 +67,11 @@ class Backups:
 
     # ------------------------------------------------------------ 存
 
+    @property
+    def lock(self) -> threading.Lock:
+        """存備份時拿著的鎖。複製備份檔到別處（雲端資料夾的備份）時也拿著，不會複製到換到一半的檔案。"""
+        return self._lock
+
     def save(self, today: dt.date) -> None:
         """存 latest.db；今天還沒有每日備份的話也存一份。失敗只記紀錄，不影響原本的動作。"""
         try:

@@ -295,6 +295,19 @@ App 傳大檔時網路常會斷，所以網頁入口另外有一套可以接續�
 - 還原較新版留下的備份：先檢查備份的資料庫版本才寫入，不會寫進去之後才發現版本不合。
 - 還原：服務啟動時資料庫裡沒有雲端資料夾的位置、但有備份，管理入口的總覽會列出可以還原的備份（`restore_candidates`），阿舍雲管理在選資料夾的畫面上提供「從備份還原」（`POST /admin/v1/restore`）。只在資料庫裡沒有設定時提供，不會蓋掉正在用的設定；只接受列得出來的備份名稱，不接受路徑。
 
+### 雲端資料夾的備份：另一顆硬碟上的一份
+
+- 為什麼：雲端資料夾只在一顆硬碟上。硬碟壞掉、誤刪、被分享的人亂刪時，要有另一份。
+- 做法（`folder_backup.py`）：在阿舍雲管理的「備份」頁設定備份位置（例如另一顆硬碟上的資料夾）與週期（1 到 168 小時，預設 1 小時）。**預設關閉**，打開時一定要有備份位置；位置不存在就建立，但上一層一定要在（外接硬碟沒接上時不在別處亂建）。
+- 只複製改過的檔案：備份裡沒有、或大小、修改時間跟雲端資料夾的不一樣才複製，修改時間跟著複製過去，下一輪才比得出沒改過。修改時間容許 2 秒誤差（FAT／exFAT 的外接硬碟只記到 2 秒）。底層是自己用 Python 複製（先寫暫存檔、再換成正式的名字），跟 robocopy 的 `/XO` 同一個判斷。
+- 刻意的取捨（擁有者決定的）：**雲端資料夾裡刪掉的東西，備份裡留著不刪**，誤刪或被亂刪時救得回來，代價是備份會越來越大，要偶爾自己清；**檔案改過時直接覆蓋**，不留舊版本。雲端資料夾裡同一個名字從檔案換成資料夾（或反過來）時，備份裡舊的那個改名成「名稱 (備份時被取代 <時間>)」留著。
+- 什麼時候備份：監看（檔案總管的改動、監看漏掉的期間）與存放（經過阿舍雲的上傳、搬移、刪除、救回）一有改動就標「有改動」；每隔一個週期看一次，有改動才整個比對、複製一輪。沒有改動的那一輪不碰磁碟。服務剛啟動時不知道停著的期間改了什麼，一律當成有改動。不用 NTFS 的變更日誌（USN journal）是因為讀它要系統管理員權限，服務是用一般使用者的身分跑的。
+- 備份位置裡有兩個資料夾：`雲端資料夾\`（雲端資料夾的內容，服務自己用的 `.arthur-drive\` 不備份：垃圾桶裡的東西本來就是刪掉的，備份又不跟著刪）與 `資料庫備份\`（設定資料夾 `backups\` 裡的資料庫備份，救回檔案時分享與連結的設定也在）。
+- 一輪備份撐住電腦不睡（跟傳輸一樣，一段最多 2 小時）；不為了備份叫醒電腦。被其他程式鎖住、讀不到的檔案記進失敗清單（最多 50 個），下一輪再試；備份位置不見了或空間不夠，整輪停下來並寫明原因。一輪有複製或失敗時寫一筆活動紀錄（`folder_backup`），沒事的那一輪不寫。
+- 備份位置不能在雲端資料夾裡面、不能包含雲端資料夾、不能跟設定資料夾重疊；跟雲端資料夾在同一個磁碟代號上時，阿舍雲管理會提醒（硬碟壞掉時兩份一起不見）。
+- 前例：Windows 的「檔案歷程記錄」也是固定週期（預設每小時）只複製改過的檔案（[微軟說明](https://learn.microsoft.com/en-us/training/modules/employ-file-recovery-windows-client/3-explain-file-history)）；它保留舊版本，這裡照擁有者的決定不保留。
+- 管理入口：`GET /admin/v1/backup`（設定、狀態、進度、上一輪的結果）、`PUT /admin/v1/backup`（`enabled`、`folder`、`interval_hours`）、`POST /admin/v1/backup/run`（立即備份一輪）。
+
 ### 活動紀錄
 
 - 記下來的：上傳、刪除、建資料夾、改名、移動、救回、清除；下載與預覽（只記真的送出內容的；HEAD、304 不記，從中斷處續傳另記一筆）；網頁登入、連結被打開；被拒絕的請求；管理入口上的每一個變更（設定、程式、分享、連結、人員、清醒時段）。留 90 天，在阿舍雲管理的「紀錄」頁或 `arthur-drive-host events` 看。
@@ -390,6 +403,7 @@ arthur-drive-host/
 │   ├── winapi.py               用 ctypes 呼叫的 Windows API
 │   ├── db.py                   SQLite 與活動紀錄
 │   ├── backup.py               資料庫的備份與還原
+│   ├── folder_backup.py        雲端資料夾的備份（複製到另一個位置）
 │   ├── settings.py             設定的讀寫
 │   ├── home.py                 服務自己的資料放哪裡
 │   ├── logs.py                 服務紀錄
@@ -421,7 +435,7 @@ arthur-drive-host/
 - 用量掃描期間經過阿舍雲的寫入，掃完後加回去；掃描已經算到的那幾筆會多算一次，直到下一次掃描。
 - 資料庫被清空後在設定頁按了「開始」而不是「還原」，舊的 `latest.db` 會改名成 `kept-<時間>.db` 留著（不會被新的資料庫蓋掉），但設定好之後阿舍雲管理不再提供還原：要還原的話，先停掉服務，把那份備份複製成設定資料夾裡的 `arthur-drive.db`（先刪掉 `-wal`、`-shm`）。
 - 從 MSIX 封裝的 App（例如某些桌面 App 內建的終端機）執行管理指令或服務時，Windows 會把 `%LocalAppData%` 虛擬化：寫進設定資料夾的東西只有那個 App 看得到（在 `%LocalAppData%\Packages\<套件>\LocalCache\Local\ArthurDrive`），讀的時候那份副本會蓋過真正的檔案。要管理真正的設定請用一般的終端機或阿舍雲管理，或用 `--home` 指到 `%LocalAppData%` 以外的地方。
-- 雲端資料夾所在的硬碟沒有備援，重要的東西要另外有一份。
+- 雲端資料夾的備份：預設關閉，沒打開就只有一顆硬碟上的一份。備份不跟著刪，備份會越來越大，要自己清；改過的檔案直接覆蓋，改壞了救不回前一版。同一個磁碟只看磁碟代號，同一顆實體硬碟的兩個分割區不會提醒。正在被寫入的檔案可能複製到寫了一半的內容（複製完發現檔案又變了會標「有改動」，下一輪再複製一次）。服務停止時正在複製的大檔案，最多等 10 秒，沒複製完的暫存檔留在備份位置裡（名稱 `.arthur-backup-*.tmp`）。
 
 ---
 
@@ -905,6 +919,19 @@ Large uploads from the app often lose the connection, so the web entrance also o
 - Restoring a backup left by a newer version: the backup's database version is checked before anything is written, rather than discovered after it has already been written in.
 - Restoring: when the service starts with no cloud folder location in the database but with backups present, the admin overview lists the backups that can be restored (`restore_candidates`), and the manager offers 「從備份還原」 (restore from backup) on its folder-choosing screen (`POST /admin/v1/restore`). It is offered only while the database has no settings, so it never overwrites settings in use, and it accepts only listed backup names, never paths.
 
+### Cloud folder backup: a copy on another disk
+
+- Why: the cloud folder lives on a single disk. If the disk fails, or something is deleted by mistake or by someone it is shared with, there has to be another copy.
+- How (`folder_backup.py`): on the manager's Backup page, set a backup location (for example a folder on another disk) and an interval (1 to 168 hours, 1 hour by default). It is **off by default**, and turning it on requires a location; a missing location is created, but its parent must exist (so nothing is created somewhere else when an external disk is unplugged).
+- Only changed files are copied: a file is copied when the backup has no copy or its size or modification time differs from the cloud folder's. The modification time is copied along, so the next round can tell the file has not changed. Times within 2 seconds count as equal (FAT/exFAT external disks only record 2-second times). Copying is done in Python (write a temporary file, then rename it into place), using the same test as robocopy's `/XO`.
+- Deliberate trade-offs (the owner's decision): **things deleted from the cloud folder stay in the backup**, so mistaken or malicious deletions can be recovered, at the cost of a backup that keeps growing and needs an occasional manual clean-up; **a changed file overwrites the backup copy**, with no old versions kept. When a name in the cloud folder changes from a file to a folder (or the other way round), the old item in the backup is renamed to "name (備份時被取代 <time>)" and kept.
+- When a backup runs: the watcher (File Explorer changes, periods the watcher missed) and storage (uploads, moves, deletes and restores through arthur-drive) mark "changed" as soon as anything changes; once per interval the mark is checked, and only if something changed is the whole folder compared and copied. A round with no changes does not touch the disk. Right after the service starts it cannot know what changed while it was stopped, so it always counts as changed. The NTFS change journal (USN journal) is not used because reading it needs administrator rights, and the service runs as the ordinary user.
+- The backup location holds two folders: `雲端資料夾\` (the cloud folder's contents; the service's own `.arthur-drive\` is not backed up: what is in the trash was deleted already, and the backup keeps deleted things anyway) and `資料庫備份\` (the database backups from the home folder's `backups\`, so the share and link settings come back along with the files).
+- A round keeps the PC awake (like a transfer, at most 2 hours at a stretch); the PC is not woken up just to back up. Files locked by other programs or unreadable go on a failure list (at most 50) and are retried next round; a missing location or a full disk stops the round with the reason. A round that copied or failed writes one activity log entry (`folder_backup`); a round with nothing to do writes none.
+- The location cannot be inside the cloud folder, contain it, or overlap the home folder; when it is on the same drive letter as the cloud folder the manager warns (a failing disk takes both copies).
+- Prior art: Windows File History also copies only changed files on a fixed schedule (hourly by default) ([Microsoft's description](https://learn.microsoft.com/en-us/training/modules/employ-file-recovery-windows-client/3-explain-file-history)); it keeps old versions, which this backup deliberately does not.
+- Admin entrance: `GET /admin/v1/backup` (settings, status, progress, last round's result), `PUT /admin/v1/backup` (`enabled`, `folder`, `interval_hours`), `POST /admin/v1/backup/run` (back up one round now).
+
 ### Activity log
 
 - What gets recorded: uploads, deletes, new folders, renames, moves, restores, purges; downloads and previews (only those that actually send content: HEAD and 304 are not recorded, and resuming an interrupted download is a record of its own); web sign-ins and links being opened; rejected requests; and every change made on the admin entrance (settings, programs, shares, links, people, the awake schedule). Kept for 90 days; see them on the manager's 紀錄 (log) page or with `arthur-drive-host events`.
@@ -1000,6 +1027,7 @@ arthur-drive-host/
 │   ├── winapi.py               Windows APIs called through ctypes
 │   ├── db.py                   SQLite and the activity log
 │   ├── backup.py               database backups and restore
+│   ├── folder_backup.py        cloud folder backup (copies to another location)
 │   ├── settings.py             reading and writing settings
 │   ├── home.py                 where the service keeps its own data
 │   ├── logs.py                 service log
@@ -1031,7 +1059,7 @@ arthur-drive-host/
 - Writes through arthur-drive during a usage scan are added back after the scan; the few the scan already saw are counted twice until the next scan.
 - If, after the database was wiped, Start is pressed on the setup page instead of Restore, the old `latest.db` is renamed to `kept-<time>.db` and kept (the new database does not overwrite it), but once set up the manager no longer offers a restore: to restore, stop the service and copy that backup to `arthur-drive.db` in the settings folder (delete `-wal` and `-shm` first).
 - Running admin commands or the service from an MSIX-packaged app (such as a terminal built into some desktop apps) makes Windows virtualize `%LocalAppData%`: what it writes to the settings folder only that app can see (under `%LocalAppData%\Packages\<package>\LocalCache\Local\ArthurDrive`), and when reading, that copy hides the real files. Use an ordinary terminal or the manager to manage the real settings, or point `--home` outside `%LocalAppData%`.
-- The disk holding the cloud folder has no redundancy; keep a separate copy of anything important.
+- Cloud folder backup: off by default, and until it is turned on there is only the copy on one disk. The backup does not follow deletions, so it keeps growing and needs manual clean-up; changed files are overwritten, so a bad edit cannot be undone from the backup. "Same disk" only compares drive letters, so two partitions of one physical disk get no warning. A file being written can be copied half-written (if the file changed during the copy it is marked changed and copied again next round). When the service stops in the middle of a large file, it waits at most 10 seconds, and the unfinished temporary file (`.arthur-backup-*.tmp`) stays in the backup location.
 
 ## Part A. How it normally runs: leave it to the manager
 

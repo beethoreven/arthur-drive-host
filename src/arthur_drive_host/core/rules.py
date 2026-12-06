@@ -551,3 +551,56 @@ def format_bytes(count: int) -> str:
         if value < 1024 or unit == "TB":
             return f"{value:.1f} {unit}" if value < 100 else f"{value:.0f} {unit}"
     raise AssertionError("unreachable")
+
+
+# ---------------------------------------------------------------- 雲端資料夾的備份
+
+BACKUP_INTERVAL_HOURS: tuple[int, int, int] = (1, 168, 1)
+"""多久檢查一次有沒有改過的檔案要備份：(最小, 最大, 預設) 小時。沒有改動的那一輪什麼都不做。"""
+BACKUP_FILES_DIR = "雲端資料夾"
+"""備份位置裡放雲端資料夾內容的子資料夾。"""
+BACKUP_DATABASE_DIR = "資料庫備份"
+"""備份位置裡放資料庫備份（設定、分享、連結）的子資料夾。"""
+BACKUP_MTIME_TOLERANCE_NS = 2_000_000_000
+"""比對修改時間的容許誤差：FAT／exFAT 的外接硬碟只記到 2 秒。"""
+BACKUP_FAILED_KEEP = 50
+"""一輪備份最多記幾個複製失敗的檔案（總數另外記）。"""
+
+
+def validate_backup_interval(value: object) -> int:
+    low, high, _ = BACKUP_INTERVAL_HOURS
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"備份週期要是整數（小時）：{value!r}")
+    if not low <= value <= high:
+        raise ValueError(f"備份週期要在 {low} 到 {high} 小時之間：{value}")
+    return value
+
+
+def _inside(child: str, parent: str) -> bool:
+    child, parent = os.path.normcase(child.rstrip("\\/")), os.path.normcase(parent.rstrip("\\/"))
+    return child == parent or child.startswith(parent + os.sep)
+
+
+def check_backup_folder(value: object, *, data_root: str | None, home: str) -> str:
+    """備份位置：完整路徑，不能跟雲端資料夾或服務的設定資料夾重疊。回傳整理過的完整路徑。"""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("要設定備份位置")
+    folder = value.strip()
+    if not os.path.isabs(folder) or (os.name == "nt" and not (folder[1:3] == ":\\" or folder.startswith("\\\\"))):
+        raise ValueError(f"備份位置要寫完整的路徑，例如 F:\\ArthurDrive 備份：{folder}")
+    folder = os.path.normpath(folder)
+    if data_root and (_inside(folder, data_root) or _inside(data_root, folder)):
+        raise ValueError(f"備份位置不能在雲端資料夾裡面，也不能包含雲端資料夾：{folder}")
+    if _inside(folder, home) or _inside(home, folder):
+        raise ValueError(f"備份位置不能跟服務的設定資料夾重疊：{folder}")
+    return folder
+
+
+def same_drive(first: str, second: str) -> bool:
+    """兩個路徑在不在同一個磁碟代號（或同一個網路分享）上。"""
+    return os.path.normcase(os.path.splitdrive(first)[0]) == os.path.normcase(os.path.splitdrive(second)[0])
+
+
+def backup_unchanged(source_size: int, source_mtime_ns: int, target_size: int, target_mtime_ns: int) -> bool:
+    """備份裡的檔案跟雲端資料夾的一樣（大小相同、修改時間在容許誤差內）就不用再複製。"""
+    return source_size == target_size and abs(source_mtime_ns - target_mtime_ns) <= BACKUP_MTIME_TOLERANCE_NS

@@ -53,7 +53,7 @@ RESTART_SETTINGS = ("data_root", "private_port", "public_port")
 """改了要重新啟動服務才生效的設定。"""
 
 BACKUP_AFTER = ("/admin/v1/setup", "/admin/v1/restore", "/admin/v1/settings", "/admin/v1/apps", "/admin/v1/schedule",
-                "/admin/v1/shares", "/admin/v1/people", "/admin/v1/sessions", "/admin/v1/links")
+                "/admin/v1/backup", "/admin/v1/shares", "/admin/v1/people", "/admin/v1/sessions", "/admin/v1/links")
 """這些路徑的寫入成功之後存一份資料庫的備份。檔案操作、垃圾桶、用量不在裡面：檔案本身在雲端資料夾裡。"""
 
 
@@ -377,6 +377,37 @@ def create_admin_app(service: Service) -> Flask:
         service.events.record(ACTOR, "schedule", None, windows=[str(window) for window in parsed])
         notify_awake()
         return awake_report(settings, now=service.clock(), manager=service.awake)
+
+    # ------------------------------------------------------------ 雲端資料夾的備份
+
+    @app.get("/admin/v1/backup")
+    def get_backup():
+        return service.require_folder_backup().status()
+
+    @app.put("/admin/v1/backup")
+    def put_backup():
+        data = body()
+        unknown = set(data) - {"enabled", "folder", "interval_hours"}
+        if unknown:
+            raise BadRequest(f"不認得的欄位：{', '.join(sorted(unknown))}")
+        backup = service.require_folder_backup()
+        backup.configure(
+            enabled=data.get("enabled"), folder=data.get("folder"), interval_hours=data.get("interval_hours")
+        )
+        status = backup.status()
+        service.events.record(
+            ACTOR, "backup_settings", None, enabled=status["enabled"], folder=status["folder"],
+            interval_hours=status["interval_hours"],
+        )
+        return status
+
+    @app.post("/admin/v1/backup/run")
+    def run_backup():
+        backup = service.require_folder_backup()
+        if not backup.enabled:
+            raise BadRequest("備份還沒打開")
+        backup.request_run()
+        return backup.status(), 202
 
     @app.post("/admin/v1/awake")
     def post_awake():
