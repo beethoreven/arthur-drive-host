@@ -350,6 +350,16 @@ def create_web_app(
             service.sessions.revoke_token(token.strip())
         return {"ok": True}
 
+    @app.post("/web/v1/auth/logout-all")
+    def logout_all():
+        """登出這個帳號的所有裝置（手機掉了、在別人的電腦登入過）。這個請求用的憑證也一起作廢。"""
+        principal = require_principal()
+        if not principal.email:
+            raise BadRequest("公開連結沒有登入，不用登出")
+        revoked = service.sessions.revoke_all(principal.email)
+        service.events.record(principal.actor, "logout_all", None, sessions=revoked)
+        return {"ok": True, "revoked": revoked}
+
     # ------------------------------------------------------------ 身分與起點
 
     @app.get("/web/v1/me")

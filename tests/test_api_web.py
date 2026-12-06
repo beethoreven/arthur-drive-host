@@ -527,6 +527,19 @@ def test_disable_landing_during_login_leaves_no_session(web, configured, photos,
     assert configured.sessions.list(FRIEND) == []
 
 
+def test_logout_all_ends_every_session_of_that_account_only(web, configured, photos):
+    share(configured, "相片")
+    share(configured, "相片", email="other@gmail.com")
+    phone, laptop = login(web, FRIEND), login(web, FRIEND)
+    other = login(web, "other@gmail.com")
+    reply = web.post("/web/v1/auth/logout-all", headers=laptop)
+    assert reply.status_code == 200 and reply.json["revoked"] == 2
+    assert web.get("/web/v1/me", headers=phone).status_code == 401
+    assert web.get("/web/v1/me", headers=laptop).status_code == 401
+    assert web.get("/web/v1/me", headers=other).status_code == 200, "別人的登入不受影響"
+    assert web.post("/web/v1/auth/logout-all").status_code == 401
+
+
 def test_single_file_share(web, configured, photos):
     space = share(configured, "相片/a.jpg")
     headers = login(web, FRIEND)
