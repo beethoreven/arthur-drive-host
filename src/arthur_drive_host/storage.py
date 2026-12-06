@@ -578,7 +578,7 @@ class Storage:
     ) -> Upload:
         """開始一次上傳（還沒讀任何內容）。位置、空間不對的話在這裡就拒絕。
 
-        make_parents=False：上層資料夾要本來就在（被分享的人不能建資料夾）。
+        make_parents=False：上層資料夾要本來就在（給不該順便建資料夾的呼叫端用）。
         overwrite=False：位置上已經有檔案就拒絕（Exists），讓網頁先問過要不要覆蓋。
         """
         self._check_destination(segments, size, make_parents=make_parents, overwrite=overwrite)

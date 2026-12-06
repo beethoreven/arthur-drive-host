@@ -97,11 +97,14 @@ def test_editable_link_uploads_overwrites_and_deletes(web, configured, inbox):
     assert listing["role"] == "editor" and listing["quota"]["limit"] == 10 * MB
 
 
-def test_editable_link_still_cannot_organize_or_leave_its_folder(web, configured, inbox):
+def test_editable_link_organizes_but_cannot_leave_its_folder(web, configured, inbox):
     _, headers = editable(configured)
-    assert put(web, "nofolder/a.txt", b"x", headers).status_code == 404, "不能自己建資料夾"
-    assert web.post("/web/v1/spaces/link/folders", json={"path": "x"}, headers=headers).status_code == 401
-    assert web.post("/web/v1/spaces/link/rename", json={"path": "old.txt", "name": "y"}, headers=headers).status_code == 401
+    assert put(web, "nofolder/a.txt", b"x", headers).status_code == 201, "上傳資料夾會順便建子資料夾"
+    assert web.post("/web/v1/spaces/link/folders", json={"path": "x"}, headers=headers).status_code == 201
+    assert web.post("/web/v1/spaces/link/rename", json={"path": "nofolder", "name": "y"}, headers=headers).status_code == 200
+    assert web.post("/web/v1/spaces/link/move", json={"path": "y", "to": "x"}, headers=headers).status_code == 200
+    root = web.post("/web/v1/spaces/link/rename", json={"path": "/", "name": "z"}, headers=headers)
+    assert root.status_code in (400, 403), "連結的起點本身不能改名"
     assert web.delete("/web/v1/spaces/link/entries/", headers=headers).status_code in (403, 404, 405)
     assert put(web, "../escape.txt", b"x", headers).status_code == 400
     assert web.get("/web/v1/spaces/drive/entries", headers=headers).status_code == 403

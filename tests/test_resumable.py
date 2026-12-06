@@ -248,3 +248,25 @@ def test_app_platform_from_user_agent():
     assert rules.app_platform("ArthurDriveApp/1.0.0 (macOS 15.1)") == "macOS"
     assert rules.app_platform("Mozilla/5.0 ArthurDriveApp/1.0 (Android 15)") is None
     assert rules.app_platform(None) is None
+
+
+@pytest.mark.parametrize("who", ["owner", "editor"])
+def test_folder_upload_creates_missing_folders(web, configured, data_dir, who):
+    """App 上傳資料夾：每個檔案各開一個續傳，位置是「資料夾/子資料夾/檔名」，那些資料夾本來都不在。"""
+    (data_dir / "共用").mkdir()
+    if who == "owner":
+        headers, space, base = login(web, OWNER), "drive", data_dir / "共用"
+        prefix = "共用/"
+    else:
+        space = share(configured, "共用", FRIEND, "editor")
+        headers, base, prefix = login(web, FRIEND), data_dir / "共用", ""
+    files = {f"{prefix}旅行/a.txt": b"aaa", f"{prefix}旅行/b.txt": b"bbbb", f"{prefix}旅行/第二天/c.txt": b"cc"}
+    started = {path: start(web, headers, path, data, space=space) for path, data in files.items()}
+    for path, reply in started.items():
+        assert reply.status_code == 201, (path, reply.json)
+    for path, reply in started.items():
+        done = send(web, headers, reply.json["id"], 0, files[path])
+        assert done.status_code == 200 and done.json["done"] is True, (path, done.json)
+    assert (base / "旅行" / "a.txt").read_bytes() == b"aaa"
+    assert (base / "旅行" / "b.txt").read_bytes() == b"bbbb"
+    assert (base / "旅行" / "第二天" / "c.txt").read_bytes() == b"cc"

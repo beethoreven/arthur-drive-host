@@ -211,7 +211,7 @@ def test_rejections_written_to_the_log_are_capped(configured):
 def test_owner_browses_uploads_downloads_and_deletes(web, configured, photos, data_dir):
     headers = login(web, OWNER)
     root = web.get("/web/v1/spaces/drive/entries", headers=headers).json
-    assert root["name"] == "我的雲端硬碟" and root["role"] == "owner"
+    assert root["name"] == "阿舍雲端硬碟" and root["role"] == "owner"
     assert [entry["name"] for entry in root["entries"]] == ["相片"]
     inside = web.get("/web/v1/spaces/drive/entries/相片", headers=headers).json
     assert inside["entries"][0]["name"] == "a.jpg" and inside["entries"][0]["preview"] == "image"
@@ -324,22 +324,72 @@ def test_cannot_use_someone_elses_share(web, configured, photos):
     assert web.get("/web/v1/spaces/sabc/entries", headers=headers).status_code == 403
 
 
-def test_editor_uploads_overwrites_and_deletes_but_cannot_organize(web, configured, photos, data_dir):
+def test_editor_uploads_overwrites_and_deletes(web, configured, photos, data_dir):
     space = share(configured, "相片", role="editor")
     headers = login(web, FRIEND)
     assert web.put(f"/web/v1/spaces/{space}/content/new.txt", data=b"hi", headers=headers).status_code == 201
-    nested = web.put(f"/web/v1/spaces/{space}/content/sub/new.txt", data=b"hi", headers=headers)
-    assert nested.status_code == 404, "被分享的人不能建資料夾，上傳也不會順便建"
+    nested = web.put(f"/web/v1/spaces/{space}/content/sub/deeper/new.txt", data=b"hi", headers=headers)
+    assert nested.status_code == 201 and (data_dir / "相片" / "sub" / "deeper" / "new.txt").exists(), "上傳資料夾會順便建子資料夾"
     assert web.put(f"/web/v1/spaces/{space}/content/a.jpg", data=b"new", headers=headers).status_code == 409
     over = {**headers, "X-Arthur-Overwrite": "1"}
     assert web.put(f"/web/v1/spaces/{space}/content/a.jpg", data=b"new", headers=over).status_code == 200
     assert configured.storage.trash_list()[0]["original_path"] == "相片/a.jpg", "被蓋掉的舊檔進垃圾桶"
     assert web.delete(f"/web/v1/spaces/{space}/entries/new.txt", headers=headers).status_code == 200
-    assert web.post(f"/web/v1/spaces/{space}/folders", json={"path": "x"}, headers=headers).status_code == 403
-    assert web.post(f"/web/v1/spaces/{space}/rename", json={"path": "a.jpg", "name": "b.jpg"}, headers=headers).status_code == 403
     configured.settings.set_int("others_file_limit_mb", 1)
     big = web.put(f"/web/v1/spaces/{space}/content/big.bin", data=b"x" * (rules.MB + 1), headers=headers)
     assert big.status_code == 413 and not (data_dir / "相片" / "big.bin").exists()
+
+
+def test_editor_organizes_inside_the_share(web, configured, photos, data_dir):
+    space = share(configured, "相片", role="editor")
+    headers = login(web, FRIEND)
+
+    def post(action, body):
+        return web.post(f"/web/v1/spaces/{space}/{action}", json=body, headers=headers)
+
+    assert post("folders", {"path": "x"}).status_code == 201 and (data_dir / "相片" / "x").is_dir()
+    assert post("rename", {"path": "a.jpg", "name": "b.jpg"}).json == {"path": "b.jpg"}
+    assert post("move", {"path": "b.jpg", "to": "x"}).json == {"path": "x/b.jpg"}
+    assert (data_dir / "相片" / "x" / "b.jpg").exists()
+    assert post("move", {"path": "x/b.jpg", "to": ""}).status_code == 200, "可以搬回分享的起點"
+
+
+def test_editor_cannot_touch_the_start_of_the_share_or_sneak_in_blocked_types(web, configured, photos, data_dir):
+    space = share(configured, "相片", role="editor")
+    headers = login(web, FRIEND)
+
+    def post(action, body):
+        return web.post(f"/web/v1/spaces/{space}/{action}", json=body, headers=headers)
+
+    for reply in (
+        post("rename", {"path": "", "name": "別的"}),
+        post("move", {"path": "", "to": ""}),
+        web.delete(f"/web/v1/spaces/{space}/entries/", headers=headers),
+    ):
+        assert reply.status_code in (400, 403, 404, 405)
+    renamed = web.post(f"/web/v1/spaces/{space}/rename", json={"path": "/", "name": "別的"}, headers=headers)
+    assert renamed.status_code in (400, 403)
+    assert (data_dir / "相片").is_dir()
+    blocked = post("rename", {"path": "a.jpg", "name": "a.exe"})
+    assert blocked.status_code == 415 and (data_dir / "相片" / "a.jpg").exists(), "不能靠改名變成只有擁有者能放的檔案"
+    assert post("folders", {"path": "desktop.ini"}).status_code in (201, 415)
+
+
+def test_editor_on_a_single_file_share_cannot_rename_or_move_it(web, configured, photos, data_dir):
+    space = share(configured, "相片/a.jpg", role="editor")
+    headers = login(web, FRIEND)
+    renamed = web.post(f"/web/v1/spaces/{space}/rename", json={"path": "/", "name": "b.jpg"}, headers=headers)
+    assert renamed.status_code in (400, 403)
+    assert (data_dir / "相片" / "a.jpg").exists()
+
+
+def test_viewer_cannot_organize(web, configured, photos, data_dir):
+    space = share(configured, "相片")
+    headers = login(web, FRIEND)
+    assert web.post(f"/web/v1/spaces/{space}/folders", json={"path": "x"}, headers=headers).status_code == 403
+    assert web.post(f"/web/v1/spaces/{space}/rename", json={"path": "a.jpg", "name": "b.jpg"}, headers=headers).status_code == 403
+    assert web.post(f"/web/v1/spaces/{space}/move", json={"path": "a.jpg", "to": ""}, headers=headers).status_code == 403
+    assert not (data_dir / "相片" / "x").exists() and (data_dir / "相片" / "a.jpg").exists()
 
 
 def test_upload_check_answers_every_refusal_before_any_bytes_are_sent(web, configured, photos, data_dir):
@@ -352,7 +402,7 @@ def test_upload_check_answers_every_refusal_before_any_bytes_are_sent(web, confi
     fresh = check("new.txt")
     assert fresh.status_code == 200 and fresh.json == {"path": "new.txt", "exists": False}
     assert check("a.jpg").json["exists"] is True, "同名的檔案不算拒絕：網頁先問要不要覆蓋"
-    assert check("sub/new.txt").status_code == 404, "被分享的人不能建資料夾"
+    assert check("sub/new.txt").status_code == 200, "可以編輯的人上傳資料夾會順便建子資料夾"
     configured.settings.set_int("others_file_limit_mb", 1)
     assert check("big.bin", size=rules.MB + 1).status_code == 413
     configured.settings.quota_gb = 100
@@ -419,7 +469,7 @@ def test_public_link_reads_but_never_writes(web, configured, photos):
 
     assert web.put("/web/v1/spaces/link/content/x.txt", data=b"x", headers=headers).status_code == 403
     assert web.delete("/web/v1/spaces/link/entries/a.jpg", headers=headers).status_code == 403
-    assert web.post("/web/v1/spaces/link/folders", json={"path": "x"}, headers=headers).status_code == 401
+    assert web.post("/web/v1/spaces/link/folders", json={"path": "x"}, headers=headers).status_code == 403, "只能檢視的連結不能建資料夾"
     assert web.get("/web/v1/me", headers=headers).status_code == 401
     assert web.get("/web/v1/spaces/drive/entries", headers=headers).status_code == 403
     assert web.get("/web/v1/auth/status", headers=headers).json == {"logged_in": False}

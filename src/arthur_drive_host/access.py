@@ -35,9 +35,10 @@ from arthur_drive_host.storage import BadRequest, Forbidden, Listener, NotFound
 from arthur_drive_host.timeutil import from_iso, to_iso, utcnow
 
 READ, WRITE, DELETE, MANAGE = "read", "write", "delete", "manage"
-"""動作：讀（清單、預覽、下載）、寫（上傳新檔、覆蓋）、刪除、整理（建資料夾、改名、移動，只有擁有者）。"""
+"""動作：讀（清單、預覽、下載）、寫（上傳新檔、覆蓋）、刪除、整理（建資料夾、改名、移動；可以編輯的人就能做，起點本身不能動）。"""
 
 OWNER_SPACE = "drive"
+OWNER_SPACE_NAME = "阿舍雲端硬碟"  # 擁有者那個起點的名稱（大家用的都是擁有者的雲端，不叫「我的」）
 LINK_SPACE = "link"
 SHARE_SPACE_PREFIX = "s"
 
@@ -49,6 +50,12 @@ class NoAccess(Forbidden):
     """登入了，但沒有被授權（或分享已收回）。訊息刻意不透露那個位置存不存在。"""
 
     code = "no_access"
+
+
+class ShareRoot(Forbidden):
+    """分享或連結的起點本身不能刪除、改名或搬走（只能動它底下的東西）。"""
+
+    code = "share_root"
 
 
 def item_id(target: Resolved) -> str:
@@ -807,7 +814,7 @@ class Access:
     def spaces(self, principal: Principal) -> list[dict[str, object]]:
         """這個人看得到的起點：擁有者是整個雲端硬碟；被分享的人是每一筆分享（只給名稱，不給上層路徑）。"""
         if principal.kind == "owner":
-            return [{"id": OWNER_SPACE, "name": "我的雲端硬碟", "kind": "dir", "role": rules.OWNER}]
+            return [{"id": OWNER_SPACE, "name": OWNER_SPACE_NAME, "kind": "dir", "role": rules.OWNER}]
         if principal.kind != "user" or principal.email is None or self.people.disabled(principal.email):
             return []
         shares = self.shares.active_for(principal.email)
@@ -841,11 +848,13 @@ class Access:
                 shared = self._user_role(self.shares.active_for(principal.email), segments)
                 if shared is not None and rules.ROLE_RANK[shared] > rules.ROLE_RANK[role or rules.VIEWER]:
                     role, via_link = shared, False
-        needed = {READ: rules.VIEWER, WRITE: rules.EDITOR, DELETE: rules.EDITOR, MANAGE: rules.OWNER}[action]
+        # 可以編輯的人在分享的範圍裡什麼檔案操作都能做（上傳、新增資料夾、改名、搬移、刪除）；
+        # 分享與連結的管理、垃圾桶只有擁有者能做，那些不經過這裡（在阿舍雲管理）。
+        needed = {READ: rules.VIEWER, WRITE: rules.EDITOR, DELETE: rules.EDITOR, MANAGE: rules.EDITOR}[action]
         if not rules.role_allows(role, needed):
             raise NoAccess("沒有權限" if action == READ else f"你的權限是「{rules.ROLE_NAMES.get(role or '', '無')}」，不能這樣做")
         if action == DELETE and not relative:
-            raise Forbidden("不能刪除分享或連結的起點本身")
+            raise ShareRoot("不能刪除分享或連結的起點本身")
         if action == WRITE and kind == "dir" and not relative:
             raise BadRequest("要指定檔案的位置")
         return Grant(segments=segments, base=base, role=role or rules.VIEWER, kind=kind, via_link=via_link)

@@ -191,8 +191,10 @@ def test_user_spaces_and_roles(svc):
     assert grant.role == "editor", "同一個位置有好幾筆分享時取最高的"
     with pytest.raises(NoAccess):
         svc.access.authorize(friend(svc), f"s{folder.id}", ("x.txt",), WRITE)
+    managed = svc.access.authorize(friend(svc), f"s{inner.id}", ("a.jpg",), MANAGE)
+    assert managed.role == "editor", "可以編輯的人也能新增資料夾、改名、搬移"
     with pytest.raises(NoAccess):
-        svc.access.authorize(friend(svc), f"s{inner.id}", ("a.jpg",), MANAGE)
+        svc.access.authorize(friend(svc), f"s{folder.id}", ("x",), MANAGE)
 
 
 def test_the_start_of_a_share_cannot_be_deleted_or_written_as_a_file(svc):

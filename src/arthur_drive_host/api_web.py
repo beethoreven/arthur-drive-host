@@ -31,11 +31,13 @@ from arthur_drive_host.access import (
     LINK_SPACE,
     MANAGE,
     OWNER_SPACE,
+    OWNER_SPACE_NAME,
     READ,
     WRITE,
     Grant,
     NoAccess,
     Principal,
+    ShareRoot,
 )
 from arthur_drive_host.api_common import error, install_common, read_json, send_file
 from arthur_drive_host.api_program import receive_upload
@@ -233,7 +235,7 @@ def create_web_app(
 
     def space_name(principal: Principal, space: str) -> str:
         if space == OWNER_SPACE:
-            return "我的雲端硬碟"
+            return OWNER_SPACE_NAME
         if principal.link is not None:
             return principal.link.name
         for item in access.spaces(principal):
@@ -506,7 +508,7 @@ def create_web_app(
         check_type(principal, grant.segments)
         if grant.via_link:
             folder_quotas.check(grant.segments, size)
-        storage.precheck(grant.segments, size, None, make_parents=principal.kind == "owner")
+        storage.precheck(grant.segments, size, None, make_parents=True)
         return {"path": join_path(grant.relative), "exists": storage.resolve(grant.segments).is_file}
 
     @app.put("/web/v1/spaces/<space>/content", defaults={"subpath": ""})
@@ -532,7 +534,7 @@ def create_web_app(
                 size,
                 digest,
                 principal.actor,
-                make_parents=principal.kind == "owner",
+                make_parents=True,
                 overwrite=request.headers.get("X-Arthur-Overwrite") == "1",
             )
         status = 201 if result["state"] == "created" else 200
@@ -587,7 +589,7 @@ def create_web_app(
             size=size,
             sha256=sha256,
             overwrite=overwrite,
-            make_parents=principal.kind == "owner",
+            make_parents=True,
         )
         return resumable_headers(Response(json.dumps(pending.to_dict(), ensure_ascii=False), 201, mimetype="application/json"), pending)
 
@@ -644,28 +646,40 @@ def create_web_app(
 
     @app.post("/web/v1/spaces/<space>/folders")
     def mkdir(space: str):
-        principal = require_principal(sessions_only=True)
+        principal = require_principal()
         body = read_json()
         grant = authorize(principal, space, split_path(_text(body, "path")), MANAGE)
+        check_type(principal, grant.segments)
         result = storage.mkdir(grant.segments, principal.actor)
         return {"path": join_path(grant.relative), "created": result["created"]}, 201 if result["created"] else 200
 
+    def relative_to_space(grant: Grant, path: object) -> str:
+        """storage 回的是雲端硬碟裡的完整位置；回給呼叫的人時要換成那個空間裡的位置（不透露分享的上層路徑）。"""
+        segments = split_path(str(path))
+        return join_path(segments[len(grant.base) :])
+
     @app.post("/web/v1/spaces/<space>/rename")
     def rename(space: str):
-        principal = require_principal(sessions_only=True)
+        principal = require_principal()
         body = read_json()
         grant = authorize(principal, space, split_path(_text(body, "path")), MANAGE)
-        result = storage.rename(grant.segments, _text(body, "name"), principal.actor)
-        return {"path": result["path"]}
+        if not grant.relative:
+            raise ShareRoot("不能改名分享或連結的起點本身")
+        name = _text(body, "name")
+        check_type(principal, (name,))  # 不能靠改名把檔案改成只有擁有者能放的種類
+        result = storage.rename(grant.segments, name, principal.actor)
+        return {"path": relative_to_space(grant, result["path"])}
 
     @app.post("/web/v1/spaces/<space>/move")
     def move(space: str):
-        principal = require_principal(sessions_only=True)
+        principal = require_principal()
         body = read_json()
         grant = authorize(principal, space, split_path(_text(body, "path")), MANAGE)
+        if not grant.relative:
+            raise ShareRoot("不能搬走分享或連結的起點本身")
         destination = authorize(principal, space, split_path(_text(body, "to", allow_empty=True)), MANAGE)
         result = storage.move(grant.segments, destination.segments, principal.actor)
-        return {"path": result["path"]}
+        return {"path": relative_to_space(grant, result["path"])}
 
     return app
 
