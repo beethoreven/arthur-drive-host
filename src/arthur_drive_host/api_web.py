@@ -37,7 +37,6 @@ from arthur_drive_host.access import (
     Grant,
     NoAccess,
     Principal,
-    ShareRoot,
 )
 from arthur_drive_host.api_common import error, install_common, read_json, send_file
 from arthur_drive_host.api_program import receive_upload
@@ -52,6 +51,7 @@ from arthur_drive_host.storage import (
     SHA256_PATTERN,
     BadRequest,
     BlockedType,
+    Busy,
     Conflict,
     Forbidden,
     NotFound,
@@ -406,13 +406,21 @@ def create_web_app(
             listing["quota"] = quota
         return listing
 
+    stats_slots = threading.BoundedSemaphore(2)
+
     @app.get("/web/v1/spaces/<space>/stats", defaults={"subpath": ""})
     @app.get("/web/v1/spaces/<space>/stats/<path:subpath>")
     def stats(space: str, subpath: str):
         """資料夾資訊：總大小、所有層的資料夾數與檔案數。大的資料夾要掃一陣子，所以不放在清單裡。"""
         principal = require_principal()
         grant = authorize(principal, space, split_path(subpath), READ)
-        result = storage.stats(storage.resolve(grant.segments))
+        # 大資料夾要掃到一分鐘，同時只讓兩個在跑，免得一直按把磁碟拖慢；排不到就請對方稍後再試。
+        if not stats_slots.acquire(timeout=10):
+            raise Busy("正在計算別的資料夾，請稍後再試")
+        try:
+            result = storage.stats(storage.resolve(grant.segments))
+        finally:
+            stats_slots.release()
         return {"path": join_path(grant.relative), **result}
 
     @app.get("/web/v1/spaces/<space>/search", defaults={"subpath": ""})
@@ -687,8 +695,7 @@ def create_web_app(
         principal = require_principal()
         body = read_json()
         grant = authorize(principal, space, split_path(_text(body, "path")), MANAGE)
-        if not grant.relative:
-            raise ShareRoot("不能改名分享或連結的起點本身")
+        access.guard_share_root(principal, grant.segments, "不能改名分享或連結的起點本身")
         name = _text(body, "name")
         check_type(principal, (name,))  # 不能靠改名把檔案改成只有擁有者能放的種類
         result = storage.rename(grant.segments, name, principal.actor)
@@ -699,8 +706,7 @@ def create_web_app(
         principal = require_principal()
         body = read_json()
         grant = authorize(principal, space, split_path(_text(body, "path")), MANAGE)
-        if not grant.relative:
-            raise ShareRoot("不能搬走分享或連結的起點本身")
+        access.guard_share_root(principal, grant.segments, "不能搬走分享或連結的起點本身")
         destination = authorize(principal, space, split_path(_text(body, "to", allow_empty=True)), MANAGE)
         result = storage.move(grant.segments, destination.segments, principal.actor)
         return {"path": relative_to_space(grant, result["path"])}

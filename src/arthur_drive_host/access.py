@@ -853,11 +853,28 @@ class Access:
         needed = {READ: rules.VIEWER, WRITE: rules.EDITOR, DELETE: rules.EDITOR, MANAGE: rules.EDITOR}[action]
         if not rules.role_allows(role, needed):
             raise NoAccess("沒有權限" if action == READ else f"你的權限是「{rules.ROLE_NAMES.get(role or '', '無')}」，不能這樣做")
-        if action == DELETE and not relative:
-            raise ShareRoot("不能刪除分享或連結的起點本身")
+        if action == DELETE:
+            self.guard_share_root(principal, segments, "不能刪除分享或連結的起點本身")
         if action == WRITE and kind == "dir" and not relative:
             raise BadRequest("要指定檔案的位置")
         return Grant(segments=segments, base=base, role=role or rules.VIEWER, kind=kind, via_link=via_link)
+
+    def guard_share_root(self, principal: Principal, segments: Sequence[str], message: str) -> None:
+        """刪除、改名、搬走前檢查：目標不能是這個人拿到的任何一筆分享或連結的起點。
+
+        分享互相重疊時（例如同時被分享「家」與底下的「照片」），從「家」進去能編輯，
+        但「照片」是另一筆分享的起點，動了它那筆分享就斷了，所以只有擁有者能動。
+        """
+        segments = tuple(segments)
+        if principal.kind == "owner" or (principal.kind == "link" and principal.owner):
+            return
+        roots: list[tuple[str, ...]] = []
+        if principal.kind == "link" and principal.link is not None:
+            roots.append(tuple(principal.link.segments))
+        if principal.email and not self.people.disabled(principal.email):
+            roots.extend(tuple(share.segments) for share in self.shares.active_for(principal.email))
+        if segments in roots:
+            raise ShareRoot(message)
 
     def _space(self, principal: Principal, space: str) -> tuple[tuple[str, ...], str, str | None]:
         if principal.kind == "owner":

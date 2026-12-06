@@ -527,19 +527,24 @@ class Storage:
         entries.sort(key=lambda item: (item["type"] != "dir", str(item["name"]).casefold()))
         return entries
 
-    def stats(self, target: Resolved) -> dict[str, int]:
+    def stats(self, target: Resolved, *, budget_s: float = 60.0) -> dict[str, object]:
         """資料夾（或檔案）的總大小、所有層的資料夾數（不含自己）與檔案數。
 
         跟 list_dir 用同一套規則，數字才會跟畫面上點進去看到的對得上：略過捷徑（連結）、
         阿舍雲定址不到的名稱、根目錄的內部資料夾，只算一般檔案。
+        掃超過 budget_s 秒就停，truncated 為真，數字是「至少」（畫面上要寫「至少…」）。
         """
         if not target.exists:
             raise NotFound(f"找不到：{target.display or '/'}")
         if not target.is_dir:
-            return {"size": target.size, "folders": 0, "files": 1}
+            return {"size": target.size, "folders": 0, "files": 1, "truncated": False}
         size = folders = files = 0
         stack = [(target.path, bool(target.segments))]
+        deadline = time.monotonic() + budget_s
         while stack:
+            if time.monotonic() > deadline:
+                log.info("資料夾資訊超過 %.0f 秒，先回目前的數字：%s", budget_s, target.display or "/")
+                return {"size": size, "folders": folders, "files": files, "truncated": True}
             current, nested = stack.pop()
             try:
                 iterator = os.scandir(current)
@@ -565,7 +570,7 @@ class Storage:
                     elif stat.S_ISREG(st.st_mode):
                         size += st.st_size
                         files += 1
-        return {"size": size, "folders": folders, "files": files}
+        return {"size": size, "folders": folders, "files": files, "truncated": False}
 
     def search(self, target: Resolved, query: str, *, limit: int = 200, budget_s: float = 10.0) -> dict[str, object]:
         """在 target 底下（所有層）找名稱含有 query 的資料夾與檔案。

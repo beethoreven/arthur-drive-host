@@ -432,6 +432,35 @@ def test_highest_role_wins_when_shares_overlap(web, configured, photos):
     assert web.put(f"/web/v1/spaces/{space}/content/other.txt", data=b"x", headers=headers).status_code == 403
 
 
+def test_overlapping_share_root_cannot_be_deleted_renamed_or_moved(web, configured, photos):
+    """同時被分享「相片」（可編輯）與底下的「相片/2026」：從「相片」進去也不能動「2026」，那是另一筆分享的起點。"""
+    (photos / "2026").mkdir()
+    (photos / "2026" / "b.jpg").write_bytes(b"b")
+    space = share(configured, "相片", role="editor")
+    share(configured, "相片/2026", role="viewer")
+    headers = login(web, FRIEND)
+    deleted = web.delete(f"/web/v1/spaces/{space}/entries/2026", headers=headers)
+    assert deleted.status_code == 403 and deleted.json["error"] == "share_root"
+    renamed = web.post(f"/web/v1/spaces/{space}/rename", json={"path": "2026", "name": "別的"}, headers=headers)
+    assert renamed.status_code == 403 and renamed.json["error"] == "share_root"
+    (photos / "放這裡").mkdir()
+    moved = web.post(f"/web/v1/spaces/{space}/move", json={"path": "2026", "to": "放這裡"}, headers=headers)
+    assert moved.status_code == 403 and moved.json["error"] == "share_root"
+    assert (photos / "2026" / "b.jpg").exists()
+    assert web.delete(f"/web/v1/spaces/{space}/entries/2026/b.jpg", headers=headers).status_code == 200, "起點底下的照常能刪"
+    owner = login(web, OWNER)
+    assert web.post("/web/v1/spaces/drive/rename", json={"path": "相片/2026", "name": "2027"}, headers=owner).status_code == 200
+
+
+def test_folder_stats_stop_after_the_time_budget(configured, photos):
+    (photos / "a" / "b").mkdir(parents=True)
+    storage = configured.storage
+    done = storage.stats(storage.resolve(("相片",)))
+    assert done["truncated"] is False and done["folders"] == 2
+    cut = storage.stats(storage.resolve(("相片",)), budget_s=-1)
+    assert cut["truncated"] is True and cut["files"] <= done["files"]
+
+
 def test_single_file_share(web, configured, photos):
     space = share(configured, "相片/a.jpg")
     headers = login(web, FRIEND)
@@ -551,11 +580,11 @@ def test_folder_stats_count_every_level_like_the_listing(web, configured, photos
     headers = login(web, OWNER)
     reply = web.get("/web/v1/spaces/drive/stats/相片", headers=headers)
     assert reply.status_code == 200
-    assert reply.json == {"path": "相片", "size": 15, "folders": 3, "files": 2}, "所有層，不含資料夾自己"
+    assert reply.json == {"path": "相片", "size": 15, "folders": 3, "files": 2, "truncated": False}, "所有層，不含資料夾自己"
     whole = web.get("/web/v1/spaces/drive/stats", headers=headers).json
     assert whole["path"] == "" and whole["files"] == 2, "根目錄的內部資料夾不算"
     file = web.get("/web/v1/spaces/drive/stats/相片/a.jpg", headers=headers).json
-    assert file == {"path": "相片/a.jpg", "size": 10, "folders": 0, "files": 1}
+    assert file == {"path": "相片/a.jpg", "size": 10, "folders": 0, "files": 1, "truncated": False}
     assert web.get("/web/v1/spaces/drive/stats/沒有", headers=headers).status_code == 404
 
 
@@ -564,7 +593,7 @@ def test_viewer_can_see_folder_stats_of_the_share_only(web, configured, photos, 
     space = share(configured, "相片")
     headers = login(web, FRIEND)
     reply = web.get(f"/web/v1/spaces/{space}/stats", headers=headers)
-    assert reply.json == {"path": "", "size": 10, "folders": 0, "files": 1}, "只給相對路徑"
+    assert reply.json == {"path": "", "size": 10, "folders": 0, "files": 1, "truncated": False}, "只給相對路徑"
     assert web.get("/web/v1/spaces/drive/stats/私人", headers=headers).status_code == 403
     assert web.get("/web/v1/spaces/drive/stats", headers={}).status_code == 401
 
