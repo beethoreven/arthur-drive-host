@@ -50,7 +50,8 @@ def format_local(value: dt.datetime | None) -> str:
 
 class Activity:
     """正在進行的傳輸。有傳輸時撐住不睡，傳完再撐 rules.TRANSFER_LINGER；
-    一段連續的傳輸最多撐 rules.TRANSFER_HOLD_MAX（規則見 rules.py 裡這兩個值的說明）。"""
+    一段連續的傳輸最多撐 rules.TRANSFER_HOLD_MAX（規則見 rules.py 裡這兩個值的說明）。
+    雲端資料夾的備份另外算：有進度就撐，卡住超過 rules.BACKUP_STALL 才放手。"""
 
     def __init__(self, on_change: Callable[[], None] = lambda: None, *, clock=utcnow) -> None:
         self._on_change = on_change
@@ -60,6 +61,9 @@ class Activity:
         # 這一段連續傳輸的開始；最後一個傳輸結束的時間（還有傳輸在進行時是 None）。
         self._since: dt.datetime | None = None
         self._last_end: dt.datetime | None = None
+        # 雲端資料夾的備份：進行中的輪數、最後一次有進度的時間（見 rules.BACKUP_STALL）。
+        self._backups = 0
+        self._backup_progress: dt.datetime | None = None
 
     @contextlib.contextmanager
     def transfer(self) -> Iterator[None]:
@@ -68,6 +72,28 @@ class Activity:
             yield
         finally:
             self.end()
+
+    @contextlib.contextmanager
+    def backup(self) -> Iterator[None]:
+        """雲端資料夾備份的一輪：有進度（progress）就一直撐，不受 TRANSFER_HOLD_MAX 限制。"""
+        with self._lock:
+            self._backups += 1
+            self._backup_progress = self._clock()
+        self._on_change()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._backups -= 1
+                if self._backups == 0:
+                    self._backup_progress = None
+            self._on_change()
+
+    def progress(self) -> None:
+        """備份檢查或複製了一個檔案。只記時間；清醒管理到期重新判斷時會看到撐的時間往後延了。"""
+        with self._lock:
+            if self._backups:
+                self._backup_progress = self._clock()
 
     def begin(self) -> None:
         with self._lock:
@@ -99,14 +125,19 @@ class Activity:
             return self._count
 
     def hold_until(self) -> dt.datetime | None:
-        """因為傳輸要撐到什麼時候；不必撐（沒有傳輸、緩衝已過、或已經撐到上限）是 None。"""
+        """因為傳輸或備份要撐到什麼時候；不必撐（沒有傳輸、緩衝已過、已經撐到上限，備份也沒在跑或卡住了）是 None。"""
         with self._lock:
-            if self._since is None:
-                return None
-            until = self._since + rules.TRANSFER_HOLD_MAX
-            if self._count == 0 and self._last_end is not None:
-                until = min(until, self._last_end + rules.TRANSFER_LINGER)
-            return until if self._clock() < until else None
+            now = self._clock()
+            candidates: list[dt.datetime] = []
+            if self._since is not None:
+                until = self._since + rules.TRANSFER_HOLD_MAX
+                if self._count == 0 and self._last_end is not None:
+                    until = min(until, self._last_end + rules.TRANSFER_LINGER)
+                candidates.append(until)
+            if self._backups and self._backup_progress is not None:
+                candidates.append(self._backup_progress + rules.BACKUP_STALL)
+            until = max(candidates, default=None)
+            return until if until is not None and now < until else None
 
 
 # ---------------------------------------------------------------- 跟作業系統打交道的部分

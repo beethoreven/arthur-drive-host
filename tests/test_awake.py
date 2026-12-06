@@ -158,6 +158,28 @@ def test_steady_stream_of_transfers_is_capped_too(manager, activity, power, cloc
     assert power.held, "空檔超過緩衝之後的傳輸算新的一段，重新開始算"
 
 
+def test_backup_with_progress_is_not_capped(manager, activity, power, clock):
+    clock.now = local(3)
+    with activity.backup():
+        manager.evaluate()
+        assert power.held
+        started = clock()
+        while clock() < started + rules.TRANSFER_HOLD_MAX + dt.timedelta(hours=1):
+            clock.advance(minutes=5)
+            activity.progress()
+        manager.evaluate()
+        assert power.held, "備份一直有進度，超過 2 小時也照樣撐住"
+        clock.advance(seconds=rules.BACKUP_STALL.total_seconds() + 1)
+        manager.evaluate()
+        assert not power.held, "卡住超過 BACKUP_STALL 沒有進度就放手"
+    assert activity.hold_until() is None, "備份結束後不再因為它撐住"
+
+
+def test_progress_outside_a_backup_does_nothing(activity, clock):
+    activity.progress()
+    assert activity.hold_until() is None
+
+
 def test_activity_notifies_only_on_edges(clock):
     changes = []
     activity = Activity(lambda: changes.append(activity.active), clock=clock)

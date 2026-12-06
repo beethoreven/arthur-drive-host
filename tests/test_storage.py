@@ -700,6 +700,19 @@ def test_listeners_hear_about_moves_deletes_and_restores(storage):
     ]
 
 
+def test_listeners_hear_about_new_folders_only(storage):
+    calls = []
+
+    class Recording(Listener):
+        def created(self, segments):
+            calls.append(segments)
+
+    storage.listeners.append(Recording())
+    storage.mkdir(("新資料夾",), "test")
+    storage.mkdir(("新資料夾",), "test")
+    assert calls == [("新資料夾",)], "建了新的才通知；本來就有的不算"
+
+
 def test_a_failing_listener_does_not_undo_the_change(storage, data_dir, caplog):
     class Broken(Listener):
         def deleted(self, segments):

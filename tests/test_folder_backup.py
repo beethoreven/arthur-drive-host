@@ -407,3 +407,33 @@ def test_changes_through_the_service_mark_the_backup(service, data_dir):
     backup._dirty = False
     service._explorer_changed()
     assert backup.status()["dirty"] is True, "檔案總管的改動也標"
+
+
+def test_settings_are_saved_together(backup, target, settings, monkeypatch):
+    """三個設定在同一個交易裡：寫到一半失敗，全部退回，不會只存到備份位置。"""
+    real_set = settings.set
+
+    def failing_set(key, value):
+        if key == fb.ENABLED:
+            raise OSError("磁碟滿了")
+        real_set(key, value)
+
+    monkeypatch.setattr(settings, "set", failing_set)
+    with pytest.raises(OSError):
+        backup.configure(enabled=True, folder=str(target), interval_hours=rules.BACKUP_INTERVAL_HOURS[0])
+    monkeypatch.undo()
+    assert backup.folder is None and not backup.enabled
+    assert settings.get(fb.INTERVAL) is None
+
+
+def test_round_reports_progress_for_every_file(data_dir, settings, events, home_dir, clock, disk, target):
+    ticks = []
+    backup = FolderBackup(
+        str(data_dir), settings, events, home=str(home_dir), database_backups=str(home_dir / "backups"),
+        clock=clock, disk_free=disk, progress=lambda: ticks.append(1),
+    )
+    write(data_dir / "a.txt", b"a")
+    write(data_dir / "sub" / "b.txt", b"b")
+    enable(backup, target)
+    backup.run_round()
+    assert len(ticks) >= 3, "每個項目（和複製的每一塊）都算有進度，保持清醒才知道備份還在動"

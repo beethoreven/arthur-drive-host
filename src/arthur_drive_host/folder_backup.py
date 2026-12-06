@@ -76,6 +76,7 @@ class FolderBackup:
         database_backups: str,
         backups_lock: threading.Lock | None = None,
         transfer: Callable[[], object] | None = None,
+        progress: Callable[[], None] | None = None,
         clock: Callable[[], dt.datetime] = utcnow,
         disk_free: Callable[[str], int] | None = None,
     ) -> None:
@@ -86,6 +87,8 @@ class FolderBackup:
         self.database_backups = database_backups
         self._backups_lock = backups_lock or threading.Lock()
         self._transfer = transfer
+        self._on_progress = progress or (lambda: None)
+        """每檢查一個檔案呼叫一次：讓保持清醒知道備份還在動（見 rules.BACKUP_STALL）。"""
         self._clock = clock
         self._disk_free = disk_free or (lambda path: shutil.disk_usage(path).free)
         self._lock = threading.Lock()
@@ -132,14 +135,16 @@ class FolderBackup:
             prepare_folder(new_folder)
         changed_target = new_folder != self.folder or (new_enabled and not self.settings.get(ENABLED, False))
         cancel = not new_enabled or new_folder != self.folder
-        self.settings.set(FOLDER, new_folder)
-        self.settings.set(ENABLED, new_enabled)
+        # 三個設定在同一個交易裡寫：中途失敗（磁碟滿、資料庫被鎖）不會只存到一部分。
+        with self.settings.db.transaction():
+            self.settings.set(FOLDER, new_folder)
+            self.settings.set(ENABLED, new_enabled)
+            if interval_hours is not None:
+                self.settings.set(INTERVAL, interval_hours)
         if cancel:
             # 先寫設定再喊停：一輪開始時是先清掉停止的旗子才讀位置，
             # 所以不管兩邊怎麼交錯，讀到舊位置的那一輪一定會看到這次的停止。
             self._cancel.set()
-        if interval_hours is not None:
-            self.settings.set(INTERVAL, interval_hours)
         if changed_target and new_enabled:
             self.request_run()
         else:
@@ -290,6 +295,7 @@ class FolderBackup:
             return
         for entry in entries:
             self._check_running()
+            self._on_progress()
             if top and entry.name.casefold() == INTERNAL_DIR_NAME:
                 continue
             try:
@@ -340,6 +346,7 @@ class FolderBackup:
                     if not block:
                         break
                     writer.write(block)
+                    self._on_progress()  # 一個大檔案可能複製很久：每一塊都算有進度
             os.utime(extended(temporary), ns=(st.st_atime_ns, st.st_mtime_ns))
             os.replace(extended(temporary), extended(target))
         except Stopped:

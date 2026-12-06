@@ -111,7 +111,7 @@ class Maintenance:
 
 
 class BackupMarker(Listener):
-    """經過阿舍雲的上傳、搬移、刪除、救回之後，替雲端資料夾的備份標「有改動」。"""
+    """經過阿舍雲的上傳、建資料夾、搬移、刪除、救回之後，替雲端資料夾的備份標「有改動」。"""
 
     def __init__(self, backup: FolderBackup) -> None:
         self.backup = backup
@@ -127,6 +127,9 @@ class BackupMarker(Listener):
 
     def uploaded(self, segments: tuple[str, ...], size: int) -> None:
         self.backup.mark_dirty()
+
+    def created(self, segments: tuple[str, ...]) -> None:
+        self.backup.mark_dirty()  # 空資料夾也要備份，不要等別的東西有變動
 
 
 class PublicEntrance:
@@ -373,7 +376,8 @@ class Service:
             activity = None  # 下面建好之後才有；備份每一輪開始時才用到
             folder_backup = FolderBackup(
                 root.path, self.settings, self.events, home=self.home.path, database_backups=self.backups.folder,
-                backups_lock=self.backups.lock, transfer=lambda: activity.transfer(), clock=self.clock,
+                backups_lock=self.backups.lock, transfer=lambda: activity.backup(), progress=lambda: activity.progress(),
+                clock=self.clock,
                 disk_free=self._disk_free,
             )
             storage.listeners.extend([shares, links, folder_quotas, BackupMarker(folder_backup)])

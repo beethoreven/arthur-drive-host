@@ -181,6 +181,10 @@ class Listener:
         """經過阿舍雲的上傳存好了（內容跟原本一樣、沒有變動的不算）。"""
         return None
 
+    def created(self, segments: tuple[str, ...]) -> None:
+        """經過阿舍雲建了一個新資料夾（本來就有的不算）。"""
+        return None
+
     def trash_purged(self) -> None:
         """垃圾桶裡的項目被永久刪掉（清掉一項、清空、過期）。"""
         return None
@@ -797,6 +801,7 @@ class Storage:
                 raise Conflict("這個位置已經有同名的檔案")
             self._ensure_dirs(segments)
         self.events.record(actor, "mkdir", target.display)
+        self._notify("created", segments)
         return {"path": target.display, "created": True}
 
     def rename(self, segments: Sequence[str], new_name: str, actor: str) -> dict[str, object]:

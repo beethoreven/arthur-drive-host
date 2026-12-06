@@ -63,6 +63,11 @@ SETTING_NAMES = {
 TRANSFER_LINGER = dt.timedelta(seconds=60)
 TRANSFER_HOLD_MAX = dt.timedelta(hours=2)
 
+# 雲端資料夾的備份不受 TRANSFER_HOLD_MAX 限制：第一次備份到慢的外接硬碟常常超過 2 小時。
+# 改成看進度：備份每檢查或複製一個檔案就算有進度，有進度就一直撐；
+# 超過 BACKUP_STALL 都沒有進度（硬碟卡住、某個檔案讀不動）才放手，電腦不會因為卡住的備份睡不著。
+BACKUP_STALL = dt.timedelta(minutes=10)
+
 # hello 裡告訴用戶端接下來幾天的時段（換算成 UTC，用戶端不需要時區資料）。
 HELLO_SCHEDULE_DAYS = 14
 
