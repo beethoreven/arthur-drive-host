@@ -98,12 +98,15 @@ def _max_age(headers: dict[str, str]) -> int:
 
 
 class GoogleVerifier:
-    """驗證 Google 的 ID token。呼叫方式：verifier(credential, client_id) → GoogleIdentity。"""
+    """驗證 Google 的 ID token。呼叫方式：verifier(credential, client_id) → GoogleIdentity。
+
+    client_id 可以是一個 ID 或一份清單（網頁加上 App 的用戶端 ID）：憑證的對象是其中任何一個就接受。
+    """
 
     def __init__(self, request: transport.Request | None = None) -> None:
         self._request = request or UrllibRequest()
 
-    def __call__(self, credential: str, client_id: str) -> GoogleIdentity:
+    def __call__(self, credential: str, client_id: str | list[str]) -> GoogleIdentity:
         try:
             claims = id_token.verify_oauth2_token(
                 credential, self._request, audience=client_id, clock_skew_in_seconds=CLOCK_SKEW_SECONDS

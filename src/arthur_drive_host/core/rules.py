@@ -81,6 +81,10 @@ SESSION_MAX_AGE = dt.timedelta(days=180)
 SESSION_TOUCH_INTERVAL = dt.timedelta(hours=1)
 """「最後使用時間」最多每小時寫一次資料庫（過期是以 90 天計，一小時的誤差無關緊要）。"""
 TICKET_TTL = dt.timedelta(seconds=60)
+RESUMABLE_IDLE = dt.timedelta(days=7)
+"""續傳的上傳多久沒有送任何東西就清掉（收到一半的內容與預留的空間）。"""
+RESUMABLE_PER_OWNER = 50
+"""同一個人（同一個帳號、同一條連結）同時可以有幾個還沒傳完的上傳。"""
 """下載用的一次性票，發出後多久內有效。"""
 LINK_PUBLIC, LINK_SIGNED_IN = "public", "signed_in"
 LINK_ACCESSES = (LINK_PUBLIC, LINK_SIGNED_IN)
@@ -200,6 +204,45 @@ def validate_origin(value: object) -> str:
     if parts.path.strip("/") or parts.query or parts.fragment:
         raise ValueError(f"網頁的來源只寫到網域（與埠號），後面不要接路徑：{value!r}")
     return origin_of(str(value).strip())
+
+
+APP_USER_AGENT = re.compile(r"^ArthurDriveApp/[0-9A-Za-z.+-]{1,40} \((Android|Windows|macOS|iOS)[ ;)]")
+"""阿舍雲端硬碟 App 送的 User-Agent：ArthurDriveApp/<版本> (<系統> <系統版本>)。"""
+
+
+def app_platform(user_agent: str | None) -> str | None:
+    """從 User-Agent 認出阿舍雲端硬碟 App 與它的系統（Android、Windows、macOS、iOS）；不是 App 回 None。
+
+    User-Agent 是用戶端自己說的，只拿來在活動紀錄分類（網頁或 App），不拿來決定任何權限。
+    """
+    match = APP_USER_AGENT.match(user_agent or "")
+    return match.group(1) if match else None
+
+
+GOOGLE_CLIENT_ID_SUFFIX = ".apps.googleusercontent.com"
+MAX_APP_CLIENT_IDS = 10
+
+
+def validate_client_id(value: object) -> str:
+    """Google 的 OAuth 用戶端 ID（…apps.googleusercontent.com）。"""
+    text = str(value).strip() if isinstance(value, str) else ""
+    if not text.endswith(GOOGLE_CLIENT_ID_SUFFIX) or len(text) <= len(GOOGLE_CLIENT_ID_SUFFIX) or len(text) > 200:
+        raise ValueError(f"Google 用戶端 ID 的結尾應該是 {GOOGLE_CLIENT_ID_SUFFIX}：{value!r}")
+    return text
+
+
+def validate_client_ids(values: object) -> list[str]:
+    """App 用的 Google 用戶端 ID 清單：去掉重複，最多 MAX_APP_CLIENT_IDS 個。"""
+    if not isinstance(values, (list, tuple)):
+        raise ValueError("App 用的 Google 用戶端 ID 要是清單")
+    result: list[str] = []
+    for value in values:
+        text = validate_client_id(value)
+        if text not in result:
+            result.append(text)
+    if len(result) > MAX_APP_CLIENT_IDS:
+        raise ValueError(f"App 用的 Google 用戶端 ID 最多 {MAX_APP_CLIENT_IDS} 個")
+    return result
 
 
 def validate_web_url(value: object) -> str:

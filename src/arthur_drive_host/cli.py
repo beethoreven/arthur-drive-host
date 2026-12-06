@@ -471,6 +471,7 @@ SETTING_HELP = {
     "google_client_id": "Google 用戶端 ID（…apps.googleusercontent.com）",
     "web_url": "網頁的網址（例如 https://<帳號>.github.io/arthur-drive-web/）",
     "web_origins": "另外允許的網頁來源，用逗號分開（例如本機測試的 http://localhost:8000）",
+    "app_client_ids": "App（阿舍雲端硬碟）用的 Google 用戶端 ID，用逗號分開（Windows、Mac 版的桌面用戶端）",
     "public_enabled": "公開入口的總開關：on 或 off",
 }
 
@@ -484,7 +485,7 @@ def cmd_settings(ctx: Context, args: argparse.Namespace) -> None:
             if raw.lower() not in ("on", "off", "true", "false"):
                 raise CliError("public_enabled 要是 on 或 off")
             value = raw.lower() in ("on", "true")
-        elif name == "web_origins":
+        elif name in ("web_origins", "app_client_ids"):
             value = [item.strip() for item in raw.split(",") if item.strip()]
         elif name in rules.SETTING_LIMITS:
             value = raw

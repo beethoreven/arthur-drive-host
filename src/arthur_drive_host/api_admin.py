@@ -40,7 +40,15 @@ ACTOR = "admin"
 ADMIN_REJECTIONS_PER_MINUTE = 10
 
 INT_SETTINGS = tuple(rules.SETTING_LIMITS)
-TEXT_SETTINGS = ("data_root", "owner_email", "google_client_id", "web_url", "web_origins", "public_enabled")
+TEXT_SETTINGS = (
+    "data_root",
+    "owner_email",
+    "google_client_id",
+    "app_client_ids",
+    "web_url",
+    "web_origins",
+    "public_enabled",
+)
 RESTART_SETTINGS = ("data_root", "private_port", "public_port")
 """改了要重新啟動服務才生效的設定。"""
 
@@ -200,6 +208,7 @@ def create_admin_app(service: Service) -> Flask:
             data_root=settings.data_root,
             owner_email=settings.owner_email,
             google_client_id=settings.google_client_id,
+            app_client_ids=settings.app_client_ids,
             web_url=settings.web_url,
             web_origins=settings.web_origins,
             public_enabled=settings.public_enabled,
@@ -235,9 +244,15 @@ def create_admin_app(service: Service) -> Flask:
             staged["owner_email"] = rules.validate_email(value) if value else None
         if "google_client_id" in data:
             value = text("google_client_id")
-            if value and not value.endswith(".apps.googleusercontent.com"):
-                raise BadRequest("Google 用戶端 ID 的結尾應該是 .apps.googleusercontent.com")
-            staged["google_client_id"] = value
+            try:
+                staged["google_client_id"] = rules.validate_client_id(value) if value else None
+            except ValueError as exc:
+                raise BadRequest(str(exc)) from None
+        if "app_client_ids" in data:
+            try:
+                staged["app_client_ids"] = rules.validate_client_ids(data["app_client_ids"])
+            except ValueError as exc:
+                raise BadRequest(str(exc)) from None
         if "web_url" in data:
             value = text("web_url")
             staged["web_url"] = rules.validate_web_url(value) if value else None

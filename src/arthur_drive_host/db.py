@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import datetime as dt
 import hashlib
 import json
@@ -315,6 +316,10 @@ def next_counter(conn: sqlite3.Connection, name: str) -> int:
     return int(conn.execute("SELECT value FROM counters WHERE name = ?", (name,)).fetchone()[0])
 
 
+EVENT_CONTEXT: contextvars.ContextVar[dict[str, object] | None] = contextvars.ContextVar("event_context", default=None)
+"""這個請求寫的每一筆活動紀錄都要多帶的細節。網頁入口用它標出從 App 來的請求（via=app、app_os）。"""
+
+
 class Events:
     """活動紀錄：誰在什麼時候對哪個位置做了什麼。阿舍雲管理的「紀錄」頁讀這裡。"""
 
@@ -323,6 +328,9 @@ class Events:
         self._clock = clock
 
     def record(self, actor: str, action: str, path: str | None = None, **detail: object) -> None:
+        context = EVENT_CONTEXT.get()
+        if context:
+            detail = {**context, **detail}
         self.db.connection().execute(
             "INSERT INTO events(at, actor, action, path, detail) VALUES(?, ?, ?, ?, ?)",
             (
@@ -348,13 +356,16 @@ class Events:
     ) -> list[dict[str, object]]:
         """由新到舊。before_id 用來往前翻頁；actor、action 完全相符；text 比對位置與細節。
 
-        actor 給 link:<編號> 時，也包括登入後經由這條連結的人（link:<編號>:<信箱>）。
+        actor 給 link:<編號> 時，也包括登入後經由這條連結的人（link:<編號>:<信箱>）；
+        給 outside 時是經過公開入口的全部（網頁、App、連結：web: 與 link: 開頭的）。
         """
         clauses, params = [], []
         if before_id is not None:
             clauses.append("id < ?")
             params.append(before_id)
-        if actor and actor.startswith("link:") and actor.count(":") == 1:
+        if actor == "outside":
+            clauses.append("(substr(actor, 1, 4) = 'web:' OR substr(actor, 1, 5) = 'link:')")
+        elif actor and actor.startswith("link:") and actor.count(":") == 1:
             clauses.append("(actor = ? OR substr(actor, 1, ?) = ?)")
             params.extend([actor, len(actor) + 1, actor + ":"])
         elif actor:

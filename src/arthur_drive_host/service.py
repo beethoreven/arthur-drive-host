@@ -27,6 +27,7 @@ from arthur_drive_host.explorer import ExplorerWatcher
 from arthur_drive_host.folder_quota import FolderQuotas
 from arthur_drive_host.home import Home
 from arthur_drive_host.recycle import DeletedItems, RecycleKeeper
+from arthur_drive_host.resumable import ResumableUploads
 from arthur_drive_host.server import HttpServer, PortUnavailable
 from arthur_drive_host.sessions import Sessions
 from arthur_drive_host.settings import Settings
@@ -185,6 +186,7 @@ class Service:
         self.shares: Shares | None = None
         self.links: Links | None = None
         self.folder_quotas: FolderQuotas | None = None
+        self.resumable: ResumableUploads | None = None
         self.deleted: DeletedItems | None = None
         self.explorer: ExplorerWatcher | None = None
         self.keeper: RecycleKeeper | None = None
@@ -219,6 +221,11 @@ class Service:
         if self.deleted is None:
             raise SetupRequired(self.setup_problem or "還沒設定雲端資料夾")
         return self.deleted
+
+    def require_resumable(self) -> ResumableUploads:
+        if self.resumable is None:
+            raise SetupRequired(self.setup_problem or "還沒設定雲端資料夾")
+        return self.resumable
 
     def require_folder_quotas(self) -> FolderQuotas:
         if self.folder_quotas is None:
@@ -325,6 +332,8 @@ class Service:
             root = DataRoot(data_root)
             storage = Storage(root, self.db, self.settings, self.events, disk_free=self._disk_free, clock=self.clock)
             storage.prepare()
+            resumable = ResumableUploads(storage, clock=self.clock)
+            resumable.load()
             shares = Shares(self.db, root, self.events, clock=self.clock)
             links = Links(self.db, root, self.events, clock=self.clock)
             folder_quotas = FolderQuotas(links, root, self.db)
@@ -334,11 +343,12 @@ class Service:
                 power = WindowsPower(manage_power=self._manage_power) if os.name == "nt" else ThreadPower()
             self.root, self.storage, self.shares, self.links = root, storage, shares, links
             self.folder_quotas = folder_quotas
+            self.resumable = resumable
             self.deleted = DeletedItems(storage)
             self.access = Access(self.settings, shares, links, self.people)
             self.power = power
             self.activity = Activity(on_change=power.signal, clock=self.clock)
-            self.maintenance = Maintenance(storage, extra=[self.sessions.purge_expired])
+            self.maintenance = Maintenance(storage, extra=[self.sessions.purge_expired, resumable.purge_expired])
             self.awake = AwakeManager(
                 self.settings, self.activity, power, clock=self.clock, on_window_start=self.maintenance.trigger
             )
@@ -407,9 +417,11 @@ class Service:
             self.maintenance.join(timeout=MAINTENANCE_STOP_WAIT)
         if self.power is not None:
             self.power.close()
+        if self.resumable is not None:
+            self.resumable.close()
         self.private_port = self.public_port = None
         self.root = self.storage = self.shares = self.links = self.access = None
-        self.folder_quotas = self.deleted = None
+        self.folder_quotas = self.deleted = self.resumable = None
         self.power = self.activity = self.maintenance = self.awake = None
 
     def stop(self) -> None:

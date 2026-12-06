@@ -172,9 +172,25 @@ class Settings:
     @google_client_id.setter
     def google_client_id(self, value: str | None) -> None:
         text = (value or "").strip()
-        if text and not text.endswith(".apps.googleusercontent.com"):
-            raise ValueError("Google 用戶端 ID 的結尾應該是 .apps.googleusercontent.com")
-        self.set("google_client_id", text or None)
+        self.set("google_client_id", rules.validate_client_id(text) if text else None)
+
+    @property
+    def app_client_ids(self) -> list[str]:
+        """App（阿舍雲端硬碟）用的 Google 用戶端 ID。登入時，Google 憑證的對象可以是網頁的 ID 或這裡的任何一個。
+
+        Android 版用網頁的 ID 當伺服器用戶端 ID，憑證的對象就是網頁的 ID，不用加在這裡；
+        Windows 與 Mac 版用「桌面應用程式」類型的用戶端，它的 ID 要加在這裡。
+        """
+        return list(self.get("app_client_ids", []))
+
+    @app_client_ids.setter
+    def app_client_ids(self, values: list[str]) -> None:
+        self.set("app_client_ids", rules.validate_client_ids(values))
+
+    def login_audiences(self) -> list[str]:
+        """登入時接受的 Google 憑證對象：網頁的 ID 在最前面，再來是 App 的。"""
+        audiences = [self.google_client_id] if self.google_client_id else []
+        return audiences + [value for value in self.app_client_ids if value not in audiences]
 
     @property
     def web_url(self) -> str | None:

@@ -175,6 +175,7 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 
 - Google 的 ID token 大約一小時就過期，拿它當每個請求的通行證，使用者會在工作中途被登出。所以它只在 `POST /web/v1/auth/login` 驗一次（google-auth 驗簽章、發行者、對象是你的 Google 用戶端 ID、到期時間，而且電子郵件要是驗證過的），之後改用服務發的登入憑證（[Google：驗證 ID token](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)）。
 - 登入憑證是不透明的隨機字串，資料庫只存 SHA-256；閒置 90 天才過期，每用一次重新起算；不論用得多勤，發出 180 天一定過期（被偷走的憑證不能靠偶爾用一次永遠有效；網頁遇到 401 會請人重新登入並重送原本的請求）。「最後使用時間」最多每小時寫一次資料庫；過期的在維護工作裡清掉。登出時刪掉；阿舍雲管理可以撤銷某個人的全部登入、或單一裝置。
+- 阿舍雲端硬碟 App 也走同一個登入。Android 版用網頁的用戶端 ID 當伺服器用戶端，拿到的憑證對象就是網頁的 ID；Windows／Mac 版用另一個「桌面應用程式」類型的用戶端，對象是它的 ID。所以服務接受「網頁的用戶端 ID」加上設定 `app_client_ids`（阿舍雲管理設定頁的「App 用的 Google 用戶端 ID」，最多 10 個）裡的任何一個；`ping` 照舊只回網頁的 ID。
 - 不是擁有者、也沒有任何分享的帳號登入，回 403 `no_access`，不發憑證；整個人被停用的也一樣。
 - 身分與權限照電子郵件，但第一次登入時另外記下 Google 帳號的身分編號（`sub`），之後要對得上才放行：同一個地址可能換了人（Google 帳號刪除後被別人重建、公司網域換手），新的持有人不能繼承分享或擁有者的身分。真的是同一個人換了帳號時，擁有者在阿舍雲管理的人員頁按「重設 Google 帳號」。
 - 換擁有者的電子郵件時，新、舊兩個地址的登入憑證都收回：新地址原本登入的裝置會突然變成擁有者，舊地址的會降成一般人，兩邊都重新登入比較清楚。
@@ -229,6 +230,22 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 - 選 cheroot 而不是 Waitress：Waitress 會先把整個請求收下來才交給程式（[Flask 文件](https://flask.palletsprojects.com/en/stable/deploying/waitress/)原文："full request data is always buffered"），被拒絕的大檔也會被白白收完。cheroot 把內容串流交給程式，可以先驗身分、先查空間再讀。
 - 踩到的坑：cheroot 在送出回應之前，會把請求裡還沒讀的內容整個讀掉（免得同一條連線上的下一個請求讀到殘留的資料），只有它自己決定關閉連線時（例如 413）才跳過；應用程式自己加的 `Connection: close` 不會讓它跳過，被拒絕的大檔還是會被收完。`server.py` 的 `CloseAwareGateway` 在應用程式回 `Connection: close` 時告訴 cheroot 這條連線要關。`test_plain_cheroot_waits_for_the_body` 記錄著 cheroot 原本的行為：哪天這個測試開始失敗，表示 cheroot 自己會照 `Connection: close` 處理了，就可以拿掉這一層。
 
+### 可以接續的上傳（App 用）
+
+App 傳大檔時網路常會斷，所以網頁入口另外有一套可以接續的上傳，照 [tus 1.0](https://tus.io/protocols/resumable-upload) 的 core 加 creation（只做這個子集，開上傳時另外帶阿舍雲自己的欄位）：
+
+| 請求 | 用途 |
+| --- | --- |
+| `POST /web/v1/spaces/<空間>/resumable` | 開一個上傳：`path`、`size`、`sha256`（一定要給）、`overwrite`。檢查跟一般上傳一樣（權限、類型、大小限制、資料夾上限、空間），通過就先預留這個大小。回應帶編號與 `Upload-Offset: 0`。 |
+| `HEAD`／`GET /web/v1/resumable/<編號>` | 問收到哪裡（`Upload-Offset`、`Upload-Length`）。 |
+| `PATCH /web/v1/resumable/<編號>` | 從 `Upload-Offset` 接著送，`Content-Type: application/offset+octet-stream`，一定要帶 `Content-Length`。位置對不上回 409 `offset_mismatch`。送到最後一個 byte 時核對 SHA-256、存進正式位置（同一套暫存→核對→改名），回應帶 `done` 與結果。 |
+| `DELETE /web/v1/resumable/<編號>` | 放棄，刪掉收到的部分、放掉預留。 |
+| `GET /web/v1/resumable` | 列出自己還沒傳完的上傳（App 重新打開時接著做）。 |
+
+- 收到一半的內容放在 `.arthur-drive\uploads`（`<編號>.part` 加一份 `<編號>.json`），連線斷掉也留著，服務重新啟動後照樣接得上。7 天沒有再送的，維護工作會刪掉並放掉預留。每個人最多同時 50 個（超過回 429 `too_many_uploads`）。
+- 只有開這個上傳的那個身分（同一個帳號；經由連結時還要同一條連結）能接著送或放棄；每次 `PATCH` 都重新檢查權限：傳到一半分享被收回、連結被停用，就送不下去。
+- 預留算進空間上限，不會傳到最後才發現放不下。
+
 ### 空間上限：經手的即時加減，定期整個掃一次
 
 - 範圍 100–1000 GB，預設 500 GB，只寫在 `core/rules.py` 一處；阿舍雲管理向服務問範圍來畫設定畫面，範圍外的值會被拒絕。其他可以調的數字也在那裡：硬碟至少要留的空間（預設 20 GB）、別人上傳的單檔上限（預設 1 GB）、垃圾桶保留天數（預設 0＝不自動清，由你自己清；升級時還是舊預設 30 天的改成 0）、兩個入口的埠號。
@@ -281,6 +298,7 @@ Funnel 的主機名稱會進憑證透明度紀錄，所以假設公開入口的�
 ### 活動紀錄
 
 - 記下來的：上傳、刪除、建資料夾、改名、移動、救回、清除；下載與預覽（只記真的送出內容的；HEAD、304 不記，從中斷處續傳另記一筆）；網頁登入、連結被打開；被拒絕的請求；管理入口上的每一個變更（設定、程式、分享、連結、人員、清醒時段）。留 90 天，在阿舍雲管理的「紀錄」頁或 `arthur-drive-host events` 看。
+- 從 App 來的請求（User-Agent 是 `ArthurDriveApp/<版本> (<Android|Windows|macOS|iOS> …)`），紀錄另外帶 `via=app` 與作業系統，阿舍雲管理顯示成「（App・Android）」等；紀錄頁的「從外面來的」只看網頁、連結與 App 的操作。
 - 為了不讓每個請求都寫磁碟：程式的「最後上線時間」最多每分鐘更新一次，登入憑證的「最後使用時間」最多每小時一次，連結的「最後被打開的時間」最多每分鐘一次；公開入口被拒絕的請求每分鐘最多記 30 筆。
 
 ### 檔案總管的改動也進活動紀錄
@@ -523,7 +541,7 @@ Google 用戶端、GitHub Pages、Funnel 怎麼準備，見專案外層 README �
 | `status` | 目前的狀態 |
 | `doctor` | 檢查服務、Tailscale 與兩個入口 |
 | `settings [show]` | 列出設定與說明 |
-| `settings set <名稱> <值>` | 改一項設定（文字設定給 `-` 清掉）。名稱：`quota_gb`、`min_free_disk_gb`、`others_file_limit_mb`、`trash_retention_days`、`private_port`、`public_port`、`data_root`、`owner_email`、`google_client_id`、`web_url`、`web_origins`（逗號分開）、`public_enabled`（`on`／`off`） |
+| `settings set <名稱> <值>` | 改一項設定（文字設定給 `-` 清掉）。名稱：`quota_gb`、`min_free_disk_gb`、`others_file_limit_mb`、`trash_retention_days`、`private_port`、`public_port`、`data_root`、`owner_email`、`google_client_id`、`app_client_ids`（逗號分開）、`web_url`、`web_origins`（逗號分開）、`public_enabled`（`on`／`off`） |
 | `app add <名稱> [--root <資料夾>] [--key-file <檔案>]` | 建立程式與金鑰 |
 | `app list` | 列出程式、金鑰開頭、狀態、能不能從網際網路連、最後上線時間與用戶端版本 |
 | `app disable <名稱>`／`app enable <名稱>` | 停用（下一個請求就被拒絕）／重新啟用 |
@@ -767,6 +785,7 @@ Funnel host names land in Certificate Transparency logs, so the public entrance'
 
 - Google's ID token expires in about an hour; using it as the pass for every request would sign users out mid-work. So it is verified only once, at `POST /web/v1/auth/login` (google-auth checks the signature, the issuer, that the audience is your Google client ID, the expiry, and that the email is verified), and a session token issued by the service is used after that ([Google: verify the ID token](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)).
 - The session token is an opaque random string, and the database stores only its SHA-256; it expires after 90 days unused, and every use restarts the clock; however often it is used, it always expires 180 days after it was issued (a stolen token cannot stay valid forever by being used now and then; on a 401 the web app asks the person to sign in again and resends the original request). Its "last used" time is written at most once an hour; expired tokens are purged in maintenance. Signing out deletes it; the manager can revoke all of a person's sign-ins or a single device.
+- The Arthur Drive app uses the same sign-in. The Android version uses the web client ID as its server client, so its tokens' audience is the web client ID; the Windows/Mac version uses a separate "Desktop app" client, so the audience is that client's ID. The service therefore accepts the web client ID plus any ID in the `app_client_ids` setting (the manager's Settings page, "Google client IDs for apps", up to 10); `ping` still returns only the web client ID.
 - An account that is neither the owner nor has any share gets 403 `no_access` at sign-in and no token; so does a person who has been disabled entirely.
 - Identity and permissions go by email address, but the Google account's ID (`sub`) is also recorded at the first sign-in and must match afterwards: the same address can change hands (a Google account deleted and recreated by someone else, a company domain changing owners), and the new holder must not inherit shares or the owner's identity. When it really is the same person with a new account, the owner presses 「重設 Google 帳號」 (reset Google account) on the manager's People page.
 - Changing the owner's email address revokes the sign-ins of both the new and the old address: devices signed in with the new address would suddenly become the owner and those of the old one would drop to an ordinary person, so both sign in again.
@@ -821,6 +840,22 @@ Werkzeug's `safe_join` is not used: one Windows bypass after another has been fo
 - cheroot rather than Waitress: Waitress receives the whole request before handing it to the application ([Flask docs](https://flask.palletsprojects.com/en/stable/deploying/waitress/): "full request data is always buffered"), so a rejected large upload would still be received in full. cheroot streams the body to the application, which can check the key and the space before reading.
 - Bug hit: before sending a response, cheroot reads and discards any unread request body (so the next request on the same connection doesn't read leftovers), skipping that only when it decides itself to close the connection (for example on 413); a `Connection: close` added by the application does not make it skip, so a rejected large upload was still received in full. `CloseAwareGateway` in `server.py` tells cheroot the connection is closing whenever the application answers with `Connection: close`. `test_plain_cheroot_waits_for_the_body` records cheroot's original behavior: when that test starts failing, cheroot honors `Connection: close` by itself and this layer can go.
 
+### Resumable uploads (for the app)
+
+Large uploads from the app often lose the connection, so the web entrance also offers resumable uploads following [tus 1.0](https://tus.io/protocols/resumable-upload) core plus creation (only that subset, with arthur-drive's own fields when opening an upload):
+
+| Request | Purpose |
+| --- | --- |
+| `POST /web/v1/spaces/<space>/resumable` | Open an upload: `path`, `size`, `sha256` (required), `overwrite`. The same checks as a normal upload (permission, type, size limit, folder limit, space); if they pass, the size is reserved. The response carries the ID and `Upload-Offset: 0`. |
+| `HEAD`/`GET /web/v1/resumable/<id>` | Ask how much has arrived (`Upload-Offset`, `Upload-Length`). |
+| `PATCH /web/v1/resumable/<id>` | Continue from `Upload-Offset` with `Content-Type: application/offset+octet-stream`; `Content-Length` is required. A wrong offset gets 409 `offset_mismatch`. When the last byte arrives, the SHA-256 is verified and the file is saved in place (the same temporary file → verify → rename), and the response carries `done` and the result. |
+| `DELETE /web/v1/resumable/<id>` | Give up: delete what arrived and release the reservation. |
+| `GET /web/v1/resumable` | List your own unfinished uploads (so the app can continue after it reopens). |
+
+- Partly received content lives in `.arthur-drive\uploads` (`<id>.part` plus `<id>.json`) and survives dropped connections and service restarts. Uploads with nothing sent for 7 days are deleted by maintenance and their reservation released. At most 50 at a time per person (beyond that, 429 `too_many_uploads`).
+- Only the identity that opened the upload (the same account, and for links the same link) can continue or cancel it, and every `PATCH` checks permission again: if a share is revoked or a link disabled mid-upload, it cannot continue.
+- The reservation counts toward the quota, so an upload does not find out at the very end that it does not fit.
+
 ### Storage quota: live adjustments for what passes through, full recounts at set times
 
 - The range is 100–1000 GB with a default of 500 GB, written in exactly one place, `core/rules.py`; the manager asks the service for the range to draw its settings screen, and out-of-range values are rejected. The other adjustable numbers live there too: the free space the disk must keep (default 20 GB), the per-file limit for uploads by others (default 1 GB), the trash retention (default 0 = never purged automatically, you empty it yourself; on upgrade a value still at the old default of 30 days becomes 0), and the two entrances' ports.
@@ -873,6 +908,7 @@ Werkzeug's `safe_join` is not used: one Windows bypass after another has been fo
 ### Activity log
 
 - What gets recorded: uploads, deletes, new folders, renames, moves, restores, purges; downloads and previews (only those that actually send content: HEAD and 304 are not recorded, and resuming an interrupted download is a record of its own); web sign-ins and links being opened; rejected requests; and every change made on the admin entrance (settings, programs, shares, links, people, the awake schedule). Kept for 90 days; see them on the manager's 紀錄 (log) page or with `arthur-drive-host events`.
+- Requests from the app (User-Agent `ArthurDriveApp/<version> (<Android|Windows|macOS|iOS> …)`) carry `via=app` and the operating system in the record, shown by the manager as 「（App・Android）」 and so on; the log page's 「從外面來的」 (from outside) filter shows only web, link and app actions.
 - So that not every request writes to disk: a program's "last seen" time is updated at most once a minute, a session token's "last used" time at most once an hour, and a link's "last opened" time at most once a minute; rejected requests on the public entrance are recorded at most 30 per minute.
 
 ### Changes made in File Explorer go into the activity log too
@@ -1111,7 +1147,7 @@ All are `arthur-drive-host <command>` (`.venv\Scripts\arthur-drive-host` when ru
 | `status` | Current state |
 | `doctor` | Check the service, Tailscale and both entrances |
 | `settings [show]` | List the settings with descriptions |
-| `settings set <name> <value>` | Change one setting (`-` clears a text setting). Names: `quota_gb`, `min_free_disk_gb`, `others_file_limit_mb`, `trash_retention_days`, `private_port`, `public_port`, `data_root`, `owner_email`, `google_client_id`, `web_url`, `web_origins` (comma-separated), `public_enabled` (`on`/`off`) |
+| `settings set <name> <value>` | Change one setting (`-` clears a text setting). Names: `quota_gb`, `min_free_disk_gb`, `others_file_limit_mb`, `trash_retention_days`, `private_port`, `public_port`, `data_root`, `owner_email`, `google_client_id`, `app_client_ids` (comma-separated), `web_url`, `web_origins` (comma-separated), `public_enabled` (`on`/`off`) |
 | `app add <name> [--root <folder>] [--key-file <file>]` | Create a program and its key |
 | `app list` | List programs, key prefixes, status, whether they may connect from the internet, last seen time and client version |
 | `app disable <name>` / `app enable <name>` | Disable (the next request is rejected) / enable again |

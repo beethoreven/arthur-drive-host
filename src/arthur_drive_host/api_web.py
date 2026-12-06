@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import threading
 from typing import TYPE_CHECKING
@@ -42,7 +43,9 @@ from arthur_drive_host.auth_google import LoginRejected, LoginUnavailable
 from arthur_drive_host.awake import schedule_report
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import join_path, split_path
+from arthur_drive_host.db import EVENT_CONTEXT
 from arthur_drive_host.limits import RateLimit, RejectionLog, Tickets
+from arthur_drive_host.resumable import Pending
 from arthur_drive_host.storage import (
     SHA256_PATTERN,
     BadRequest,
@@ -59,8 +62,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-ALLOWED_HEADERS = "Authorization, Content-Type, X-Arthur-Link, X-Arthur-Sha256, X-Arthur-Overwrite"
-EXPOSED_HEADERS = "Retry-After, X-Arthur-Mtime"
+ALLOWED_HEADERS = "Authorization, Content-Type, X-Arthur-Link, X-Arthur-Sha256, X-Arthur-Overwrite, Upload-Offset"
+EXPOSED_HEADERS = "Retry-After, X-Arthur-Mtime, Upload-Offset, Upload-Length"
+RESUMABLE_CONTENT_TYPE = "application/offset+octet-stream"
 
 
 class Unauthorized(StorageError):
@@ -117,11 +121,14 @@ def create_web_app(
     rejections = RejectionLog(service.events, rejections_per_minute)
     tickets = Tickets(rules.TICKET_TTL.total_seconds())
     folder_quotas = service.require_folder_quotas()
+    resumable = service.require_resumable()
 
     # ------------------------------------------------------------ 每個請求的前後
 
     @app.before_request
     def gate():
+        platform = rules.app_platform(request.headers.get("User-Agent"))
+        g.event_context = EVENT_CONTEXT.set({"via": "app", "app_os": platform} if platform else None)
         g.body_consumed = False
         g.principal = None
         g.problem = None
@@ -178,6 +185,13 @@ def create_web_app(
         if not anonymous.allow():
             return error(429, "rate_limited", "請求太多，稍後再試", retry_after=anonymous.retry_after())
         return None
+
+    @app.teardown_request
+    def forget_event_context(_exc: BaseException | None) -> None:
+        token = g.pop("event_context", None)
+        if token is not None:
+            with contextlib.suppress(ValueError):
+                EVENT_CONTEXT.reset(token)
 
     @app.after_request
     def cors(response: Response) -> Response:
@@ -271,10 +285,11 @@ def create_web_app(
         client_id = settings.google_client_id
         if not client_id or not settings.owner_email:
             raise LoginNotReady("阿舍雲還沒設定 Google 登入")
+        audiences = settings.login_audiences()
         if not isinstance(credential, str) or not credential:
             raise BadRequest("要給 credential（Google 的登入憑證）")
         try:
-            identity = service.google_verifier(credential, client_id)
+            identity = service.google_verifier(credential, audiences[0] if len(audiences) == 1 else audiences)
         except LoginRejected as exc:
             rejections.record("anonymous", request.path, reason="bad_credential")
             raise Unauthorized(str(exc)) from None
@@ -534,6 +549,96 @@ def create_web_app(
         grant = authorize(principal, space, split_path(subpath), DELETE)
         result = storage.delete(grant.segments, principal.actor)
         return {"path": join_path(grant.relative), "kind": result["kind"], "size": result["size"], "trashed": True}
+
+    # ------------------------------------------------------------ 可以續傳的上傳（App 用，見 resumable.py）
+
+    def upload_owner(principal: Principal) -> str:
+        if principal.kind == "link" and principal.link is not None:
+            return f"link:{principal.link.id}:{principal.email or ''}"
+        return f"user:{principal.email}"
+
+    def resumable_headers(response: Response, pending: Pending) -> Response:
+        response.headers["Upload-Offset"] = str(pending.offset)
+        response.headers["Upload-Length"] = str(pending.size)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.post("/web/v1/spaces/<space>/resumable")
+    def resumable_create(space: str):
+        """開一個可以續傳的上傳：宣告位置、大小、SHA-256（一定要給），檢查跟一般上傳一樣，大小先預留。"""
+        principal = require_principal()
+        body = read_json()
+        size = body.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise BadRequest("size 要是 0 以上的整數")
+        sha256 = str(body.get("sha256") or "").strip().lower()
+        overwrite = body.get("overwrite") is True
+        grant = authorize(principal, space, split_path(_text(body, "path")), WRITE)
+        check_size_limit(principal, size)
+        check_type(principal, grant.segments)
+        if grant.via_link:
+            folder_quotas.check(grant.segments, size)
+        pending = resumable.create(
+            owner=upload_owner(principal),
+            actor=principal.actor,
+            space=space,
+            path=join_path(grant.relative),
+            segments=grant.segments,
+            size=size,
+            sha256=sha256,
+            overwrite=overwrite,
+            make_parents=principal.kind == "owner",
+        )
+        return resumable_headers(Response(json.dumps(pending.to_dict(), ensure_ascii=False), 201, mimetype="application/json"), pending)
+
+    @app.get("/web/v1/resumable")
+    def resumable_list():
+        principal = require_principal()
+        return {"uploads": [item.to_dict() for item in resumable.list(upload_owner(principal))]}
+
+    @app.route("/web/v1/resumable/<upload_id>", methods=["GET", "HEAD"])
+    def resumable_status(upload_id: str):
+        principal = require_principal()
+        pending = resumable.get(upload_id, upload_owner(principal))
+        return resumable_headers(Response(json.dumps(pending.to_dict(), ensure_ascii=False), mimetype="application/json"), pending)
+
+    @app.patch("/web/v1/resumable/<upload_id>")
+    def resumable_append(upload_id: str):
+        """從 Upload-Offset 接著送。送到最後一個 byte 時就核對、存進正式位置，回應帶 done 與存好的結果。"""
+        principal = require_principal()
+        pending = resumable.get(upload_id, upload_owner(principal))
+        # 每次送都重新檢查權限：傳到一半時分享可能被收回、連結可能被停用。
+        grant = authorize(principal, pending.space, split_path(pending.path), WRITE)
+        if request.mimetype != RESUMABLE_CONTENT_TYPE:
+            return error(415, "unsupported_media_type", f"Content-Type 要是 {RESUMABLE_CONTENT_TYPE}")
+        if request.content_length is None or "chunked" in request.headers.get("Transfer-Encoding", "").lower():
+            return error(411, "length_required", "要帶 Content-Length")
+        try:
+            offset = int(request.headers.get("Upload-Offset", ""))
+        except ValueError:
+            raise BadRequest("要帶 Upload-Offset（從哪個位置接著送）") from None
+        new_offset = resumable.append(pending, offset, request.content_length, request.stream)
+        g.body_consumed = True
+        result = None
+        if new_offset == pending.size:
+            if grant.via_link:
+                folder_quotas.check(grant.segments, pending.size)
+            result = resumable.finish(pending, grant.segments)
+        payload = {**pending.to_dict(), "done": result is not None}
+        if result is not None:
+            payload["result"] = {
+                "path": join_path(grant.relative),
+                "size": result["size"],
+                "mtime": result["mtime"],
+                "state": result["state"],
+            }
+        return resumable_headers(Response(json.dumps(payload, ensure_ascii=False), mimetype="application/json"), pending)
+
+    @app.delete("/web/v1/resumable/<upload_id>")
+    def resumable_cancel(upload_id: str):
+        principal = require_principal()
+        resumable.cancel(upload_id, upload_owner(principal))
+        return {"ok": True}
 
     # ------------------------------------------------------------ 整理（只有擁有者）
 

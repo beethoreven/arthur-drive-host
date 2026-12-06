@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime as dt
 import hashlib
 import logging
@@ -357,6 +358,25 @@ class Upload:
             self.abort()
 
 
+@dataclasses.dataclass
+class _Prepared:
+    """已經收齊的檔案，給 Storage._commit 用（欄位跟 Upload 提交時用到的一樣）。"""
+
+    segments: tuple[str, ...]
+    size: int
+    actor: str
+    tmp_path: str
+    make_parents: bool
+    overwrite: bool
+    release: Callable[[], None]
+    _released: bool = False
+
+    def _release(self) -> None:
+        if not self._released:
+            self._released = True
+            self.release()
+
+
 # ---------------------------------------------------------------- 存放
 
 
@@ -576,6 +596,42 @@ class Storage:
                 self._reserved -= size
                 self._active_tmp.discard(tmp_path)
             raise
+
+    def check_destination(
+        self, segments: Sequence[str], size: int, *, make_parents: bool, overwrite: bool
+    ) -> Resolved:
+        """上傳前檢查位置（不收內容、不預留空間）：續傳的上傳開始時用。"""
+        return self._check_destination(segments, size, make_parents=make_parents, overwrite=overwrite)
+
+    def reserve(self, size: int, *, check: bool = True) -> None:
+        """預留空間（續傳的上傳從開始到傳完一直佔著）。check=False：服務重新啟動時讀回來的，照樣預留不再檢查。"""
+        with self._space_lock:
+            if check:
+                self._check_space_locked(size)
+            self._reserved += size
+
+    def release(self, size: int) -> None:
+        with self._space_lock:
+            self._reserved -= size
+
+    def commit_prepared(
+        self,
+        segments: Sequence[str],
+        size: int,
+        digest: str,
+        actor: str,
+        path: str,
+        *,
+        make_parents: bool,
+        overwrite: bool,
+        release: Callable[[], None],
+    ) -> dict[str, object]:
+        """把已經收齊、核對過的檔案（續傳的上傳）存進正式位置，跟一般上傳走同一段提交。
+
+        path 要在雲端資料夾的同一顆磁碟上（改名搬過去）。不管成功或失敗都會呼叫 release 一次（放掉預留）。
+        """
+        prepared = _Prepared(tuple(segments), size, actor, path, make_parents, overwrite, release)
+        return self._commit(prepared, digest)  # type: ignore[arg-type]
 
     def delete(self, segments: Sequence[str], actor: str) -> dict[str, object]:
         segments = tuple(segments)
@@ -1101,7 +1157,11 @@ class Storage:
         掃描已經算到的那幾筆會多算一次（寧可多算），下一次掃描校正。
         掃了幾個檔案、花了多久寫進服務紀錄：資料夾很大時，實際要掃多久看紀錄就知道。
         """
-        skip = frozenset({os.path.normcase(extended(self.root.tmp_dir))})
+        # 正在上傳的（暫存區與還沒傳完的續傳）不算：它們的大小已經預留了，傳完才加進用量。
+        skip = frozenset(
+            os.path.normcase(extended(path))
+            for path in (self.root.tmp_dir, os.path.join(self.root.internal, "uploads"))
+        )
         with self._scan_lock:  # 維護工作與「重新計算」同時按下時，一次只掃一份
             started = time.monotonic()
             with self._space_lock:
