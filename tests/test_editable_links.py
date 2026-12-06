@@ -212,7 +212,7 @@ def test_older_database_gets_link_permission_columns(tmp_path):
         assert (row["role"], row["quota_bytes"], row["access"]) == ("viewer", None, "public")
         assert row["code"] == link_code_hash("old-code") and "old-code" not in (row["code_secret"] or "")
         version = db.connection().execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-        assert int(version["value"]) == SCHEMA_VERSION == 7
+        assert int(version["value"]) == SCHEMA_VERSION, "升到最新版"
         root = tmp_path / "root"
         (root / "a").mkdir(parents=True)
         links = Links(db, DataRoot(str(root)), Events(db))

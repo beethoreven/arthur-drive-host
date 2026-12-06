@@ -239,6 +239,55 @@ def test_not_enough_space_stops_the_round(backup, data_dir, target, disk):
     assert not (files_dir(target) / "a.txt").exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="長路徑寫法只有 Windows 有")
+def test_space_check_uses_the_long_path_form(backup, data_dir, target, disk, monkeypatch):
+    """很深的檔案，所在資料夾的路徑可能超過 260 個字：查剩餘空間也要用長路徑的寫法，不然那個檔案每一輪都會讓備份中止。"""
+    write(data_dir / "深" / "a.txt", b"one")
+    enable(backup, target)
+    asked = []
+
+    def free(path):
+        asked.append(path)
+        return disk(path)
+
+    monkeypatch.setattr(backup, "_disk_free", free)
+    result = backup.run_round()
+    assert result["error"] is None and result["copied"] == 1
+    assert asked and all(path.startswith("\\\\?\\") for path in asked), asked
+
+
+@pytest.mark.parametrize("before", [None, "2026-12-01T00:00:00Z"])
+def test_stopped_round_does_not_count_as_checked(backup, data_dir, target, settings, monkeypatch, before):
+    """服務停止或備份被關掉時停下的那一輪不算檢查過：檢查時間改回原本的，下次啟動馬上接著做，不用多等一個週期。"""
+    write(data_dir / "a.txt", b"x")
+    write(data_dir / "b.txt", b"y")
+    enable(backup, target)
+    if before is None:
+        settings.delete(fb.CHECKED_AT)
+    else:
+        settings.set(fb.CHECKED_AT, before)
+    real_copy = backup._copy_file
+
+    def copy_then_stop(*args):
+        real_copy(*args)
+        backup._cancel.set()
+
+    monkeypatch.setattr(backup, "_copy_file", copy_then_stop)
+    result = backup.run_round()
+    assert "停下來" in result["error"]
+    assert settings.get(fb.CHECKED_AT) == before
+
+
+def test_failed_round_still_counts_as_checked(backup, data_dir, target, settings, clock):
+    """備份位置不見這類失敗照樣記下檢查時間：不然每次醒來都會重試。"""
+    write(data_dir / "a.txt", b"x")
+    enable(backup, target)
+    target.rmdir()
+    result = backup.run_round()
+    assert "找不到備份位置" in result["error"]
+    assert from_iso(settings.get(fb.CHECKED_AT)) == clock()
+
+
 def test_result_is_kept_for_the_page(backup, data_dir, target, clock):
     write(data_dir / "a.txt", b"one")
     enable(backup, target, interval_hours=3)

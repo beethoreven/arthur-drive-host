@@ -713,11 +713,20 @@ def test_owner_opening_a_share_url_is_told_where_it_is(web, configured, photos):
     assert web.get(f"/web/v1/spaces/{space}/entries", headers=friend).status_code == 200, "被分享的人照舊用 s<編號> 打開"
 
 
+def write_unreachable(path, data: bytes) -> None:
+    """建一個結尾是句點的檔案（網頁與程式定址不到的名稱）。Windows 一般的寫法會把結尾的句點去掉，
+    變成另一個名稱（或撞到同名的資料夾），要用長路徑的寫法才建得出來。"""
+    # 不能用 extended()：它先 abspath，結尾的句點就被去掉了。
+    raw = "\\\\?\\" + os.path.abspath(str(path.parent)) + "\\" + path.name if os.name == "nt" else str(path)
+    with open(raw, "wb") as handle:
+        handle.write(data)
+
+
 def test_folder_stats_count_every_level_like_the_listing(web, configured, photos, data_dir):
     (photos / "2026" / "春").mkdir(parents=True)
     (photos / "2026" / "春" / "b.jpg").write_bytes(b"12345")
     (photos / "2026" / "空的").mkdir()
-    (photos / "看不到的.").write_bytes(b"x" * 100)
+    write_unreachable(photos / "看不到的.", b"x" * 100)
     if hasattr(os, "symlink") and os.name != "nt":
         os.symlink(data_dir, photos / "捷徑")
     headers = login(web, OWNER)
@@ -745,7 +754,7 @@ def test_search_finds_names_on_every_level(web, configured, photos, data_dir):
     (photos / "2026" / "春").mkdir(parents=True)
     (photos / "2026" / "春" / "A-旅行.JPG").write_bytes(b"12345")
     (photos / "旅行").mkdir()
-    (photos / "旅行.").write_bytes(b"x")  # 定址不到的名稱不列
+    write_unreachable(photos / "旅行.", b"x")  # 定址不到的名稱不列
     headers = login(web, OWNER)
     reply = web.get("/web/v1/spaces/drive/search?q=旅行", headers=headers)
     assert reply.status_code == 200

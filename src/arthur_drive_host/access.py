@@ -948,7 +948,9 @@ class Access:
                 raise NoAccess("這個連結要登入才能看")
             if principal.email and self.people.disabled(principal.email):
                 raise NoAccess("你的帳號已被停用")
-            return link.segments, link.kind, link.role
+            # 公開連結一定只能檢視：建立與修改時就擋了（_link_permission），這裡再擋一次，
+            # 資料庫裡的值不論怎麼來的（舊資料、從備份還原、手動改），公開連結都不會變成可以寫入。
+            return link.segments, link.kind, link.role if link.signed_in else rules.VIEWER
         if principal.kind == "user" and principal.email and space.startswith(SHARE_SPACE_PREFIX):
             if self.people.disabled(principal.email):
                 raise NoAccess("你的帳號已被停用")

@@ -223,6 +223,19 @@ def test_disabled_people_lose_everything(svc):
     assert svc.access.has_any_access(FRIEND)
 
 
+def test_public_link_is_read_only_even_if_the_database_says_editor(svc):
+    """公開連結只能檢視：就算資料庫裡的 role 是 editor（舊資料、從備份還原），授權時照樣只給讀。"""
+    link = svc.links.create(("相片",), expires_at=None, actor="test")
+    svc.db.connection().execute("UPDATE links SET role = 'editor', quota_bytes = ? WHERE id = ?", (10**9, link.id))
+    link = svc.links.get(link.id)
+    assert link.role == "editor" and not link.signed_in
+    principal = Principal("link", link=link)
+    assert svc.access.authorize(principal, "link", ("2026", "a.jpg"), READ)
+    for action in (WRITE, DELETE):
+        with pytest.raises(NoAccess):
+            svc.access.authorize(principal, "link", ("2026", "a.jpg"), action)
+
+
 def test_link_principal_reads_only_its_item(svc):
     link = svc.links.create(("相片",), expires_at=None, actor="test")
     principal = Principal("link", link=link)

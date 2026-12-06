@@ -218,6 +218,9 @@ class FolderBackup:
             self._cancel.clear()  # 一定要在讀位置之前（見 configure）
             folder = self.folder
             started = self._clock()
+            # 一開始就記下檢查時間：備份位置不見、空間不夠這類失敗，才不會每次醒來都重試。
+            # 被停下來（服務停止、備份被關掉）的那一輪例外，下面會改回原本的時間，見 Stopped。
+            previous_check = self.settings.get(CHECKED_AT)
             self.settings.set(CHECKED_AT, to_iso(started))
             result: dict[str, object] = {
                 "started_at": to_iso(started), "folder": folder, "checked": 0, "copied": 0, "bytes": 0,
@@ -247,6 +250,12 @@ class FolderBackup:
                         )
                 except Stopped:
                     result["error"] = "備份被停下來（服務停止或備份被關掉），下一輪接著做"
+                    # 沒做完不算檢查過：改回原本的時間，服務下次啟動（或重新打開備份）時馬上接著做，
+                    # 不用多等一整個週期。
+                    if previous_check is None:
+                        self.settings.delete(CHECKED_AT)
+                    else:
+                        self.settings.set(CHECKED_AT, previous_check)
                 except RoundFailed as exc:
                     result["error"] = str(exc)
                 except OSError as exc:
@@ -332,10 +341,12 @@ class FolderBackup:
             _set_aside(target)
         elif current is not None and rules.backup_unchanged(st.st_size, st.st_mtime_ns, current.st_size, current.st_mtime_ns):
             return
-        if self._disk_free(os.path.dirname(target)) < st.st_size + SPACE_MARGIN:
+        # 用長路徑（\\?\ 開頭）查：很深的檔案，所在資料夾的路徑可能超過 260 個字。
+        free = self._disk_free(extended(os.path.dirname(target)))
+        if free < st.st_size + SPACE_MARGIN:
             raise RoundFailed(
                 f"備份位置的空間不夠：{os.path.dirname(target)} 剩 "
-                f"{rules.format_bytes(self._disk_free(os.path.dirname(target)))}，要複製的檔案 {rules.format_bytes(st.st_size)}"
+                f"{rules.format_bytes(free)}，要複製的檔案 {rules.format_bytes(st.st_size)}"
             )
         temporary = os.path.join(os.path.dirname(target), f"{TEMPORARY_PREFIX}{secrets.token_hex(6)}.tmp")
         try:
