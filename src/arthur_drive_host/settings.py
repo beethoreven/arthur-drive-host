@@ -223,6 +223,15 @@ class Settings:
         return origins + [origin for origin in self.web_origins if origin not in origins]
 
     @property
+    def min_app_version(self) -> str | None:
+        """App 的最低可用版本（x.y.z）；None＝不限。低於這個版本的 App 送來的請求回 426（ping 除外）。"""
+        return self.get("min_app_version")
+
+    @min_app_version.setter
+    def min_app_version(self, value: str | None) -> None:
+        self.set("min_app_version", rules.validate_app_version(value))
+
+    @property
     def public_enabled(self) -> bool:
         """公開入口的總開關。關掉時公開入口對每個請求都回「已關閉」。"""
         return bool(self.get("public_enabled", False))

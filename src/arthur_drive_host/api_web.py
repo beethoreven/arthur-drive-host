@@ -171,6 +171,10 @@ def create_web_app(
             return response
         if not settings.public_enabled:
             return error(503, "public_disabled", "阿舍雲的公開入口目前關閉中")
+        if request.endpoint != "ping":
+            minimum = settings.min_app_version
+            if minimum and rules.app_too_old(request.headers.get("User-Agent"), minimum):
+                return error(426, "app_too_old", f"這個版本的阿舍雲端硬碟太舊了，請更新到 {minimum} 以上", extra={"min": minimum})
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
         token = token.strip() if scheme.lower() == "bearer" else ""
         code = request.headers.get("X-Arthur-Link", "").strip()
@@ -333,6 +337,8 @@ def create_web_app(
             "version": __version__,
             "google_client_id": client_id,
             "login_ready": bool(client_id and settings.owner_email),
+            # App 打開時看這個：自己的版本比較低就請使用者更新（ping 本身永遠不擋）。
+            "min_app_version": settings.min_app_version,
         }
 
     @app.post("/web/v1/auth/login")

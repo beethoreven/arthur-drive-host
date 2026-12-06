@@ -56,6 +56,7 @@ TEXT_SETTINGS = (
     "web_url",
     "web_origins",
     "public_enabled",
+    "min_app_version",
 )
 RESTART_SETTINGS = ("data_root", "private_port", "public_port")
 """改了要重新啟動服務才生效的設定。"""
@@ -226,6 +227,7 @@ def create_admin_app(service: Service) -> Flask:
             web_url=settings.web_url,
             web_origins=settings.web_origins,
             public_enabled=settings.public_enabled,
+            min_app_version=settings.min_app_version,
         )
         limits = {
             name: {"min": low, "max": high, "default": default, "label": rules.SETTING_NAMES[name]}
@@ -283,6 +285,11 @@ def create_admin_app(service: Service) -> Flask:
             if not isinstance(data["public_enabled"], bool):
                 raise BadRequest("public_enabled 要是 true 或 false")
             staged["public_enabled"] = data["public_enabled"]
+        if "min_app_version" in data:
+            try:
+                staged["min_app_version"] = rules.validate_app_version(data["min_app_version"])
+            except ValueError as exc:
+                raise BadRequest(str(exc)) from None
         if "data_root" in data:
             folder = text("data_root")
             if not folder or not os.path.isdir(folder):

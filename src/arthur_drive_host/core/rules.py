@@ -251,6 +251,42 @@ def app_platform(user_agent: str | None) -> str | None:
     return match.group(1) if match else None
 
 
+_APP_VERSION = re.compile(r"^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$")
+_APP_UA_VERSION = re.compile(r"^ArthurDriveApp/([0-9]+)\.([0-9]+)\.([0-9]+)(?=[+\-\s]|$)")
+
+
+def validate_app_version(value: object) -> str | None:
+    """App 的最低可用版本（阿舍雲管理裡設）：空的或 None＝不限，否則一定要是 x.y.z。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"App 的最低版本要是 x.y.z 這樣的字串：{value!r}")
+    text = value.strip()
+    if not text:
+        return None
+    if not _APP_VERSION.match(text):
+        raise ValueError(f"App 的最低版本要寫成 x.y.z（例如 1.1.0）：{value!r}")
+    return text
+
+
+def app_version(user_agent: str | None) -> tuple[int, int, int] | None:
+    """從 App 的 User-Agent（ArthurDriveApp/<版本>[+組建編號] (...)）取出版本；不是 App 或看不懂回 None。"""
+    match = _APP_UA_VERSION.match(user_agent or "")
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
+
+
+def app_too_old(user_agent: str | None, minimum: str | None) -> bool:
+    """App 的版本低於最低可用版本。不是 App（網頁）、沒設最低版本、看不懂版本的都不擋：
+    User-Agent 是用戶端自己說的，這只是請舊版 App 更新的提醒，不是安全的關卡。"""
+    if not minimum:
+        return False
+    version = app_version(user_agent)
+    if version is None:
+        return False
+    low = tuple(int(part) for part in minimum.split("."))
+    return version < low
+
+
 GOOGLE_CLIENT_ID_SUFFIX = ".apps.googleusercontent.com"
 MAX_APP_CLIENT_IDS = 10
 
