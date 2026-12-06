@@ -267,6 +267,56 @@ def test_turning_off_stops_a_round_in_progress(backup, data_dir, target, monkeyp
     assert len(calls) == 1 and "停下來" in result["error"]
 
 
+def test_switching_folder_just_as_a_round_starts_still_stops_it(backup, data_dir, target, tmp_path, monkeypatch):
+    """換位置剛好卡在一輪開始時：那一輪讀到舊位置的話，一定要看到停止，不能把整份複製到舊位置。"""
+    write(data_dir / "a.txt", b"x")
+    enable(backup, target)
+    other = tmp_path / "other"
+    real_clock = backup._clock
+    switched = []
+
+    def clock_then_switch():
+        if not switched:  # run_round 讀完位置後第一次看時間：這時換位置
+            switched.append(1)
+            backup.configure(folder=str(other))
+        return real_clock()
+
+    monkeypatch.setattr(backup, "_clock", clock_then_switch)
+    result = backup.run_round()
+    assert result["folder"] == str(target) and "停下來" in result["error"]
+    assert not (files_dir(target) / "a.txt").exists()
+
+
+def test_leftover_temporary_files_are_cleaned_after_a_restart(backup, data_dir, target):
+    write(data_dir / "a.txt", b"x")
+    enable(backup, target)
+    files_dir(target).mkdir(parents=True)
+    leftover = files_dir(target) / ".arthur-backup-0123456789ab.tmp"
+    leftover.write_bytes(b"half")
+    backup.run_round()
+    assert not leftover.exists() and (files_dir(target) / "a.txt").exists()
+
+
+def test_unexpected_error_keeps_the_round_for_next_time(backup, data_dir, target, monkeypatch):
+    write(data_dir / "a.txt", b"x")
+    enable(backup, target)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("沒想到")
+
+    monkeypatch.setattr(backup, "_copy_tree", boom)
+    result = backup.run_round()
+    assert "沒想到" in result["error"] and backup.status()["dirty"] is True
+
+
+def test_run_now_shows_running_before_the_round_starts(backup, target):
+    enable(backup, target)
+    backup.request_run()
+    assert backup.status()["running"] is True, "還沒開始跑也要顯示在跑，畫面不會閃「沒在跑」"
+    backup.configure(enabled=False)
+    assert backup.status()["running"] is False
+
+
 # ---------------------------------------------------------------- 排程
 
 

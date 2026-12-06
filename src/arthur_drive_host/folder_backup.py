@@ -98,6 +98,7 @@ class FolderBackup:
         self._dirty = True  # 剛啟動：不知道停著的期間改了什麼
         self._run_now = False
         self._progress: dict[str, int] | None = None
+        self._sweep = True  # 剛啟動或上一輪沒做完：這一輪順便清掉複製到一半留下的暫存檔
 
     # ------------------------------------------------------------ 設定
 
@@ -130,10 +131,13 @@ class FolderBackup:
         if new_enabled and new_folder:
             prepare_folder(new_folder)
         changed_target = new_folder != self.folder or (new_enabled and not self.settings.get(ENABLED, False))
-        if not new_enabled or new_folder != self.folder:
-            self._cancel.set()  # 正在跑的那一輪停下來；下一輪開始時清掉
+        cancel = not new_enabled or new_folder != self.folder
         self.settings.set(FOLDER, new_folder)
         self.settings.set(ENABLED, new_enabled)
+        if cancel:
+            # 先寫設定再喊停：一輪開始時是先清掉停止的旗子才讀位置，
+            # 所以不管兩邊怎麼交錯，讀到舊位置的那一輪一定會看到這次的停止。
+            self._cancel.set()
         if interval_hours is not None:
             self.settings.set(INTERVAL, interval_hours)
         if changed_target and new_enabled:
@@ -206,6 +210,7 @@ class FolderBackup:
     def run_round(self) -> dict[str, object]:
         """比對整個雲端資料夾，複製改過的檔案。回傳這一輪的結果（也存進設定）。"""
         with self._round_lock:
+            self._cancel.clear()  # 一定要在讀位置之前（見 configure）
             folder = self.folder
             started = self._clock()
             self.settings.set(CHECKED_AT, to_iso(started))
@@ -213,11 +218,11 @@ class FolderBackup:
                 "started_at": to_iso(started), "folder": folder, "checked": 0, "copied": 0, "bytes": 0,
                 "failed": [], "failed_count": 0, "error": None,
             }
+            # 先放進度再清「排隊中」：狀態一直看得到「在跑」，不會在中間閃一下「沒在跑」。
+            self._progress = {"checked": 0, "copied": 0, "bytes": 0}
             with self._lock:
                 self._dirty = False  # 先清掉：比對期間的新改動會再標一次
                 self._run_now = False
-            self._cancel.clear()
-            self._progress = {"checked": 0, "copied": 0, "bytes": 0}
             context = self._transfer() if self._transfer is not None else None
             try:
                 if context is not None:
@@ -228,22 +233,28 @@ class FolderBackup:
                     if not os.path.isdir(extended(folder)):
                         raise RoundFailed(f"找不到備份位置：{folder}（外接硬碟沒接上？）")
                     self._copy_tree(self.data_root, os.path.join(folder, rules.BACKUP_FILES_DIR), result, top=True)
-                    with self._backups_lock:
-                        if os.path.isdir(self.database_backups):
-                            self._copy_tree(
-                                self.database_backups, os.path.join(folder, rules.BACKUP_DATABASE_DIR), result, top=False
-                            )
+                    if os.path.isdir(self.database_backups):
+                        # 只在複製每一個檔案時拿資料庫備份的鎖（不是整個資料夾複製完），
+                        # 外接硬碟慢時，每天的資料庫備份才不會被卡住。
+                        self._copy_tree(
+                            self.database_backups, os.path.join(folder, rules.BACKUP_DATABASE_DIR), result,
+                            top=False, lock=self._backups_lock,
+                        )
                 except Stopped:
                     result["error"] = "備份被停下來（服務停止或備份被關掉），下一輪接著做"
                 except RoundFailed as exc:
                     result["error"] = str(exc)
                 except OSError as exc:
                     result["error"] = f"備份失敗：{exc}"
+                except Exception as exc:  # 沒想到的錯：照樣記下來、下一輪再試，不要讓改動的標記就此不見
+                    log.exception("備份出錯")
+                    result["error"] = f"備份出錯：{exc}"
             finally:
                 if context is not None:
                     context.__exit__(None, None, None)
                 self._progress = None
             result["finished_at"] = to_iso(self._clock())
+            self._sweep = bool(result["error"])
             if result["error"] or result["failed_count"]:
                 self.mark_dirty()  # 沒做完的下一輪再試
             self._save_last(result)
@@ -263,9 +274,13 @@ class FolderBackup:
         if self._stop.is_set() or self._cancel.is_set():
             raise Stopped()
 
-    def _copy_tree(self, source: str, target: str, result: dict[str, object], *, top: bool) -> None:
+    def _copy_tree(
+        self, source: str, target: str, result: dict[str, object], *, top: bool, lock: threading.Lock | None = None
+    ) -> None:
         self._check_running()
         _ensure_dir(target, result)
+        if self._sweep:
+            _sweep_temporaries(target)
         try:
             entries = list(os.scandir(extended(source)))
         except OSError as exc:
@@ -287,9 +302,14 @@ class FolderBackup:
             source_path = os.path.join(source, entry.name)
             target_path = os.path.join(target, entry.name)
             if stat.S_ISDIR(st.st_mode):
-                self._copy_tree(source_path, target_path, result, top=False)
+                self._copy_tree(source_path, target_path, result, top=False, lock=lock)
             elif stat.S_ISREG(st.st_mode):
-                self._copy_file(source_path, target_path, st, result)
+                if lock is None:
+                    self._copy_file(source_path, target_path, st, result)
+                else:
+                    with lock:
+                        if os.path.exists(extended(source_path)):  # 等鎖的期間被清掉的舊備份就略過
+                            self._copy_file(source_path, target_path, st, result)
 
     def _copy_file(self, source: str, target: str, st: os.stat_result, result: dict[str, object]) -> None:
         result["checked"] = int(result["checked"]) + 1
@@ -311,7 +331,7 @@ class FolderBackup:
                 f"備份位置的空間不夠：{os.path.dirname(target)} 剩 "
                 f"{rules.format_bytes(self._disk_free(os.path.dirname(target)))}，要複製的檔案 {rules.format_bytes(st.st_size)}"
             )
-        temporary = os.path.join(os.path.dirname(target), f".arthur-backup-{secrets.token_hex(6)}.tmp")
+        temporary = os.path.join(os.path.dirname(target), f"{TEMPORARY_PREFIX}{secrets.token_hex(6)}.tmp")
         try:
             with _open_shared(extended(source)) as reader, open(extended(temporary), "wb") as writer:
                 while True:
@@ -373,7 +393,8 @@ class FolderBackup:
             "files_dir": rules.BACKUP_FILES_DIR,
             "database_dir": rules.BACKUP_DATABASE_DIR,
             "same_drive": bool(folder) and rules.same_drive(folder, self.data_root),
-            "running": progress is not None,
+            # 剛按「馬上備份」或剛改設定、還沒開始跑的也算在跑，畫面不會先顯示「沒在跑」。
+            "running": progress is not None or (self._run_now and self.enabled),
             "progress": dict(progress) if progress is not None else None,
             "dirty": self._dirty,
             "next_at": to_iso(self.next_due()),
@@ -415,6 +436,20 @@ def _set_aside(path: str) -> None:
         candidate = f"{base} (備份時被取代 {stamp} {n}){extension}"
     os.replace(extended(path), extended(candidate))
     log.info("備份裡同一個位置的東西換了種類，舊的改名留著：%s", candidate)
+
+
+TEMPORARY_PREFIX = ".arthur-backup-"
+
+
+def _sweep_temporaries(target: str) -> None:
+    """清掉上次複製到一半（當機、拔掉硬碟）留下的暫存檔。只在剛啟動或上一輪沒做完時掃。"""
+    try:
+        with os.scandir(extended(target)) as entries:
+            leftovers = [e.path for e in entries if e.name.startswith(TEMPORARY_PREFIX) and e.name.endswith(".tmp")]
+    except OSError:
+        return
+    for path in leftovers:
+        _remove_quietly(path)
 
 
 def _remove_quietly(path: str) -> None:
