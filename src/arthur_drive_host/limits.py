@@ -4,7 +4,10 @@
 請求，全部加起來有每分鐘的上限；被拒絕的請求寫進活動紀錄也有每分鐘的上限，超過的只計數，
 併進下一筆。否則任何人都能靠一直送請求，讓這台電腦一直寫磁碟。
 
-Funnel 轉進來的請求帶不帶訪客的位址還沒確認，所以只用全域的上限，不信任 X-Forwarded-For。
+Funnel 轉進來的請求帶不帶訪客的位址還沒確認，所以不信任 X-Forwarded-For，不照位址計數；
+能照「驗過的身分」各算的都各算（每個帳號、每條連結），共用的上限只留給沒有身分的請求，
+而且登入與 ping 不算在裡面（不然任何人都能讓所有人登入不了）。服務啟動後第一個公開請求會在
+服務紀錄寫下帶了哪些轉送標頭，確認 Funnel 的做法後再決定要不要照位址計數。
 """
 
 from __future__ import annotations
@@ -43,6 +46,42 @@ class RateLimit:
         with self._lock:
             missing = max(0.0, 1 - self._tokens)
         return max(1, int(missing / self.rate + 0.999))
+
+    def idle(self) -> bool:
+        """已經補滿（跟沒用過一樣）：可以丟掉。"""
+        with self._lock:
+            return self._tokens + (self._clock() - self._at) * self.rate >= self.capacity
+
+
+class KeyedRateLimit:
+    """每個 key（帳號、連結）各自一個權杖桶。最多記 max_keys 個；滿了先清掉已經回滿的（等於沒用過），
+    還是太多就整份清空：寧可暫時放過，也不讓記憶體一直長。"""
+
+    def __init__(self, per_minute: int, *, max_keys: int = 10_000, clock: Callable[[], float] = time.monotonic) -> None:
+        self.per_minute = per_minute
+        self.max_keys = max_keys
+        self._clock = clock
+        self._buckets: dict[object, RateLimit] = {}
+        self._lock = threading.Lock()
+
+    def bucket(self, key: object) -> RateLimit:
+        with self._lock:
+            found = self._buckets.get(key)
+            if found is None:
+                if len(self._buckets) >= self.max_keys:
+                    self._prune_locked()
+                found = self._buckets[key] = RateLimit(self.per_minute, clock=self._clock)
+            return found
+
+    def allow(self, key: object) -> bool:
+        return self.bucket(key).allow()
+
+    def _prune_locked(self) -> None:
+        for key, bucket in list(self._buckets.items()):
+            if bucket.idle():
+                del self._buckets[key]
+        if len(self._buckets) >= self.max_keys:
+            self._buckets.clear()
 
 
 class RejectionLog:

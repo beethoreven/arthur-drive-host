@@ -46,7 +46,7 @@ from arthur_drive_host.awake import schedule_report
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import join_path, split_path
 from arthur_drive_host.db import EVENT_CONTEXT
-from arthur_drive_host.limits import RateLimit, RejectionLog, Tickets
+from arthur_drive_host.limits import KeyedRateLimit, RateLimit, RejectionLog, Tickets
 from arthur_drive_host.resumable import Pending
 from arthur_drive_host.storage import (
     SHA256_PATTERN,
@@ -111,6 +111,8 @@ def create_web_app(
     anonymous_per_minute: int = rules.ANONYMOUS_PER_MINUTE,
     link_per_minute: int = rules.LINK_PER_MINUTE,
     login_per_minute: int = rules.LOGIN_PER_MINUTE,
+    login_per_account: int = rules.LOGIN_PER_ACCOUNT_PER_MINUTE,
+    account_per_minute: int = rules.ACCOUNT_PER_MINUTE,
     rejections_per_minute: int = rules.REJECTION_EVENTS_PER_MINUTE,
 ) -> Flask:
     app = Flask("arthur_drive_host.web")
@@ -122,12 +124,31 @@ def create_web_app(
     link_limits: dict[int, RateLimit] = {}
     link_limits_lock = threading.Lock()
     logins = RateLimit(login_per_minute)
+    login_accounts = KeyedRateLimit(login_per_account)
+    accounts = KeyedRateLimit(account_per_minute)
+    forwarding_reported = threading.Event()
     rejections = RejectionLog(service.events, rejections_per_minute)
     tickets = Tickets(rules.TICKET_TTL.total_seconds())
     folder_quotas = service.require_folder_quotas()
     resumable = service.require_resumable()
 
     # ------------------------------------------------------------ 每個請求的前後
+
+    @app.before_request
+    def report_forwarding() -> None:
+        """服務每次啟動後的第一個公開請求：記下轉送進來時帶了哪些標頭（只記名稱與位址的數目，不記位址）。
+        Funnel 會不會把訪客的位址放進 X-Forwarded-For 還沒確認；確認了才能改成每個位址各自計數。"""
+        if forwarding_reported.is_set():
+            return
+        forwarding_reported.set()
+        found = {}
+        for name in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "X-Forwarded-Proto", "X-Forwarded-Host"):
+            value = request.headers.get(name)
+            if value is not None:
+                found[name] = len([part for part in value.split(",") if part.strip()])
+        tailscale = sorted(name for name in request.headers.keys() if name.lower().startswith("tailscale-"))
+        log.info("公開入口的轉送標頭：%s；Tailscale 標頭：%s；連進來的位址是%s",
+                 found or "沒有", tailscale or "沒有", "本機" if request.remote_addr in ("127.0.0.1", "::1") else "其他")
 
     @app.before_request
     def gate():
@@ -182,9 +203,17 @@ def create_web_app(
                 g.problem = "account_disabled"
             else:
                 g.principal = access.user_principal(session.email, session_id=session.id)
+                # 每個帳號各自的上限（先驗過憑證才算：亂送的憑證不會吃掉別人的額度）。擁有者不受限。
+                if not g.principal.is_owner and not accounts.allow(session.email):
+                    bucket = accounts.bucket(session.email)
+                    return error(429, "rate_limited", "請求太多，稍後再試", retry_after=bucket.retry_after())
                 return None
         elif request.endpoint == "download" and tickets.valid(str((request.view_args or {}).get("code", ""))):
             # 拿著有效下載票：票只發給登入的人與連結，數量也有上限，不算在沒登入的次數裡。
+            return None
+        if request.endpoint in ("login", "ping"):
+            # 登入有自己的上限（每個帳號各算），ping 不碰磁碟與資料庫：都不算在沒登入的共用上限裡，
+            # 不然任何人一直送沒有憑證的請求，就讓所有人都登入不了、網頁也以為服務不在線上。
             return None
         if not anonymous.allow():
             return error(429, "rate_limited", "請求太多，稍後再試", retry_after=anonymous.retry_after())
@@ -328,6 +357,8 @@ def create_web_app(
             raise LoginFailed("暫時連不到 Google 驗證登入，稍後再試", retry_after=30) from None
         email = identity.email
         actor = f"web:{email}"
+        if not login_accounts.allow(email):
+            raise RateLimited("這個帳號登入的次數太多，稍後再試", retry_after=login_accounts.bucket(email).retry_after())
         # 從不公開的連結登入：帳號沒有被分享任何東西也可以登入，登入後只看得到那條連結（以及分享給他的）。
         code = request.headers.get("X-Arthur-Link", "").strip() or str(body.get("link") or "").strip()
         via_link = service.links.by_code(code) if code else None

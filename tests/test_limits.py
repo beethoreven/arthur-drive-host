@@ -78,3 +78,15 @@ def test_outstanding_tickets_are_capped(tick, monkeypatch):
         issue()
     tick.now += 61
     issue()  # 滿了的時候先清掉過期的
+
+
+def test_keyed_limits_are_separate_and_forget_idle_keys():
+    from arthur_drive_host.limits import KeyedRateLimit
+
+    now = [0.0]
+    limits = KeyedRateLimit(2, max_keys=2, clock=lambda: now[0])
+    assert limits.allow("a") and limits.allow("a") and not limits.allow("a")
+    assert limits.allow("b"), "每個 key 各自計數"
+    now[0] += 120  # a、b 都補滿了
+    assert limits.allow("c"), "滿了先丟掉已經補滿的，不會因為記太多而擋人"
+    assert len(limits._buckets) <= 2

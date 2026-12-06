@@ -167,12 +167,14 @@ def test_garbage_session_token(web):
 
 
 def test_anonymous_requests_share_one_rate_limit(configured):
-    web = create_web_app(configured, anonymous_per_minute=3).test_client()
-    headers = login(web, OWNER)  # 登入本身也是沒帶憑證的請求
-    assert web.get("/web/v1/ping").status_code == 200
-    assert web.get("/web/v1/ping").status_code == 200
-    reply = web.get("/web/v1/ping")
+    web = create_web_app(configured, anonymous_per_minute=2).test_client()
+    headers = login(web, OWNER)  # 登入有自己的上限，不算在沒登入的共用上限裡
+    assert web.get("/web/v1/me").status_code == 401
+    assert web.get("/web/v1/me").status_code == 401
+    reply = web.get("/web/v1/me")
     assert reply.status_code == 429 and int(reply.headers["Retry-After"]) >= 1
+    assert web.get("/web/v1/ping").status_code == 200, "ping 不碰磁碟：不受共用上限影響，網頁照樣知道服務在線上"
+    assert web.post("/web/v1/auth/login", json={"credential": f"good:{OWNER}"}).status_code == 200, "共用額度用完照樣能登入"
     assert web.get("/web/v1/me", headers=headers).status_code == 200, "帶有效登入憑證的請求不算在內"
 
 
@@ -186,12 +188,32 @@ def test_preflights_do_not_use_up_the_anonymous_limit(configured):
 
 def test_downloads_with_a_valid_ticket_do_not_use_up_the_anonymous_limit(configured, photos):
     web = create_web_app(configured, anonymous_per_minute=1).test_client()
-    headers = login(web, OWNER)  # 用掉唯一的額度
+    headers = login(web, OWNER)
     urls = [download(web, "drive", "相片/a.jpg", headers) for _ in range(3)]
-    assert web.get("/web/v1/ping").status_code == 429, "額度已經用完"
+    assert web.get("/web/v1/me").status_code == 401  # 用掉唯一的額度
+    assert web.get("/web/v1/me").status_code == 429, "額度已經用完"
     for url in urls:
         assert web.get(url).status_code == 200, "拿著有效下載票的請求照常下載"
     assert web.get(urls[0]).status_code == 429, "用過的票不再放行，回到沒登入的請求"
+
+
+def test_each_account_has_its_own_login_and_request_limit(configured, photos):
+    """拿不到訪客的位址：登入與請求的上限照帳號各算（帳號來自驗過的憑證，偽造不了），一個人用完不影響別人。"""
+    share(configured, "相片")
+    share(configured, "相片", email="other@gmail.com")
+    web = create_web_app(configured, login_per_account=2, account_per_minute=3).test_client()
+    friend = login(web, FRIEND)
+    login(web, FRIEND)
+    third = web.post("/web/v1/auth/login", json={"credential": f"good:{FRIEND}"})
+    assert third.status_code == 429 and "這個帳號" in third.json["message"]
+    other = login(web, "other@gmail.com")
+    for _ in range(3):
+        assert web.get("/web/v1/me", headers=friend).status_code == 200
+    assert web.get("/web/v1/me", headers=friend).status_code == 429
+    assert web.get("/web/v1/me", headers=other).status_code == 200, "別人的額度不受影響"
+    owner = login(web, OWNER)
+    for _ in range(5):
+        assert web.get("/web/v1/me", headers=owner).status_code == 200, "擁有者不受限"
 
 
 def test_logins_have_their_own_rate_limit(configured):
