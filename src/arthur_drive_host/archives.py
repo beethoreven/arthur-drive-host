@@ -1,0 +1,292 @@
+"""網頁的批次下載：選好的檔案與資料夾打包成一個 zip，好了再用一次性的下載票拿。
+
+- 開始之前先算壓縮前的總大小，超過「網頁打包下載的上限」就拒絕（什麼都不做）。
+- 暫存放在雲端資料夾的 .arthur-drive\\tmp\\archives（用量掃描不算暫存區；硬碟的空間要先留好，
+  不夠就跟上傳一樣回 disk_full）。下載完、失敗、或做好 READY_TTL 沒人拿就刪掉。
+- 同一個人同時只能有一個在打包。
+- zip 裡的路徑相對於所在的資料夾，檔名用 UTF-8（zipfile 遇到非 ASCII 的名稱會自己設 UTF-8 旗標），
+  大檔用 ZIP64。已經壓縮過的格式（相片、影片、壓縮檔）直接存（STORED），其他的壓縮（DEFLATED）。
+- 不跟隨連結（symlink、junction）。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import logging
+import os
+import secrets
+import stat
+import threading
+import time
+import zipfile
+from collections.abc import Callable, Sequence
+
+from arthur_drive_host.core.paths import is_link
+from arthur_drive_host.storage import BadRequest, Conflict, NotFound, Storage, StorageError
+
+log = logging.getLogger(__name__)
+
+READY_TTL = 3600.0
+"""做好之後多久沒人拿就刪掉（秒）。"""
+FINISHED_KEEP = 600.0
+"""失敗、已經拿走的，狀態留多久讓網頁讀得到（秒）。"""
+MAX_NAMES = 10_000
+CHUNK = 1024 * 1024
+STORED_EXTENSIONS = frozenset(
+    """
+    jpg jpeg png gif webp avif heic heif bmp mp4 mov m4v mkv webm avi mp3 m4a aac ogg opus flac
+    zip 7z rar gz tgz bz2 xz zst cab jar apk dmg iso docx xlsx pptx odt ods odp epub pdf
+    """.split()
+)
+
+
+class ArchiveTooLarge(StorageError):
+    status, code = 413, "archive_too_large"
+
+
+class ArchiveBusy(StorageError):
+    status, code = 409, "archive_busy"
+
+
+@dataclasses.dataclass
+class Archive:
+    id: str
+    owner: str
+    """發起的人（user:<信箱> 或 link:<編號>:<信箱>）：只有他看得到、拿得到。"""
+    actor: str
+    zip_name: str
+    total: int
+    """壓縮前的合計大小。"""
+    count: int
+    """名單裡選了幾項（給紀錄用）。"""
+    path: str
+    state: str = "building"
+    done: int = 0
+    error: str | None = None
+    finished_at: float | None = None
+    reserved: bool = True
+    place: tuple = ()
+    """呼叫端自己要記的位置（網頁入口記空間與資料夾，換票時用）。"""
+
+    def to_dict(self) -> dict[str, object]:
+        return {"state": self.state, "done": self.done, "total": self.total, "error": self.error}
+
+
+class Archives:
+    def __init__(
+        self,
+        storage: Storage,
+        *,
+        limit_bytes: Callable[[], int],
+        monotonic: Callable[[], float] = time.monotonic,
+        start_thread: bool = True,
+    ) -> None:
+        self.storage = storage
+        self.directory = os.path.join(storage.root.tmp_dir, "archives")
+        self._limit_bytes = limit_bytes
+        self._monotonic = monotonic
+        self._start_thread = start_thread
+        self._lock = threading.Lock()
+        self._archives: dict[str, Archive] = {}
+
+    # ------------------------------------------------------------ 開始
+
+    def start(
+        self,
+        *,
+        owner: str,
+        actor: str,
+        base: Sequence[str],
+        names: Sequence[str],
+        zip_name: str,
+        place: tuple = (),
+    ) -> Archive:
+        """base 是所在資料夾（雲端資料夾裡的完整位置），names 是裡面選的項目。"""
+        base = tuple(base)
+        if not isinstance(names, (list, tuple)) or not names:
+            raise BadRequest("names 要是不是空的清單")
+        if len(names) > MAX_NAMES:
+            raise BadRequest(f"一次最多 {MAX_NAMES} 項")
+        if len(set(names)) != len(names) or not all(isinstance(name, str) for name in names):
+            raise BadRequest("names 裡要是不重複的名稱")
+        targets = []
+        for name in names:
+            if "/" in name:
+                raise BadRequest("names 只放名稱，不放路徑")
+            target = self.storage.resolve((*base, name))  # 會檢查名稱（不能是 ..、阿舍雲自己的資料夾）
+            if not target.exists:
+                raise NotFound(f"找不到：{name}")
+            targets.append((name, target.path))
+        files = list(_collect(targets))
+        total = sum(size for _arc, _path, size in files)
+        limit = self._limit_bytes()
+        if total > limit:
+            raise ArchiveTooLarge(
+                f"選的檔案加起來太大：上限 {_fmt(limit)}，這次選了 {_fmt(total)}",
+                limit=limit,
+                size=total,
+            )
+        self.purge()
+        with self._lock:
+            if any(item.owner == owner and item.state == "building" for item in self._archives.values()):
+                raise ArchiveBusy("你已經有一個在打包了，等它好了再試")
+            # 先留硬碟空間（壓縮後不會比壓縮前大太多；不夠就跟上傳一樣回 disk_full）。
+            self.storage.reserve_scratch(total)
+            archive_id = secrets.token_urlsafe(16)
+            os.makedirs(self.directory, exist_ok=True)
+            path = os.path.join(self.directory, archive_id + ".zip")
+            self.storage.claim_tmp(path)
+            archive = Archive(archive_id, owner, actor, zip_name, total, len(names), path, place=place)
+            self._archives[archive_id] = archive
+        if self._start_thread:
+            threading.Thread(target=self._build, args=(archive, files), name="archive", daemon=True).start()
+        else:
+            self._build(archive, files)
+        return archive
+
+    def _build(self, archive: Archive, files: list[tuple[str, str, int]]) -> None:
+        try:
+            with zipfile.ZipFile(archive.path, "w", allowZip64=True) as zf:
+                for arcname, path, size in files:
+                    method = zipfile.ZIP_STORED if _extension(arcname) in STORED_EXTENSIONS else zipfile.ZIP_DEFLATED
+                    if path is None:  # 空的資料夾
+                        zf.writestr(zipfile.ZipInfo(arcname + "/"), b"")
+                        continue
+                    info = zipfile.ZipInfo.from_file(path, arcname)
+                    info.compress_type = method
+                    with open(path, "rb") as source, zf.open(info, "w", force_zip64=size > 0x7FFFFFFF) as target:
+                        while True:
+                            chunk = source.read(CHUNK)
+                            if not chunk:
+                                break
+                            target.write(chunk)
+                            with self._lock:
+                                archive.done += len(chunk)
+            with self._lock:
+                archive.state = "ready"
+                archive.done = archive.total
+                archive.finished_at = self._monotonic()
+        except Exception as exc:  # noqa: BLE001  打包失敗：告訴網頁，暫存刪掉
+            log.warning("打包失敗：%s", exc)
+            with self._lock:
+                archive.state = "failed"
+                archive.error = "打包失敗（檔案可能正在被使用或剛被移走），請再試一次"
+                archive.finished_at = self._monotonic()
+            self._drop_file(archive)
+
+    # ------------------------------------------------------------ 查詢與下載
+
+    def get(self, archive_id: str, owner: str) -> Archive:
+        with self._lock:
+            archive = self._archives.get(archive_id)
+        if archive is None or archive.owner != owner:
+            raise NotFound("找不到這個打包（可能已經過期或拿走了）")
+        return archive
+
+    def require_ready(self, archive_id: str, owner: str) -> Archive:
+        archive = self.get(archive_id, owner)
+        if archive.state != "ready":
+            raise Conflict("還沒打包好")
+        return archive
+
+    def open(self, archive_id: str):
+        """下載票兌換時：打開做好的 zip。回傳 (archive, 檔案)；拿走之後（on_close）呼叫 taken。"""
+        with self._lock:
+            archive = self._archives.get(archive_id)
+            if archive is None or archive.state != "ready":
+                raise NotFound("這個打包已經過期或拿走了，請重新打包")
+            archive.state = "taken"
+            archive.finished_at = self._monotonic()
+        try:
+            return archive, open(archive.path, "rb")
+        except OSError:
+            self._drop_file(archive)
+            raise NotFound("這個打包已經不在了，請重新打包") from None
+
+    def taken(self, archive: Archive) -> None:
+        self._drop_file(archive)
+
+    # ------------------------------------------------------------ 清理
+
+    def purge(self) -> int:
+        """做好太久沒人拿的刪掉；結束很久的狀態也忘掉。"""
+        now = self._monotonic()
+        stale: list[Archive] = []
+        with self._lock:
+            for archive_id, archive in list(self._archives.items()):
+                if archive.finished_at is None:
+                    continue
+                age = now - archive.finished_at
+                if archive.state == "ready" and age > READY_TTL:
+                    archive.state = "expired"
+                    stale.append(archive)
+                elif archive.state in ("failed", "taken", "expired") and age > FINISHED_KEEP:
+                    del self._archives[archive_id]
+        for archive in stale:
+            self._drop_file(archive)
+        return len(stale)
+
+    def _drop_file(self, archive: Archive) -> None:
+        with contextlib.suppress(OSError):
+            os.remove(archive.path)
+        self.storage.release_tmp(archive.path)
+        with self._lock:
+            reserved, archive.reserved = archive.reserved, False
+        if reserved:
+            self.storage.release_scratch(archive.total)
+
+    def close(self) -> None:
+        with self._lock:
+            archives = list(self._archives.values())
+            self._archives.clear()
+        for archive in archives:
+            if archive.state != "building":
+                self._drop_file(archive)
+
+
+def _collect(targets: Sequence[tuple[str, str]]):
+    """(zip 裡的路徑, 檔案的位置或 None＝空資料夾, 大小)。不跟隨連結。"""
+    for name, path in targets:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if is_link(st):
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            yield name, path, st.st_size
+            continue
+        stack = [(name, path)]
+        while stack:
+            arc, current = stack.pop()
+            try:
+                with os.scandir(current) as iterator:
+                    entries = sorted(iterator, key=lambda entry: entry.name)
+            except OSError:
+                continue
+            if not entries:
+                yield arc, None, 0
+            for entry in entries:
+                try:
+                    entry_stat = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_link(entry_stat):
+                    continue
+                child = f"{arc}/{entry.name}"
+                if stat.S_ISDIR(entry_stat.st_mode):
+                    stack.append((child, entry.path))
+                else:
+                    yield child, entry.path, entry_stat.st_size
+
+
+def _extension(name: str) -> str:
+    _, dot, ext = name.rpartition(".")
+    return ext.lower() if dot else ""
+
+
+def _fmt(size: int) -> str:
+    from arthur_drive_host.core import rules
+
+    return rules.format_bytes(size)

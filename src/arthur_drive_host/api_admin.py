@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 from flask import Flask, g, request
 
-from arthur_drive_host import PROTOCOL_VERSION, __version__
+from arthur_drive_host import PROTOCOL_VERSION, __version__, thumbs
 from arthur_drive_host.access import REASON_NAMES
 from arthur_drive_host.api_common import error, install_common, read_json
 from arthur_drive_host.api_program import receive_upload
@@ -138,7 +138,8 @@ def create_admin_app(service: Service) -> Flask:
 
     @app.get("/admin/v1/ping")
     def ping():
-        return {"service": "arthur-drive", "version": __version__, "state": service.state, "pid": os.getpid()}
+        return {"service": "arthur-drive", "version": __version__, "state": service.state, "pid": os.getpid(),
+                "thumbnails": thumbs.available()}
 
     @app.post("/admin/v1/shutdown")
     def shutdown():

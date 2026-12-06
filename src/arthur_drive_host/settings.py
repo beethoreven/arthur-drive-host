@@ -223,6 +223,11 @@ class Settings:
         return origins + [origin for origin in self.web_origins if origin not in origins]
 
     @property
+    def archive_limit_bytes(self) -> int:
+        """網頁一次打包下載的上限（壓縮前的合計）。"""
+        return self.get_int("archive_limit_gb") * rules.GB
+
+    @property
     def min_app_version(self) -> str | None:
         """App 的最低可用版本（x.y.z）；None＝不限。低於這個版本的 App 送來的請求回 426（ping 除外）。"""
         return self.get("min_app_version")

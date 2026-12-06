@@ -46,6 +46,7 @@ SETTING_LIMITS: dict[str, tuple[int, int, int]] = {
     # 開機後偶爾就綁不上。
     "private_port": (1024, 65535, 47421),
     "public_port": (1024, 65535, 47422),
+    "archive_limit_gb": (1, 100, 2),
 }
 SETTING_NAMES = {
     "quota_gb": "空間上限（GB）",
@@ -54,6 +55,7 @@ SETTING_NAMES = {
     "trash_retention_days": "垃圾桶保留天數（0＝不自動清）",
     "private_port": "私人入口的埠號",
     "public_port": "公開入口的埠號",
+    "archive_limit_gb": "網頁打包下載的上限（GB，壓縮前）",
 }
 
 # 有傳輸在進行就撐住不睡。傳完之後再撐 TRANSFER_LINGER：程式與網頁常常一個檔案接一個傳，

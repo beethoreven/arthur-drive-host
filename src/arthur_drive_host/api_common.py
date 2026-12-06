@@ -128,7 +128,7 @@ def send_file(
 ) -> Response:
     """把開著的檔案送出去：支援 Range 與 If-Range，一律 nosniff 與 Content-Security-Policy: sandbox。
 
-    下載中撐住不睡，伺服器關閉回應時結束。不用 call_on_close：direct_passthrough 的回應
+    下載中撐住不睡，伺服器關閉回應時結束。on_close 在回應結束時呼叫，沒送出內容就被拒絕（416）時也呼叫。不用 call_on_close：direct_passthrough 的回應
     會原樣交給伺服器，伺服器只呼叫內容本身的 close()，登記的函式不會被呼叫。
     """
     try:
@@ -148,11 +148,15 @@ def send_file(
         response = response.make_conditional(request.environ, accept_ranges=True, complete_length=st.st_size)
     except RequestedRangeNotSatisfiable:
         handle.close()
+        if on_close is not None:
+            on_close()
         rejected = error(416, "range_not_satisfiable", "要求的範圍超出檔案大小")
         rejected.headers["Content-Range"] = f"bytes */{st.st_size}"
         return rejected
     except BaseException:
         handle.close()
+        if on_close is not None:
+            on_close()
         raise
     service.activity.begin()
     callbacks = [service.activity.end]

@@ -21,6 +21,7 @@ import contextlib
 import ipaddress
 import json
 import logging
+import os
 import re
 import threading
 from typing import TYPE_CHECKING
@@ -42,7 +43,7 @@ from arthur_drive_host.access import (
     NoAccess,
     Principal,
 )
-from arthur_drive_host.api_common import error, install_common, read_json, send_file
+from arthur_drive_host.api_common import error, etag_for, install_common, read_json, send_file
 from arthur_drive_host.api_program import receive_upload
 from arthur_drive_host.auth_google import LoginRejected, LoginUnavailable
 from arthur_drive_host.awake import schedule_report
@@ -51,6 +52,7 @@ from arthur_drive_host.core.paths import join_path, split_path
 from arthur_drive_host.db import BATCH, EVENT_CONTEXT, Batch
 from arthur_drive_host.limits import KeyedRateLimit, RateLimit, RejectionLog, Tickets
 from arthur_drive_host.resumable import Pending
+from arthur_drive_host.thumbs import NoThumbnail
 from arthur_drive_host.storage import (
     SHA256_PATTERN,
     BadRequest,
@@ -78,6 +80,7 @@ RESUMABLE_CONTENT_TYPE = "application/offset+octet-stream"
 BATCH_ID = re.compile(r"^[0-9A-Za-z-]{8,64}$")
 BATCH_ROOT_MAX = 2000
 LOCAL_ADDRESSES = ("127.0.0.1", "::1")
+ARCHIVE_ROOT_NAME = "阿舍雲"
 
 
 class Unauthorized(StorageError):
@@ -114,6 +117,10 @@ class PreviewUnsupported(StorageError):
     status, code = 415, "preview_unsupported"
 
 
+class ThumbnailUnavailable(StorageError):
+    status, code = 415, "no_thumbnail"
+
+
 def create_web_app(
     service: Service,
     *,
@@ -142,6 +149,8 @@ def create_web_app(
     tickets = Tickets(rules.TICKET_TTL.total_seconds())
     folder_quotas = service.require_folder_quotas()
     resumable = service.require_resumable()
+    thumbnails = service.require_thumbnails()
+    archives = service.require_archives()
 
     # ------------------------------------------------------------ 每個請求的前後
 
@@ -592,6 +601,85 @@ def create_web_app(
         service.events.record(principal.actor, "preview", target.display, size=target.size)
         return send_file(service, handle, name, mimetype=kind[1], attachment=False)
 
+    @app.get("/web/v1/spaces/<space>/thumbnail/<path:subpath>")
+    def thumbnail(space: str, subpath: str):
+        """大圖示模式的縮圖（長邊 320px 的 WebP）。權限跟預覽一樣；做不出來回 415 no_thumbnail。不記活動紀錄。"""
+        principal = require_principal()
+        grant = authorize(principal, space, split_path(subpath), READ)
+        target = storage.resolve(grant.segments)
+        if not target.is_file:
+            raise ThumbnailUnavailable("這不是檔案")
+        try:
+            st = os.stat(target.path)
+        except OSError:
+            raise NotFound("找不到這個檔案") from None
+        etag = etag_for(st)
+        headers = {"ETag": f'"{etag}"', "Cache-Control": "private, max-age=86400"}
+        if etag in [tag.strip().strip('"').removeprefix("W/").strip('"') for tag in request.headers.get("If-None-Match", "").split(",")]:
+            return Response(status=304, headers=headers)
+        try:
+            data = thumbnails.get(grant.segments, target.path, st.st_size, st.st_mtime_ns)
+        except NoThumbnail:
+            raise ThumbnailUnavailable("這個檔案沒有縮圖") from None
+        response = Response(data, mimetype="image/webp", headers=headers)
+        response.headers["Content-Security-Policy"] = "sandbox"
+        return response
+
+    # ------------------------------------------------------------ 打包下載（網頁一次下載很多個）
+
+    def zip_name(principal: Principal, space: str, grant: Grant) -> str:
+        if grant.relative:
+            name = grant.relative[-1]
+        elif space == OWNER_SPACE:
+            name = ARCHIVE_ROOT_NAME
+        else:
+            name = space_name(principal, space) or ARCHIVE_ROOT_NAME
+        return f"{name}.zip"
+
+    @app.post("/web/v1/spaces/<space>/archives")
+    def archive_start(space: str):
+        principal = require_principal()
+        body = read_json()
+        base = body.get("base", "")
+        if not isinstance(base, str):
+            raise BadRequest("base 要是字串")
+        grant = authorize(principal, space, split_path(base), READ)
+        if not storage.resolve(grant.segments).is_dir:
+            raise Conflict("base 要是資料夾")
+        archive = archives.start(
+            owner=upload_owner(principal),
+            actor=principal.actor,
+            base=grant.segments,
+            names=body.get("names"),
+            zip_name=zip_name(principal, space, grant),
+            place=(space, grant.relative),
+        )
+        return {"id": archive.id}, 202
+
+    @app.get("/web/v1/archives/<archive_id>")
+    def archive_status(archive_id: str):
+        principal = require_principal()
+        return archives.get(archive_id, upload_owner(principal)).to_dict()
+
+    @app.post("/web/v1/archives/<archive_id>/ticket")
+    def archive_ticket(archive_id: str):
+        principal = require_principal()
+        archive = archives.require_ready(archive_id, upload_owner(principal))
+        space, relative = archive.place
+        try:
+            code = tickets.issue(
+                principal_kind=principal.kind,
+                email=principal.email,
+                session_id=principal.session_id,
+                link_id=principal.link.id if principal.link is not None else None,
+                space=space,
+                relative=relative,
+                archive=archive.id,
+            )
+        except OverflowError:
+            raise RateLimited("下載的請求太多，稍後再試", retry_after=60) from None
+        return {"url": f"/web/v1/download/{code}", "expires_in": int(rules.TICKET_TTL.total_seconds())}
+
     @app.post("/web/v1/spaces/<space>/tickets")
     def ticket(space: str):
         principal = require_principal()
@@ -647,6 +735,23 @@ def create_web_app(
                 raise NoAccess("你的帳號已被停用")
             principal = access.user_principal(email)
         grant = authorize(principal, ticket_info.space, ticket_info.relative, READ)
+        if ticket_info.archive is not None:
+            # 打包下載：打包之後權限可能被收回，上面照樣驗過那個資料夾；只有發起的人拿得到。
+            archive, handle = archives.open(ticket_info.archive)
+            if archive.owner != upload_owner(principal):
+                handle.close()
+                archives.taken(archive)
+                raise TicketInvalid("這個下載不是你的")
+            try:
+                service.events.record(
+                    principal.actor, "download_archive", join_path(grant.segments), count=archive.count, size=archive.total
+                )
+            except BaseException:
+                handle.close()
+                archives.taken(archive)
+                raise
+            return send_file(service, handle, archive.zip_name, mimetype="application/zip",
+                             on_close=lambda: archives.taken(archive))
         target = storage.resolve(grant.segments)
         handle = storage.open_read(target)
         with in_batch(ticket_info.batch):

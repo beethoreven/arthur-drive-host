@@ -246,6 +246,23 @@ App 傳大檔時網路常會斷，所以網頁入口另外有一套可以接續�
 - 只有開這個上傳的那個身分（同一個帳號；經由連結時還要同一條連結）能接著送或放棄；每次 `PATCH` 都重新檢查權限：傳到一半分享被收回、連結被停用，就送不下去。
 - 預留算進空間上限，不會傳到最後才發現放不下。
 
+### 縮圖與打包下載（網頁與 App 用）
+
+| 請求 | 用途 |
+| --- | --- |
+| `GET /web/v1/spaces/<空間>/thumbnail/<路徑>` | 圖片的縮圖：WebP，長邊 320px。`ETag` 跟著原檔的大小與修改時間，帶 `If-None-Match` 對得上回 304；做不出來（不是圖片、太大、壞檔）回 415 `no_thumbnail`。不記活動紀錄。 |
+| `POST /web/v1/spaces/<空間>/archives` | 把 `base` 底下的 `names` 打包成 zip：先算總大小，超過「網頁打包下載的上限」回 413 `archive_too_large`（帶 `limit`、`size`），空間不夠回 `disk_full`，自己已經有一份在打包回 409 `archive_busy`；通過回 202 與編號，在背景打包。 |
+| `GET /web/v1/archives/<編號>` | 打包的進度：`state`（`building`、`ready`、`failed`）、`done`、`total`。只有發起的人看得到。 |
+| `POST /web/v1/archives/<編號>/ticket` | 做好之後換一次性下載票，檔名是 `<base 的名稱>.zip`（根目錄是 `阿舍雲.zip`）。下載完就刪掉暫存，記一筆 `download_archive`。 |
+
+- 縮圖放在設定資料夾的 `thumbs\`，30 天沒用的刪掉，總共超過 500 MB 時從最久沒用的開始刪；硬碟空間低於下限時不存。超過一億像素的圖片不做（解開之前就先檢查）。
+- 打包的暫存放在 `.arthur-drive\tmp\archives`，開始前先預留整個大小，跟上傳一樣算進硬碟剩餘空間的檢查。zip 裡的檔名用 UTF-8（有 UTF-8 旗標），超過 4 GB 的檔案用 ZIP64；已經壓縮過的格式（相片、影片、zip）直接存，不再壓。不跟著捷徑與連結走。
+
+### 批次紀錄與強制更新
+
+- 一次上傳整個資料夾、一次下載很多個檔案時，用戶端在每個請求帶 `X-Arthur-Batch: <UUID>` 與 `X-Arthur-Batch-Root: <整個路徑用 encodeURIComponent 編碼>`（網頁的 PUT、App 的可接續上傳、App 的下載票）。同一個人同一批合併成一筆 `upload_folder` 或 `download_batch`，路徑是批次的根，`detail` 帶 `count` 與 `size`。
+- `min_app_version`（管理入口的設定，空白或 `x.y.z`）：User-Agent 是 `ArthurDriveApp/<版本>` 而且版本比它舊的請求回 426 `app_too_old`（帶 `min`）。`ping` 永遠不擋，而且帶這個值，App 據此提示更新。
+
 ### 空間上限：經手的即時加減，定期整個掃一次
 
 - 範圍 100–1000 GB，預設 500 GB，只寫在 `core/rules.py` 一處；阿舍雲管理向服務問範圍來畫設定畫面，範圍外的值會被拒絕。其他可以調的數字也在那裡：硬碟至少要留的空間（預設 20 GB）、別人上傳的單檔上限（預設 1 GB）、垃圾桶保留天數（預設 0＝不自動清，由你自己清；升級時還是舊預設 30 天的改成 0）、兩個入口的埠號。
@@ -423,7 +440,9 @@ arthur-drive-host/
 - 服務不把路徑轉成 NFC。用戶端模組與網頁送出前會轉（macOS 的檔名是 NFD）；阿舍雲管理跟檔案總管一樣保留磁碟上原本的名稱；直接呼叫 API 的程式要自己轉，不然同一個名字會有兩種寫法。
 - 覆蓋到一半當機（垃圾桶的硬連結建好了、新檔還沒換上去），用量會多算一次舊檔，直到下一次重新計算。
 - PUT 在讀內容之前被拒絕時，伺服器送出回應就關連線（cheroot 不會先把剩下的內容讀完再關），用戶端偶爾讀不到拒絕的回應、只看到連線中斷。上傳前的檢查已經擋掉絕大多數情況，這只會發生在兩步之間空間剛好被用完時。
-- 公開入口沒登入的請求只有全域的次數上限：有人一直送登入請求時，所有人都暫時登入不了（已經登入的人不受影響），一直送其他沒登入的請求時，還沒登入的人也會暫時被擋（拿著有效連結的請求另外照連結各自計算，不受影響）。等確認 Funnel 會帶訪客的位址再改成每個位址各自計算。
+- 公開入口沒登入的請求照訪客的位址各自計算（每個位址每分鐘 120 次），另外還有全域的上限（每分鐘 600 次）。位址取自 `X-Forwarded-For` 最右邊的一個，而且只在請求是從本機（Tailscale 的轉送）來的時候才信；還沒實測 Funnel 實際怎麼帶這個標頭。Funnel 沒帶時，所有訪客會算成同一個位址，跟以前只有全域上限一樣：有人一直送沒登入的請求，還沒登入的人會暫時被擋（已經登入的人、拿著有效連結的請求不受影響）。
+- 批次上傳與批次下載合併成一筆紀錄，用的是記憶體裡的對照（保留 24 小時）：服務在批次進行中重新啟動，之後的檔案會另外合併成新的一筆。
+- 網頁的打包下載：同一個人一次只能打包一份；做好之後 1 小時內沒下載就刪掉；服務重新啟動，打包中與還沒下載的都會不見，要重新打包。
 - 一次性下載票只放在記憶體裡，服務重新啟動後還沒用的票全部失效（本來就只有 60 秒）。
 - 直接在檔案總管搬動或改名分享中的項目，分享會停用，要到阿舍雲管理重新套用（活動紀錄會記下那次搬動，但分享不會跟著移）。
 - 檔案總管的改動：服務登記自己的寫入之後 10 秒內，同一個位置上別的程式做的改動會被當成服務自己的而不記；一次刪掉的很多個項目只記一筆，要從「垃圾桶」頁一項一項救回；暫存檔換名合併的判斷看的是 2 秒內的事件，存得很慢的軟體可能記成「刪除＋新增」。
@@ -870,6 +889,23 @@ Large uploads from the app often lose the connection, so the web entrance also o
 - Only the identity that opened the upload (the same account, and for links the same link) can continue or cancel it, and every `PATCH` checks permission again: if a share is revoked or a link disabled mid-upload, it cannot continue.
 - The reservation counts toward the quota, so an upload does not find out at the very end that it does not fit.
 
+### Thumbnails and zip downloads (for the web and the app)
+
+| Request | Purpose |
+| --- | --- |
+| `GET /web/v1/spaces/<space>/thumbnail/<path>` | An image's thumbnail: WebP, 320px on the long side. The `ETag` follows the original's size and modification time, and a matching `If-None-Match` gets 304; when no thumbnail can be made (not an image, too large, damaged) the answer is 415 `no_thumbnail`. Not recorded in the activity log. |
+| `POST /web/v1/spaces/<space>/archives` | Pack `names` under `base` into a zip: the total size is counted first; over the "web zip download limit" the answer is 413 `archive_too_large` (with `limit` and `size`), without disk space `disk_full`, and with an archive of your own already being built 409 `archive_busy`; otherwise 202 with an ID, and packing runs in the background. |
+| `GET /web/v1/archives/<id>` | Packing progress: `state` (`building`, `ready`, `failed`), `done`, `total`. Visible only to the person who started it. |
+| `POST /web/v1/archives/<id>/ticket` | Once ready, exchange for a one-time download ticket; the file is named `<base name>.zip` (`阿舍雲.zip` for the root). After the download the temporary file is deleted and one `download_archive` entry is recorded. |
+
+- Thumbnails are kept in the settings folder's `thumbs\`; ones unused for 30 days are deleted, and beyond 500 MB in total the least recently used go first; nothing is stored while disk space is below the minimum. Images over 100 million pixels are skipped (checked before decoding).
+- Archives are built in `.arthur-drive\tmp\archives`; their whole size is reserved first and counts in the free disk space check like uploads. Names in the zip are UTF-8 (with the UTF-8 flag), files over 4 GB use ZIP64, and already compressed formats (photos, videos, zips) are stored rather than compressed again. Shortcuts and links are not followed.
+
+### Batch log entries and forced updates
+
+- When a whole folder is uploaded or many files are downloaded at once, the client sends `X-Arthur-Batch: <UUID>` and `X-Arthur-Batch-Root: <the whole path, encodeURIComponent-encoded>` with each request (the web's PUT, the app's resumable uploads, the app's download tickets). One person's batch is merged into one `upload_folder` or `download_batch` entry whose path is the batch root, with `count` and `size` in `detail`.
+- `min_app_version` (an admin setting, empty or `x.y.z`): requests whose User-Agent is `ArthurDriveApp/<version>` with an older version get 426 `app_too_old` (with `min`). `ping` is never blocked and carries this value, so the app can prompt for an update.
+
 ### Storage quota: live adjustments for what passes through, full recounts at set times
 
 - The range is 100–1000 GB with a default of 500 GB, written in exactly one place, `core/rules.py`; the manager asks the service for the range to draw its settings screen, and out-of-range values are rejected. The other adjustable numbers live there too: the free space the disk must keep (default 20 GB), the per-file limit for uploads by others (default 1 GB), the trash retention (default 0 = never purged automatically, you empty it yourself; on upgrade a value still at the old default of 30 days becomes 0), and the two entrances' ports.
@@ -1047,7 +1083,9 @@ arthur-drive-host/
 - The service doesn't convert paths to NFC. The client module and the web app do before sending (macOS file names are NFD); the manager keeps names as they are on disk, as File Explorer does; programs calling the API directly have to convert themselves, or one name can have two spellings.
 - A crash in the middle of an overwrite (the trash hard link made, the new file not yet swapped in) counts the old file twice in usage until the next recount.
 - When a PUT is rejected before its content is read, the server closes the connection right after the response (cheroot doesn't read the rest of the body before closing), so the client occasionally misses the rejection and only sees the connection drop. The pre-upload check catches almost every case; this only happens when the space runs out between the two steps.
-- Anonymous requests on the public entrance have only global rate limits: while someone keeps sending sign-in requests, nobody can sign in for the moment (people already signed in are unaffected), and while someone keeps sending other anonymous requests, people not yet signed in are blocked for the moment too (requests with a valid link are counted per link instead and are unaffected). Once it is confirmed that Funnel passes on the visitor's address, the limits can count per address.
+- Anonymous requests on the public entrance are counted per visitor address (120 a minute per address), plus a global limit (600 a minute). The address is the rightmost `X-Forwarded-For` value, trusted only when the request comes from this computer (Tailscale's proxy); how Funnel actually sends that header has not been tested live. If Funnel sends none, every visitor counts as the same address, which is the same as the old global-only limit: while someone keeps sending anonymous requests, people not yet signed in are blocked for the moment (people already signed in and requests with a valid link are unaffected).
+- Batch uploads and batch downloads are merged into one log entry using an in-memory map (kept for 24 hours): if the service restarts mid-batch, later files are merged into a new entry.
+- Web zip downloads: one archive at a time per person; a finished archive not downloaded within 1 hour is deleted; a service restart loses archives being built or not yet downloaded, so they have to be requested again.
 - One-time download tickets live only in memory, so a service restart invalidates every unused ticket (they only last 60 seconds anyway).
 - Moving or renaming a shared item directly in File Explorer disables the share; reapply it in the manager (the activity log records the move, but the share does not follow it).
 - File Explorer's changes: for 10 seconds after the service registers one of its own writes, changes another program makes at the same location are taken as the service's own and not recorded; many items deleted at once are recorded as one entry, so restore them one by one from the trash page; merging temporary-file renames looks at events within 2 seconds, so a very slow save may be recorded as a delete plus an add.

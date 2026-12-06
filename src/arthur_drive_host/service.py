@@ -18,6 +18,7 @@ import threading
 from collections.abc import Callable
 
 from arthur_drive_host.access import Access, Links, People, Shares
+from arthur_drive_host.archives import Archives
 from arthur_drive_host.authz import Apps
 from arthur_drive_host.awake import Activity, AwakeManager, PowerBackend, ThreadPower, WindowsPower
 from arthur_drive_host.backup import Backups
@@ -33,6 +34,7 @@ from arthur_drive_host.server import HttpServer, PortUnavailable
 from arthur_drive_host.sessions import Sessions
 from arthur_drive_host.settings import Settings
 from arthur_drive_host.storage import Conflict, Listener, Storage, StorageError
+from arthur_drive_host.thumbs import Thumbnails
 from arthur_drive_host.timeutil import to_iso, utcnow
 
 log = logging.getLogger(__name__)
@@ -210,6 +212,8 @@ class Service:
         self.links: Links | None = None
         self.folder_quotas: FolderQuotas | None = None
         self.resumable: ResumableUploads | None = None
+        self.thumbnails: Thumbnails | None = None
+        self.archives: Archives | None = None
         self.deleted: DeletedItems | None = None
         self.explorer: ExplorerWatcher | None = None
         self.keeper: RecycleKeeper | None = None
@@ -250,6 +254,16 @@ class Service:
         if self.resumable is None:
             raise SetupRequired(self.setup_problem or "還沒設定雲端資料夾")
         return self.resumable
+
+    def require_thumbnails(self) -> Thumbnails:
+        if self.thumbnails is None:
+            raise SetupRequired(self.setup_problem or "還沒設定雲端資料夾")
+        return self.thumbnails
+
+    def require_archives(self) -> Archives:
+        if self.archives is None:
+            raise SetupRequired(self.setup_problem or "還沒設定雲端資料夾")
+        return self.archives
 
     def require_folder_backup(self) -> FolderBackup:
         if self.folder_backup is None:
@@ -392,7 +406,16 @@ class Service:
             self.power = power
             self.activity = activity = Activity(on_change=power.signal, clock=self.clock)
             self.folder_backup = folder_backup
-            self.maintenance = Maintenance(storage, extra=[self.sessions.purge_expired, resumable.purge_expired])
+            self.thumbnails = Thumbnails(
+                os.path.join(self.home.path, "thumbs"),
+                disk_free=lambda path: storage._disk_free(path),
+                min_free=lambda: self.settings.min_free_disk_bytes,
+            )
+            self.archives = Archives(storage, limit_bytes=lambda: self.settings.archive_limit_bytes)
+            self.maintenance = Maintenance(
+                storage,
+                extra=[self.sessions.purge_expired, resumable.purge_expired, self.thumbnails.prune, self.archives.purge],
+            )
             self.awake = AwakeManager(
                 self.settings, self.activity, power, clock=self.clock, on_window_start=self.maintenance.trigger
             )
@@ -473,6 +496,11 @@ class Service:
             self.power.close()
         if self.resumable is not None:
             self.resumable.close()
+        if self.thumbnails is not None:
+            self.thumbnails.close()
+        if self.archives is not None:
+            self.archives.close()
+        self.thumbnails = self.archives = None
         self.private_port = self.public_port = None
         self.root = self.storage = self.shares = self.links = self.access = None
         self.folder_quotas = self.deleted = self.resumable = self.folder_backup = None

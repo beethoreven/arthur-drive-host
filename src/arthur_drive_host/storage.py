@@ -412,6 +412,8 @@ class Storage:
         # 掃描期間經手的增減：掃完覆蓋計數時加回去，不會被掃描結果蓋掉。
         self._scan_delta: int | None = None
         self._reserved = 0
+        self._scratch = 0
+        """服務自己的暫存（網頁的打包下載）預留的硬碟空間：只算硬碟剩下的空間，不算進雲端硬碟的空間上限。"""
         self._active_tmp: set[str] = set()
         self._locks = PathLocks()
         self.listeners: list[Listener] = []
@@ -454,6 +456,12 @@ class Storage:
         with self._space_lock:
             active = set(self._active_tmp)
         removed = 0
+        archives = os.path.join(self.root.tmp_dir, "archives")
+        if "archives" in names:
+            # 打包下載的資料夾本身留著，裡面沒在用的（做好太久、服務上次留下的）才刪。
+            names = [name for name in names if name != "archives"]
+            with contextlib.suppress(OSError):
+                names += [os.path.join("archives", name) for name in os.listdir(archives)]
         for name in names:
             path = os.path.join(self.root.tmp_dir, name)
             if path in active:
@@ -734,6 +742,30 @@ class Storage:
         with self._space_lock:
             self._reserved -= size
 
+    def reserve_scratch(self, size: int) -> None:
+        """服務自己的暫存要用 size 位元組的硬碟（不算進空間上限）。硬碟會低於「至少要留的空間」就丟 DiskFull。"""
+        with self._space_lock:
+            free = self._disk_free(self.root.path) - self._reserved - self._scratch
+            if free - size < self.settings.min_free_disk_bytes:
+                raise DiskFull(
+                    f"硬碟的空間不夠：要先留 {rules.format_bytes(size)} 給打包用，"
+                    f"硬碟至少要留 {rules.format_bytes(self.settings.min_free_disk_bytes)}"
+                )
+            self._scratch += size
+
+    def release_scratch(self, size: int) -> None:
+        with self._space_lock:
+            self._scratch = max(0, self._scratch - size)
+
+    def claim_tmp(self, path: str) -> None:
+        """暫存區裡這個檔案正在用：清暫存區時不要刪。"""
+        with self._space_lock:
+            self._active_tmp.add(path)
+
+    def release_tmp(self, path: str) -> None:
+        with self._space_lock:
+            self._active_tmp.discard(path)
+
     def commit_prepared(
         self,
         segments: Sequence[str],
@@ -997,7 +1029,7 @@ class Storage:
             reserved=self._reserved,
             incoming=incoming,
             quota=self.settings.quota_bytes,
-            disk_free=self._disk_free(self.root.path),
+            disk_free=self._disk_free(self.root.path) - self._scratch,
             min_free=self.settings.min_free_disk_bytes,
         )
         if not verdict.ok:

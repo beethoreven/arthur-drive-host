@@ -145,6 +145,9 @@ def check_running(proc: subprocess.Popen, token: str) -> int:
 
     admin = f"http://127.0.0.1:{ports['ARTHUR_DRIVE_ADMIN_PORT']}"
     expect("管理入口", f"{admin}/admin/v1/ping", token)
+    _, body = call(f"{admin}/admin/v1/ping", token)
+    if body.get("thumbnails") is not True:
+        raise SmokeFailure("做不出縮圖：打包時漏了 Pillow 或它的 JPEG／WebP 支援")
     # 私人入口要程式的金鑰：照阿舍雲管理的做法建一個程式（順便確認資料庫寫得進去）。
     status, created = call(f"{admin}/admin/v1/apps", token, method="POST", body={"name": "smoke"})
     if status != 201 or not created.get("key"):
