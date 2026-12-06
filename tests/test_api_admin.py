@@ -225,9 +225,11 @@ def test_file_actions_keep_shares_and_trash_in_step(admin, service, data_dir, ph
     assert not service.shares.list()[0].active, "經過阿舍雲刪掉的項目，分享跟著停用"
     trash = admin("GET", "/admin/v1/trash").json
     assert [item["id"] for item in trash["items"]] == [deleted["trash_id"]] and trash["retention_days"] == 0, "預設不自動清"
-    assert admin("POST", f"/admin/v1/trash/{deleted['trash_id']}/restore").status_code == 200
+    assert admin("POST", f"/admin/v1/trash/{deleted['trash_id']}/restore").status_code == 409, "會恢復分享：先問"
+    restore = admin("POST", f"/admin/v1/trash/{deleted['trash_id']}/restore", json={"restore_access": True})
+    assert restore.status_code == 200
     assert (data_dir / "整理" / "照片" / "a.jpg").is_file()
-    assert service.shares.list()[0].active, "從垃圾桶救回，分享跟著恢復"
+    assert service.shares.list()[0].active, "從垃圾桶救回，選了一起恢復，分享跟著恢復"
 
     assert admin("POST", "/admin/v1/files/delete", json={"path": ""}).status_code == 400, "不能刪根目錄"
     assert admin("POST", "/admin/v1/files/nothing", json={}).status_code == 404
@@ -256,6 +258,28 @@ def test_trash_purge_and_empty(admin, data_dir):
     assert admin("POST", "/admin/v1/trash/empty").json == {"removed": 1}
     assert admin("GET", "/admin/v1/trash").json["items"] == []
     assert admin("POST", f"/admin/v1/trash/{second}/restore").status_code == 404
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_restoring_a_shared_folder_asks_before_its_shares_come_back(admin, service, photos, keep):
+    """刪掉分享的資料夾再救回：分享會跟著恢復，所以先問（用刪除來收回權限的話，救回時權限會悄悄回來）。"""
+    service.shares.create(("相片",), FRIEND, "viewer", actor="test")
+    admin("POST", "/admin/v1/files/delete", json={"path": "相片"})
+    [item] = admin("GET", "/admin/v1/deleted").json["items"]
+    asked = admin("POST", "/admin/v1/deleted/restore", json={"id": item["id"]})
+    assert asked.status_code == 409 and asked.json["error"] == "access_will_return"
+    assert asked.json["shares"] == 1 and asked.json["links"] == 0 and "1 筆分享" in asked.json["message"]
+    assert not (photos / "a.jpg").exists(), "還沒救回"
+    done = admin("POST", "/admin/v1/deleted/restore", json={"id": item["id"], "restore_access": keep})
+    assert done.status_code == 200 and (photos / "a.jpg").exists()
+    assert bool(service.shares.active_for(FRIEND)) is keep
+
+
+def test_restoring_without_shares_does_not_ask(admin, data_dir):
+    (data_dir / "a.txt").write_bytes(b"x")
+    admin("POST", "/admin/v1/files/delete", json={"path": "a.txt"})
+    [item] = admin("GET", "/admin/v1/trash").json["items"]
+    assert admin("POST", f"/admin/v1/trash/{item['id']}/restore").status_code == 200
 
 
 # ---------------------------------------------------------------- 分享、人員、公開連結

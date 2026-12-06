@@ -320,8 +320,11 @@ class Service:
         """存一份資料庫的備份（見 backup.py）。日期用這台電腦的本地日期。"""
         self.backups.save(self.clock().astimezone().date())
 
-    def restore(self, name: str) -> None:
-        """資料庫被清空（還沒有雲端資料夾）時，從備份還原，接著照還原出來的設定開始服務。"""
+    def restore(self, name: str) -> dict[str, int]:
+        """資料庫被清空（還沒有雲端資料夾）時，從備份還原，接著照還原出來的設定開始服務。
+
+        所有登入憑證都會作廢（大家要重新登入）。回傳還原後還在使用中的分享與連結數，
+        讓擁有者確認：備份之後才收回的分享與連結，在這份備份裡還是開著的。"""
         failure: OSError | None = None
         with self._storage_lock:
             if self.storage is not None or self.settings.data_root:
@@ -333,11 +336,14 @@ class Service:
             except OSError as exc:
                 self.setup_problem = f"已從備份還原，但開始服務失敗：{exc}"
                 failure = exc
-        log.warning("已從備份 %s 還原資料庫", name)
+        log.warning("已從備份 %s 還原資料庫，所有登入都已作廢", name)
         self.write_runtime()
         self._notify_state()
         if failure is not None:
             raise SetupRequired(self.setup_problem) from failure
+        connection = self.db.connection()
+        count = lambda table: int(connection.execute(f"SELECT COUNT(*) FROM {table} WHERE disabled_at IS NULL").fetchone()[0])  # noqa: E731
+        return {"active_shares": count("shares"), "active_links": count("links")}
 
     def _notify_state(self) -> None:
         for listener in list(self.state_listeners):

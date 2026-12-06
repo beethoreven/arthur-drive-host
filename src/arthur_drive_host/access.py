@@ -42,7 +42,7 @@ OWNER_SPACE_NAME = "阿舍雲端硬碟"  # 擁有者那個起點的名稱（大�
 LINK_SPACE = "link"
 SHARE_SPACE_PREFIX = "s"
 
-MISSING, REPLACED, DELETED = "missing", "replaced", "deleted"
+MISSING, REPLACED, DELETED, MANUAL = "missing", "replaced", "deleted", "manual"
 REASON_NAMES = {MISSING: "項目不見了", REPLACED: "換成了另一個項目", DELETED: "經過阿舍雲刪除"}
 
 
@@ -271,6 +271,24 @@ class _Items(Listener):
                     f"UPDATE {self.table} SET disabled_at = ?, disabled_reason = ? WHERE id = ?",
                     (now, DELETED, row["id"]),
                 )
+
+    def would_restore(self, segments: Sequence[str]) -> int:
+        """從垃圾桶把 segments 救回原位時，會跟著恢復幾筆（因為「經過阿舍雲刪除」而停用、在它底下的）。"""
+        segments = tuple(segments)
+        return sum(1 for row in self._rows("WHERE disabled_reason = ?", (DELETED,)) if _under(split_path(row["path"]), segments))
+
+    def keep_closed(self, segments: Sequence[str], *, actor: str) -> int:
+        """救回時不要恢復：把 segments 底下「刪除而停用」的改成手動停用（之後要用再到阿舍雲管理重新啟用）。"""
+        segments = tuple(segments)
+        changed = 0
+        for row in self._rows("WHERE disabled_reason = ?", (DELETED,)):
+            if _under(split_path(row["path"]), segments):
+                self.db.connection().execute(
+                    f"UPDATE {self.table} SET disabled_reason = ? WHERE id = ?", (MANUAL, row["id"])
+                )
+                self.events.record(actor, f"{self.table[:-1]}_kept_closed", row["path"], id=row["id"])
+                changed += 1
+        return changed
 
     def restored(self, segments: tuple[str, ...]) -> None:
         """從垃圾桶救回原本的位置：因為「經過阿舍雲刪除」而停用的，身分對得上就恢復。"""

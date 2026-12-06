@@ -203,3 +203,6 @@ class Backups:
                 source.close()
             # 備份可能是舊版留下的：補上之後加的資料表與欄位。
             self.db.upgrade()
+            # 備份裡的登入憑證是當時的：之後收回、登出、停用而作廢的，還原後會整批復活。
+            # 所以還原一律讓所有人重新登入（重新登入時照還原後的人員與分享再查一次）。
+            self.db.connection().execute("DELETE FROM sessions")

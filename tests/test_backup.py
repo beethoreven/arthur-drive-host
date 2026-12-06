@@ -96,6 +96,10 @@ def test_a_wiped_database_offers_the_backup_and_restores_it(tmp_path, data_dir, 
         assert first_call("POST", "/admin/v1/setup", json={"data_root": str(data_dir)}).status_code == 200
         reply = first_call("POST", "/admin/v1/apps", json={"name": "diary"})
         assert reply.status_code in (200, 201)
+        (data_dir / "相片").mkdir()
+        first.shares.create(("相片",), "friend@gmail.com", "viewer", actor="test")
+        first.sessions.create("friend@gmail.com", "test")
+        first.save_backup()
     finally:
         first.stop()
 
@@ -117,6 +121,8 @@ def test_a_wiped_database_offers_the_backup_and_restores_it(tmp_path, data_dir, 
 
         reply = call("POST", "/admin/v1/restore", json={"name": newest["name"]})
         assert reply.status_code == 200 and reply.json["state"] == "running", reply.json
+        assert reply.json["sessions_cleared"] is True and reply.json["active_shares"] == 1
+        assert second.sessions.list() == [], "備份裡的登入憑證可能早就收回了：還原後大家都要重新登入"
         assert [app.name for app in second.apps.list()] == ["diary"], "程式與金鑰一起回來"
         assert second.db.connection().execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert any(event["action"] == "restore_backup" for event in second.events.recent(5))
