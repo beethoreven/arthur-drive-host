@@ -406,6 +406,15 @@ def create_web_app(
             listing["quota"] = quota
         return listing
 
+    @app.get("/web/v1/spaces/<space>/stats", defaults={"subpath": ""})
+    @app.get("/web/v1/spaces/<space>/stats/<path:subpath>")
+    def stats(space: str, subpath: str):
+        """資料夾資訊：總大小、所有層的資料夾數與檔案數。大的資料夾要掃一陣子，所以不放在清單裡。"""
+        principal = require_principal()
+        grant = authorize(principal, space, split_path(subpath), READ)
+        result = storage.stats(storage.resolve(grant.segments))
+        return {"path": join_path(grant.relative), **result}
+
     @app.get("/web/v1/spaces/<space>/content", defaults={"subpath": ""})
     @app.get("/web/v1/spaces/<space>/content/<path:subpath>")
     def preview(space: str, subpath: str):

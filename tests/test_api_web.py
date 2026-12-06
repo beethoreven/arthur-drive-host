@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from arthur_drive_host.api_web import create_web_app
@@ -537,3 +539,31 @@ def test_owner_opening_a_share_url_is_told_where_it_is(web, configured, photos):
     friend = login(web, FRIEND)
     assert web.get(f"/web/v1/shares/{space[1:]}/location", headers=friend).status_code == 403, "被分享的人不該知道上層的路徑"
     assert web.get(f"/web/v1/spaces/{space}/entries", headers=friend).status_code == 200, "被分享的人照舊用 s<編號> 打開"
+
+
+def test_folder_stats_count_every_level_like_the_listing(web, configured, photos, data_dir):
+    (photos / "2026" / "春").mkdir(parents=True)
+    (photos / "2026" / "春" / "b.jpg").write_bytes(b"12345")
+    (photos / "2026" / "空的").mkdir()
+    (photos / "看不到的.").write_bytes(b"x" * 100)
+    if hasattr(os, "symlink") and os.name != "nt":
+        os.symlink(data_dir, photos / "捷徑")
+    headers = login(web, OWNER)
+    reply = web.get("/web/v1/spaces/drive/stats/相片", headers=headers)
+    assert reply.status_code == 200
+    assert reply.json == {"path": "相片", "size": 15, "folders": 3, "files": 2}, "所有層，不含資料夾自己"
+    whole = web.get("/web/v1/spaces/drive/stats", headers=headers).json
+    assert whole["path"] == "" and whole["files"] == 2, "根目錄的內部資料夾不算"
+    file = web.get("/web/v1/spaces/drive/stats/相片/a.jpg", headers=headers).json
+    assert file == {"path": "相片/a.jpg", "size": 10, "folders": 0, "files": 1}
+    assert web.get("/web/v1/spaces/drive/stats/沒有", headers=headers).status_code == 404
+
+
+def test_viewer_can_see_folder_stats_of_the_share_only(web, configured, photos, data_dir):
+    (data_dir / "私人").mkdir()
+    space = share(configured, "相片")
+    headers = login(web, FRIEND)
+    reply = web.get(f"/web/v1/spaces/{space}/stats", headers=headers)
+    assert reply.json == {"path": "", "size": 10, "folders": 0, "files": 1}, "只給相對路徑"
+    assert web.get("/web/v1/spaces/drive/stats/私人", headers=headers).status_code == 403
+    assert web.get("/web/v1/spaces/drive/stats", headers={}).status_code == 401

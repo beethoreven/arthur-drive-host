@@ -525,6 +525,46 @@ class Storage:
         entries.sort(key=lambda item: (item["type"] != "dir", str(item["name"]).casefold()))
         return entries
 
+    def stats(self, target: Resolved) -> dict[str, int]:
+        """資料夾（或檔案）的總大小、所有層的資料夾數（不含自己）與檔案數。
+
+        跟 list_dir 用同一套規則，數字才會跟畫面上點進去看到的對得上：略過捷徑（連結）、
+        阿舍雲定址不到的名稱、根目錄的內部資料夾，只算一般檔案。
+        """
+        if not target.exists:
+            raise NotFound(f"找不到：{target.display or '/'}")
+        if not target.is_dir:
+            return {"size": target.size, "folders": 0, "files": 1}
+        size = folders = files = 0
+        stack = [(target.path, bool(target.segments))]
+        while stack:
+            current, nested = stack.pop()
+            try:
+                iterator = os.scandir(current)
+            except OSError as exc:
+                if current == target.path:
+                    raise Forbidden("沒有權限讀取這個資料夾") from exc
+                log.warning("計算資料夾資訊時讀不到 %s：%s", current, exc)
+                continue
+            with iterator:
+                for entry in iterator:
+                    if not nested and entry.name.casefold() == INTERNAL_DIR_NAME:
+                        continue
+                    try:
+                        check_segment(entry.name)
+                        st = entry.stat(follow_symlinks=False)
+                    except (PathError, OSError):
+                        continue
+                    if is_link(st):
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        folders += 1
+                        stack.append((entry.path, True))
+                    elif stat.S_ISREG(st.st_mode):
+                        size += st.st_size
+                        files += 1
+        return {"size": size, "folders": folders, "files": files}
+
     def open_read(self, target: Resolved) -> BinaryIO:
         if not target.exists:
             raise NotFound(f"找不到：{target.display}")
