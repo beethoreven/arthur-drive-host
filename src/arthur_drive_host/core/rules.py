@@ -153,11 +153,14 @@ BLOCKED_FOR_OTHERS_EXTENSIONS = frozenset(
     url lnk library-ms searchconnector-ms scf website appref-ms settingcontent-ms theme themepack
     desktopthemepackfile diagcab appinstaller application
     exe com bat cmd scr pif cpl msi msp mst msc hta js jse vbs vbe wsf wsh ps1 psm1 reg inf jar dll sys gadget xll
+    ws wsc sct chm msix msixbundle appx appxbundle cab
+    iso img vhd vhdx
     """.split()
 )
 """被分享的人與拿連結的人不能上傳的檔案類型。前兩行是 Windows 檔案總管打開資料夾時就會自己去讀的
 （捷徑、網際網路捷徑、程式庫、搜尋連接器這類可以把圖示指到別人的電腦，不用點就會把這台電腦的
-登入雜湊送出去），後面是打開就會執行的。擁有者與程式不受限制。"""
+登入雜湊送出去），中間兩行是打開就會執行或安裝的。最後一行是磁碟映像：雙擊就掛載成一個磁碟，
+裡面的檔案不帶「從網路來的」標記，Windows 打開裡面的程式時不會跳警告。擁有者與程式不受限制。"""
 BLOCKED_FOR_OTHERS_NAMES = frozenset({"desktop.ini", "autorun.inf", "folder.htt"})
 
 

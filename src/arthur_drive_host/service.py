@@ -358,11 +358,12 @@ class Service:
             root = DataRoot(data_root)
             storage = Storage(root, self.db, self.settings, self.events, disk_free=self._disk_free, clock=self.clock)
             storage.prepare()
-            resumable = ResumableUploads(storage, clock=self.clock)
-            resumable.load()
             shares = Shares(self.db, root, self.events, clock=self.clock)
             links = Links(self.db, root, self.events, clock=self.clock)
             folder_quotas = FolderQuotas(links, root, self.db)
+            # 續傳的上傳要預留資料夾上限，所以在 folder_quotas 之後建。
+            resumable = ResumableUploads(storage, clock=self.clock, folder_quotas=folder_quotas)
+            resumable.load()
             activity = None  # 下面建好之後才有；備份每一輪開始時才用到
             folder_backup = FolderBackup(
                 root.path, self.settings, self.events, home=self.home.path, database_backups=self.backups.folder,

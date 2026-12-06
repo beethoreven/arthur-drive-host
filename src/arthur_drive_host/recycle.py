@@ -22,7 +22,7 @@ import threading
 from collections.abc import Callable
 
 from arthur_drive_host.core.paths import INTERNAL_DIR_NAME, PathError, check_segment, extended, join_path, path_key, split_path
-from arthur_drive_host.storage import BadRequest, Exists, Storage, StorageError
+from arthur_drive_host.storage import PURGING_PREFIX, BadRequest, Exists, Storage, StorageError
 from arthur_drive_host.timeutil import from_iso, utcnow
 
 log = logging.getLogger(__name__)
@@ -243,7 +243,8 @@ class DeletedItems:
     def _trash_item(self, row: dict[str, object]) -> dict[str, object]:
         slot = extended(os.path.join(self.storage.root.trash_dir, str(row["id"])))
         try:
-            restorable = len(os.listdir(slot)) == 1
+            names = os.listdir(slot)
+            restorable = len(names) == 1 and not names[0].startswith(PURGING_PREFIX)
         except OSError:
             restorable = False
         return {
@@ -272,9 +273,18 @@ class DeletedItems:
         if row is None:
             raise Gone("這一項已經從阿舍雲的垃圾桶清掉了，救不回來")
         segments = split_path(row["original_path"])
-        target = self._free_target(segments, rename=rename)
-        result = self.storage.trash_restore(key, target if target != segments else None, actor=actor)
-        return {**result, "source": TRASH, "renamed": target != segments}
+        # 建議的新名稱是在鎖外面算的：兩項同時「改名救回」到同一個位置時可能算出同一個名稱，
+        # 後到的會撞名，那就再算一次（這時前一個已經救回來，會算出下一個名稱）。
+        for attempt in range(5):
+            target = self._free_target(segments, rename=rename)
+            try:
+                result = self.storage.trash_restore(key, target if target != segments else None, actor=actor)
+            except Exists:
+                if not rename or attempt == 4:
+                    raise
+                continue
+            return {**result, "source": TRASH, "renamed": target != segments}
+        raise AssertionError("unreachable")
 
     def _free_target(self, segments: tuple[str, ...], *, rename: bool) -> tuple[str, ...]:
         """原位置空著就用原位置；有同名的：rename 時找一個「名稱 (救回)」的新名稱，否則丟 Exists。"""

@@ -85,6 +85,10 @@ def _replace_file(source: str, destination: str) -> None:
         _replace_posix(source, destination)
 
 
+PURGING_PREFIX = ".purging-"
+"""永久刪除垃圾桶裡的一項之前，先把它改成這個開頭的名稱。刪到一半失敗時看得出來，不能救回。"""
+
+
 # ---------------------------------------------------------------- 錯誤
 
 
@@ -1091,7 +1095,7 @@ class Storage:
                 names = os.listdir(slot)
             except FileNotFoundError:
                 names = []
-            if len(names) != 1:
+            if len(names) != 1 or names[0].startswith(PURGING_PREFIX):
                 raise Conflict(f"垃圾桶裡 {trash_id} 的內容不完整，沒辦法自動救回")
             source = os.path.join(slot, names[0])
             with self._locks.hold(path_key(segments)):
@@ -1202,6 +1206,11 @@ class Storage:
             slot = extended(os.path.join(self.root.trash_dir, trash_id))
             try:
                 if os.path.lexists(slot):
+                    # 先把裡面那一項改名做記號再刪：刪到一半失敗時，留下的是「看得出刪過」的殘骸，
+                    # 不會被當成完整的項目救回去（救回來會少東西）。改名失敗就是什麼都還沒刪。
+                    for name in os.listdir(slot):
+                        if not name.startswith(PURGING_PREFIX):
+                            os.rename(os.path.join(slot, name), os.path.join(slot, PURGING_PREFIX + name))
                     shutil.rmtree(slot, onexc=_clear_readonly_and_retry)
             except OSError as exc:
                 log.warning("刪不掉垃圾桶裡的 %s（%s）：%s", trash_id, row["original_path"], exc)

@@ -106,17 +106,31 @@ class FolderQuotas(Listener):
     @contextlib.contextmanager
     def reservation(self, segments: Sequence[str], size: int) -> Iterator[None]:
         """檢查並預留，離開時放掉。上傳存好時（`uploaded`）用量已經加上去，之後才放掉預留，不會有空檔。"""
-        keys = self._check(tuple(segments), size, reserve=True)
+        keys = self.reserve(segments, size)
         try:
             yield
         finally:
-            with self._lock:
-                for key in keys:
-                    left = self._reserved.get(key, 0) - size
-                    if left > 0:
-                        self._reserved[key] = left
-                    else:
-                        self._reserved.pop(key, None)
+            self.release(keys, size)
+
+    def reserve(self, segments: Sequence[str], size: int, *, check: bool = True) -> list[str]:
+        """檢查並預留（續傳的上傳要從開始一直留到傳完或取消，所以不能用 reservation）。
+        回傳預留在哪些資料夾，放掉時交給 release。check=False：服務重新啟動時讀回還沒傳完的上傳，照樣留著。"""
+        if check:
+            return self._check(tuple(segments), size, reserve=True)
+        keys = [path_key(link.segments) for link in self.links.editable_covering(tuple(segments))]
+        with self._lock:
+            for key in keys:
+                self._reserved[key] = self._reserved.get(key, 0) + size
+        return keys
+
+    def release(self, keys: Sequence[str], size: int) -> None:
+        with self._lock:
+            for key in keys:
+                left = self._reserved.get(key, 0) - size
+                if left > 0:
+                    self._reserved[key] = left
+                else:
+                    self._reserved.pop(key, None)
 
     def _check(self, segments: tuple[str, ...], size: int, *, reserve: bool) -> list[str]:
         covering = self.links.editable_covering(segments)

@@ -23,11 +23,14 @@ import re
 import secrets
 import threading
 from collections.abc import Callable, Iterator
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 
 from arthur_drive_host.core import rules
 from arthur_drive_host.storage import BadRequest, Busy, ChecksumMismatch, Conflict, Incomplete, NotFound, Storage, StorageError
 from arthur_drive_host.timeutil import from_iso, to_iso, utcnow
+
+if TYPE_CHECKING:
+    from arthur_drive_host.folder_quota import FolderQuotas
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +68,10 @@ class Pending:
     created_at: str
     updated_at: str
     offset: int = 0
+    folder_limited: bool = False
+    """經由可以編輯的連結開的：資料夾上限從開始就預留，一直留到傳完、取消或過期。"""
+    folder_keys: tuple[str, ...] = ()
+    """預留在哪些資料夾（只在記憶體，不存檔；啟動時重新算）。"""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -80,13 +87,17 @@ class Pending:
 
 
 class ResumableUploads:
-    def __init__(self, storage: Storage, *, clock: Callable[[], dt.datetime] = utcnow) -> None:
+    def __init__(
+        self, storage: Storage, *, clock: Callable[[], dt.datetime] = utcnow, folder_quotas: FolderQuotas | None = None
+    ) -> None:
         self.storage = storage
+        self.folder_quotas = folder_quotas
         self.directory = os.path.join(storage.root.internal, "uploads")
         os.makedirs(self.directory, exist_ok=True)
         self._clock = clock
         self._guard = threading.Lock()
         self._pending: dict[str, Pending] = {}
+        self._opening: dict[str, str] = {}  # 正在開（還沒放進 _pending）的上傳：id → owner，數每人上限時也要算
         self._busy: set[str] = set()
 
     # ------------------------------------------------------------ 啟動與維護
@@ -103,6 +114,7 @@ class ResumableUploads:
             try:
                 with open(os.path.join(self.directory, name), encoding="utf-8") as handle:
                     data = json.load(handle)
+                data.pop("folder_keys", None)
                 pending = Pending(**{**data, "segments": tuple(data["segments"])})
                 pending.offset = os.path.getsize(self._part(stem))
             except (OSError, ValueError, TypeError, KeyError):
@@ -117,6 +129,8 @@ class ResumableUploads:
             except StorageError:
                 self._remove_files(stem)
                 continue
+            if pending.folder_limited and self.folder_quotas is not None:
+                pending.folder_keys = tuple(self.folder_quotas.reserve(pending.segments, pending.size, check=False))
             self._pending[stem] = pending
             loaded += 1
         # 只有 .part 沒有 .json 的（寫到一半當機）：沒有用了。
@@ -150,7 +164,7 @@ class ResumableUploads:
             pending = list(self._pending.values())
             self._pending.clear()
         for item in pending:
-            self.storage.release(item.size)
+            self._release_space(item)
 
     # ------------------------------------------------------------ 開、查、取消
 
@@ -166,18 +180,46 @@ class ResumableUploads:
         sha256: str,
         overwrite: bool,
         make_parents: bool,
+        folder_limited: bool = False,
     ) -> Pending:
         if not re.fullmatch(r"[0-9a-f]{64}", sha256 or ""):
             raise BadRequest("sha256 要是 64 個十六進位字元")
+        upload_id = secrets.token_hex(16)
+        # 數與佔位在同一個鎖裡：同時開很多個時，先數再加的話每個都會看到「還沒滿」。
         with self._guard:
-            mine = sum(1 for item in self._pending.values() if item.owner == owner)
-        if mine >= rules.RESUMABLE_PER_OWNER:
-            raise TooManyUploads(f"還沒傳完的上傳太多（最多 {rules.RESUMABLE_PER_OWNER} 個），先傳完或取消一些")
+            mine = sum(1 for item in self._pending.values() if item.owner == owner) + sum(
+                1 for item in self._opening.values() if item == owner
+            )
+            if mine >= rules.RESUMABLE_PER_OWNER:
+                raise TooManyUploads(f"還沒傳完的上傳太多（最多 {rules.RESUMABLE_PER_OWNER} 個），先傳完或取消一些")
+            self._opening[upload_id] = owner
+        try:
+            return self._create(
+                upload_id, owner=owner, actor=actor, space=space, path=path, segments=segments, size=size,
+                sha256=sha256, overwrite=overwrite, make_parents=make_parents, folder_limited=folder_limited,
+            )
+        finally:
+            with self._guard:
+                self._opening.pop(upload_id, None)
+
+    def _create(
+        self, upload_id: str, *, owner: str, actor: str, space: str, path: str, segments: tuple[str, ...], size: int,
+        sha256: str, overwrite: bool, make_parents: bool, folder_limited: bool,
+    ) -> Pending:
         self.storage.check_destination(segments, size, make_parents=make_parents, overwrite=overwrite)
-        self.storage.reserve(size)
+        folder_keys: tuple[str, ...] = ()
+        if folder_limited and self.folder_quotas is not None:
+            # 資料夾上限在開的時候就預留（不是傳完才查）：不然同時開很多個再一起傳完，每個都會看到「還放得下」。
+            folder_keys = tuple(self.folder_quotas.reserve(segments, size))
+        try:
+            self.storage.reserve(size)
+        except BaseException:
+            if folder_keys:
+                self.folder_quotas.release(folder_keys, size)
+            raise
         now = to_iso(self._clock()) or ""
         pending = Pending(
-            id=secrets.token_hex(16),
+            id=upload_id,
             owner=owner,
             actor=actor,
             space=space,
@@ -189,12 +231,14 @@ class ResumableUploads:
             make_parents=make_parents,
             created_at=now,
             updated_at=now,
+            folder_limited=folder_limited,
+            folder_keys=folder_keys,
         )
         try:
             open(self._part(pending.id), "xb").close()
             self._save(pending)
         except OSError:
-            self.storage.release(size)
+            self._release_space(pending)
             self._remove_files(pending.id)
             raise
         with self._guard:
@@ -273,7 +317,7 @@ class ResumableUploads:
                     released = True
                     with self._guard:
                         self._pending.pop(pending.id, None)
-                    self.storage.release(pending.size)
+                    self._release_space(pending)
                     self._remove_quietly(self._meta(pending.id))
                     self._remove_quietly(part)
 
@@ -309,12 +353,19 @@ class ResumableUploads:
                 self._busy.discard(pending.id)
 
     def _discard(self, pending: Pending) -> None:
-        self.storage.release(pending.size)
+        self._release_space(pending)
         self._remove_files(pending.id)
+
+    def _release_space(self, pending: Pending) -> None:
+        self.storage.release(pending.size)
+        if pending.folder_keys and self.folder_quotas is not None:
+            self.folder_quotas.release(pending.folder_keys, pending.size)
+            pending.folder_keys = ()
 
     def _save(self, pending: Pending) -> None:
         data = dataclasses.asdict(pending)
         data.pop("offset")
+        data.pop("folder_keys")
         data["segments"] = list(pending.segments)
         tmp = self._meta(pending.id) + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as handle:

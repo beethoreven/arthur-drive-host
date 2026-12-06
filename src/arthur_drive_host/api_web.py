@@ -321,6 +321,11 @@ def create_web_app(
         service.people.logged_in(email, identity.name)
         client = request.headers.get("User-Agent")
         session, token = service.sessions.create(email, client)
+        # 建好之後再查一次：停用是「先記停用、再收回所有登入」，剛好夾在上面的檢查與建憑證之間時，
+        # 這張憑證會在收回之後才出現；這裡看得到停用，就自己收回。
+        if service.people.disabled(email):
+            service.sessions.revoke(session.id)
+            raise NoAccess("你的帳號已被停用")
         principal = access.user_principal(email, session_id=session.id)
         link_id = via_link.id if via_link is not None else None
         if first_time:
@@ -407,6 +412,7 @@ def create_web_app(
         return listing
 
     stats_slots = threading.BoundedSemaphore(2)
+    search_slots = threading.BoundedSemaphore(4)
 
     @app.get("/web/v1/spaces/<space>/stats", defaults={"subpath": ""})
     @app.get("/web/v1/spaces/<space>/stats/<path:subpath>")
@@ -432,7 +438,13 @@ def create_web_app(
         if len(query) > 200:
             raise BadRequest("搜尋的文字太長了")
         grant = authorize(principal, space, split_path(subpath), READ)
-        found = storage.search(storage.resolve(grant.segments), query)
+        # 一次最多找 10 秒、服務只有十幾條執行緒：同時只讓幾個在找，免得一直按把其他請求卡住。
+        if not search_slots.acquire(timeout=10):
+            raise Busy("正在找別的東西，請稍後再試")
+        try:
+            found = storage.search(storage.resolve(grant.segments), query)
+        finally:
+            search_slots.release()
         for item in found["results"]:
             item["path"] = join_path([*grant.relative, str(item["path"])])
             item["preview"] = _preview_kind(str(item["name"])) if item["type"] == "file" else None
@@ -543,6 +555,22 @@ def create_web_app(
         storage.precheck(grant.segments, size, None, make_parents=True)
         return {"path": join_path(grant.relative), "exists": storage.resolve(grant.segments).is_file}
 
+    def recheck_write(principal: Principal, space: str, grant: Grant) -> None:
+        """上傳的內容收完、存進去之前再驗一次身分與權限（開始時驗過，但慢的上傳可能傳了很久）。"""
+        if principal.session_id is not None and not service.sessions.active(principal.session_id):
+            raise Unauthorized("登入已失效，請重新登入")
+        if principal.email and service.people.disabled(principal.email):
+            raise NoAccess("你的帳號已被停用")
+        current = principal
+        if principal.kind == "link":
+            link = service.links.by_code(request.headers.get("X-Arthur-Link", "").strip())
+            if link is None:
+                raise LinkInvalid("連結已停用或已過期")
+            current = access.link_principal(link, email=principal.email, session_id=principal.session_id)
+        again = authorize(current, space, grant.relative, WRITE)
+        if again.segments != grant.segments:
+            raise Conflict("上傳期間，這個位置的權限變了，請重新上傳")
+
     @app.put("/web/v1/spaces/<space>/content", defaults={"subpath": ""})
     @app.put("/web/v1/spaces/<space>/content/<path:subpath>")
     def upload(space: str, subpath: str):
@@ -568,6 +596,7 @@ def create_web_app(
                 principal.actor,
                 make_parents=True,
                 overwrite=request.headers.get("X-Arthur-Overwrite") == "1",
+                before_commit=lambda: recheck_write(principal, space, grant),
             )
         status = 201 if result["state"] == "created" else 200
         return {
@@ -610,8 +639,6 @@ def create_web_app(
         grant = authorize(principal, space, split_path(_text(body, "path")), WRITE)
         check_size_limit(principal, size)
         check_type(principal, grant.segments)
-        if grant.via_link:
-            folder_quotas.check(grant.segments, size)
         pending = resumable.create(
             owner=upload_owner(principal),
             actor=principal.actor,
@@ -622,6 +649,7 @@ def create_web_app(
             sha256=sha256,
             overwrite=overwrite,
             make_parents=True,
+            folder_limited=grant.via_link,  # 開的時候就預留資料夾上限，一直留到傳完
         )
         return resumable_headers(Response(json.dumps(pending.to_dict(), ensure_ascii=False), 201, mimetype="application/json"), pending)
 
@@ -655,8 +683,7 @@ def create_web_app(
         g.body_consumed = True
         result = None
         if new_offset == pending.size:
-            if grant.via_link:
-                folder_quotas.check(grant.segments, pending.size)
+            # 資料夾上限在開上傳時就預留了（再查一次會把自己的預留算兩次）。
             result = resumable.finish(pending, grant.segments)
         payload = {**pending.to_dict(), "done": result is not None}
         if result is not None:

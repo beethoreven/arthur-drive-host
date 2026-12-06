@@ -277,3 +277,61 @@ def test_really_recycled_file_is_copied_into_the_trash(service, data_dir):
             for path in (os.path.join(os.path.dirname(content), info_name), content):
                 if os.path.exists(path):
                     os.remove(path)
+
+def test_purge_that_fails_halfway_leaves_nothing_restorable(service, deleted, monkeypatch):
+    """永久刪除刪到一半失敗：剩下的不能被當成完整的項目救回（救回來會少東西）。"""
+    import shutil
+
+    from arthur_drive_host import storage as storage_module
+
+    storage = service.require_storage()
+    put(storage, "相簿/1.jpg", b"1")
+    put(storage, "相簿/2.jpg", b"2")
+    storage.delete(("相簿",), "admin")
+    [item] = deleted.list()
+    trash_id = str(item["id"]).split(":")[1]
+    real_rmtree = shutil.rmtree
+
+    def rmtree_halfway(path, **kwargs):
+        for root, _, files in os.walk(path):
+            for name in files[:1]:
+                os.remove(os.path.join(root, name))  # 刪掉一個檔案就失敗
+                raise PermissionError("檔案正在使用中")
+        real_rmtree(path, **kwargs)
+
+    monkeypatch.setattr(storage_module.shutil, "rmtree", rmtree_halfway)
+    with pytest.raises(Exception, match="刪不掉"):
+        storage.trash_remove(trash_id, actor="admin")
+    [left] = deleted.list()
+    assert left["restorable"] is False
+    with pytest.raises(Exception, match="不完整"):
+        deleted.restore(str(left["id"]), actor="admin")
+    monkeypatch.setattr(storage_module.shutil, "rmtree", real_rmtree)
+    storage.trash_remove(trash_id, actor="admin")
+    assert deleted.list() == [], "再刪一次就能清乾淨"
+
+
+def test_two_rename_restores_to_the_same_place_both_succeed(service, deleted, data_dir, monkeypatch):
+    """兩項同時「改名救回」到同一個位置：鎖外面算的建議名稱一樣時，後到的換下一個名稱，不會失敗。"""
+    from arthur_drive_host import recycle as recycle_module
+
+    storage = service.require_storage()
+    for content in (b"first", b"second"):
+        put(storage, "a.txt", content)
+        storage.delete(("a.txt",), "admin")
+    put(storage, "a.txt", b"current")
+    first, second = deleted.list()
+    real_free = recycle_module.DeletedItems._free_target
+    raced = []
+
+    def free_then_race(self, segments, *, rename):
+        target = real_free(self, segments, rename=rename)
+        if not raced:  # 第一項算好名稱、還沒救回時，另一項搶先用同一個名稱救回
+            raced.append(1)
+            deleted.restore(str(second["id"]), rename=True, actor="admin")
+        return target
+
+    monkeypatch.setattr(recycle_module.DeletedItems, "_free_target", free_then_race)
+    result = deleted.restore(str(first["id"]), rename=True, actor="admin")
+    assert result["path"] == "a (救回 2).txt"
+    assert sorted(p.name for p in data_dir.iterdir() if p.name.startswith("a")) == ["a (救回 2).txt", "a (救回).txt", "a.txt"]

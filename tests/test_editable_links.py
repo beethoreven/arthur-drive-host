@@ -326,7 +326,7 @@ def test_link_ids_are_never_reused(configured, inbox):
 def test_links_cannot_upload_shortcuts_or_programs(web, configured, inbox):
     """經由連結的人不能放捷徑、程式這類檔案：檔案總管打開資料夾就會去讀捷徑的圖示，打開程式就會執行。"""
     _, headers = editable(configured)
-    for name in ("x.url", "Report.PDF.lnk", "a.library-ms", "setup.exe", "run.BAT", "desktop.ini"):
+    for name in ("x.url", "Report.PDF.lnk", "a.library-ms", "setup.exe", "run.BAT", "desktop.ini", "disk.ISO", "help.chm", "app.msix"):
         check = web.post("/web/v1/spaces/link/uploads", json={"path": name, "size": 1}, headers=headers)
         assert check.status_code == 415 and check.json["error"] == "blocked_type", name
         assert put(web, name, b"x", headers).status_code == 415, name
@@ -342,3 +342,69 @@ def test_each_link_has_its_own_request_limit(configured, inbox):
     codes = [web.get("/web/v1/link", headers=first).status_code for _ in range(7)]
     assert codes[:5] == [200] * 5 and codes[5:] == [429, 429]
     assert web.get("/web/v1/link", headers=second).status_code == 200
+
+
+def test_resumable_uploads_reserve_the_folder_quota_when_they_open(web, configured, inbox):
+    """續傳的上傳在開的時候就預留資料夾上限：同時開很多個再一起傳完，總量也不會超過上限。"""
+    import hashlib
+
+    limit = rules.LINK_QUOTA_MIN_BYTES
+    _, headers = editable(configured, quota=limit)
+    piece = (limit - 10) // 3  # 資料夾裡原本有 10 bytes：放得下 3 個
+    data = b"r" * piece
+
+    def start(name):
+        return web.post(
+            "/web/v1/spaces/link/resumable",
+            json={"path": name, "size": piece, "sha256": hashlib.sha256(data).hexdigest()},
+            headers=headers,
+        )
+
+    opened = [start(f"{n}.bin") for n in range(5)]
+    assert [reply.status_code for reply in opened] == [201, 201, 201, 507, 507]
+    assert opened[3].json["error"] == "folder_full"
+    ids = [reply.json["id"] for reply in opened[:3]]
+    assert web.delete(f"/web/v1/resumable/{ids[2]}", headers=headers).status_code == 200
+    assert start("again.bin").status_code == 201, "取消的上傳放掉預留"
+    first = web.patch(
+        f"/web/v1/resumable/{ids[0]}", data=data,
+        headers={**headers, "Upload-Offset": "0", "Content-Type": "application/offset+octet-stream"},
+    )
+    assert first.status_code == 200 and first.json["done"] is True, "傳完時不會把自己的預留算兩次"
+    assert (inbox / "0.bin").stat().st_size == piece
+    assert start("more.bin").status_code == 507, "傳完的已經算進用量"
+
+
+def test_resumable_limit_per_person_holds_when_opened_at_once(configured, inbox, monkeypatch):
+    import threading
+
+    resumable = configured.resumable
+    storage = configured.require_storage()
+    monkeypatch.setattr(rules, "RESUMABLE_PER_OWNER", 2)
+    real_check = storage.check_destination
+    gate = threading.Barrier(2)
+
+    def slow_check(*args, **kwargs):
+        # 數完之後在這裡等到有兩個才往下：舊的寫法（數完沒佔位）8 個全都會走到這裡、全部成功。
+        gate.wait(timeout=5)
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "check_destination", slow_check)
+    results = []
+
+    def open_one(n):
+        try:
+            resumable.create(
+                owner="user:a@example.com", actor="a", space="drive", path=f"收件匣/{n}.bin",
+                segments=("收件匣", f"{n}.bin"), size=1, sha256="0" * 64, overwrite=False, make_parents=True,
+            )
+            results.append("ok")
+        except Exception as exc:  # noqa: BLE001
+            results.append(type(exc).__name__)
+
+    threads = [threading.Thread(target=open_one, args=(n,)) for n in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert sorted(results) == ["TooManyUploads"] * 6 + ["ok"] * 2, results

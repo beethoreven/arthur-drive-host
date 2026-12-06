@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from flask import Flask, g, request
@@ -215,10 +216,13 @@ def receive_upload(
     *,
     make_parents: bool = True,
     overwrite: bool = True,
+    before_commit: Callable[[], object] | None = None,
 ) -> dict[str, object]:
     """收下請求內容、核對、存進正式位置（三個入口的上傳都走這裡）。
 
     begin_upload 在讀任何內容之前就檢查位置與空間；被拒絕時請求內容還沒讀，回應會帶 Connection: close。
+    before_commit：內容收完、存進去之前呼叫（丟例外就不存）。慢的上傳可能傳了很久，
+    這段期間分享被收回、人被停用、登出，都要在存進去之前擋下來。
     """
     storage = service.require_storage()
     stream = request.stream
@@ -236,4 +240,6 @@ def receive_upload(
         except (OSError, ClientDisconnected) as exc:
             raise Incomplete("上傳中斷：連線斷了，或太久沒有收到資料") from exc
         g.body_consumed = remaining == 0
+        if before_commit is not None and remaining == 0:
+            before_commit()
         return job.commit()

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import io
+
 import os
 
 import pytest
@@ -459,6 +461,70 @@ def test_folder_stats_stop_after_the_time_budget(configured, photos):
     assert done["truncated"] is False and done["folders"] == 2
     cut = storage.stats(storage.resolve(("相片",)), budget_s=-1)
     assert cut["truncated"] is True and cut["files"] <= done["files"]
+
+
+class _RevokeWhileSending(io.BytesIO):
+    """上傳內容讀到一半時做一件事（收回分享、停用、登出），模擬慢的上傳途中權限被收回。"""
+
+    def __init__(self, data, during):
+        super().__init__(data)
+        self.during = during
+
+    def _once(self):
+        if self.during is not None:
+            during, self.during = self.during, None
+            during()
+
+    def read(self, size=-1):
+        self._once()
+        return super().read(size)
+
+    def readinto(self, buffer):  # werkzeug 的 LimitedStream 用 readinto 讀
+        self._once()
+        return super().readinto(buffer)
+
+
+@pytest.mark.parametrize("what", ["share", "person", "session"])
+def test_upload_is_not_saved_if_access_ends_while_sending(web, configured, photos, what):
+    space = share(configured, "相片", role="editor")
+    headers = login(web, FRIEND)
+
+    def revoke():
+        if what == "share":
+            [created] = configured.shares.list()
+            configured.shares.remove(created.id, actor="test")
+        elif what == "person":
+            configured.people.set_disabled(FRIEND, True)
+        else:
+            configured.sessions.revoke_all(FRIEND)
+
+    data = b"x" * 3000
+    reply = web.put(
+        f"/web/v1/spaces/{space}/content/late.txt",
+        input_stream=_RevokeWhileSending(data, revoke),
+        headers={**headers, "Content-Length": str(len(data))},
+    )
+    assert reply.status_code in (401, 403), reply.json
+    assert not (photos / "late.txt").exists(), "權限在傳的途中被收回：收完也不存"
+    assert not list((photos.parent / ".arthur-drive" / "tmp").iterdir()), "暫存檔清掉"
+
+
+def test_disable_landing_during_login_leaves_no_session(web, configured, photos, monkeypatch):
+    """停用剛好夾在登入的檢查與建憑證之間：建好的憑證要自己收回，重新啟用後也不會復活。"""
+    share(configured, "相片")
+    real_create = configured.sessions.create
+
+    def disable_then_create(email, client):
+        # 擁有者在這一刻停用（先記停用、再收回所有登入），收回時這張憑證還不存在，收不到。
+        configured.people.set_disabled(email, True)
+        configured.sessions.revoke_all(email)
+        return real_create(email, client)
+
+    monkeypatch.setattr(configured.sessions, "create", disable_then_create)
+    reply = web.post("/web/v1/auth/login", json={"credential": f"good:{FRIEND}"})
+    assert reply.status_code == 403
+    configured.people.set_disabled(FRIEND, False)
+    assert configured.sessions.list(FRIEND) == []
 
 
 def test_single_file_share(web, configured, photos):
