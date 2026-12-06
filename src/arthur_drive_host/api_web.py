@@ -302,37 +302,32 @@ def create_web_app(
         )
         return entry
 
-    def share_group_of(principal: Principal, space: str) -> int | None:
-        """被分享的人經由分享空間（s…）時，那一組的編號（用來找那一組的空間上限）。"""
-        if principal.kind != "user" or not principal.email or not space.startswith(SHARE_SPACE_PREFIX):
-            return None
-        share = service.shares.by_space(principal.email, space)
-        return share.group_id if share is not None else None
+    def limit_scope(principal: Principal, space: str) -> tuple[bool, str | None]:
+        """要守哪些資料夾上限：(涵蓋的可以編輯的連結, 這個人涵蓋的分享)。擁有者不受限。
+
+        經由連結（space 是 link）一律守涵蓋的連結上限：被分享的人經由連結進來、分享給的權限比連結高時，
+        權限取分享的，但連結的上限照樣算，分享的上限也算。"""
+        if principal.is_owner:
+            return False, None
+        return space == LINK_SPACE, principal.email or None
 
     def upload_limits(principal: Principal, space: str, grant: Grant) -> list[FolderLimit]:
-        """這次上傳要守住的資料夾上限：權限來自連結時是連結的上限，經由有設上限的分享時是分享的上限。擁有者不受限。"""
         if principal.is_owner or grant.role == rules.OWNER:
             return []
-        return folder_quotas.limits_for(
-            grant.segments, via_link=grant.via_link, share_group=None if grant.via_link else share_group_of(principal, space)
-        )
+        via_link, email = limit_scope(principal, space)
+        return folder_quotas.limits_for(grant.segments, via_link=via_link, share_email=email)
 
     def folder_quota(principal: Principal, space: str) -> dict[str, int] | None:
+        """空間起點上剩下最少的那一個資料夾上限（能上傳的人才給）。"""
         if principal.is_owner:
             return None
-        link = principal.link
-        if link is not None:
-            if not link.editable or link.quota_bytes is None:
-                return None
-            return {"limit": link.quota_bytes, "used": folder_quotas.usage(link.segments)}
-        group = share_group_of(principal, space)
-        quota = service.shares.quota(group)
-        if quota is None:
+        try:
+            grant = access.authorize(principal, space, (), READ)
+        except (Forbidden, BadRequest):
             return None
-        share = service.shares.by_space(principal.email or "", space)
-        if share is None or share.role != rules.EDITOR:
+        if grant.role != rules.EDITOR:
             return None
-        return {"limit": quota, "used": folder_quotas.usage(share.segments)}
+        return folder_quotas.tightest(upload_limits(principal, space, grant))
 
     resumable_batches: dict[str, Batch] = {}
     resumable_batches_lock = threading.Lock()
@@ -761,8 +756,8 @@ def create_web_app(
             overwrite=overwrite,
             make_parents=True,
             # 開的時候就預留資料夾上限，一直留到傳完（重新啟動時照這兩個值重新算要守哪些上限）。
-            folder_limited=grant.via_link,
-            share_group=None if grant.via_link else share_group_of(principal, space),
+            folder_limited=limit_scope(principal, space)[0] and grant.role != rules.OWNER,
+            share_email=limit_scope(principal, space)[1] if grant.role != rules.OWNER else None,
             # 擁有者以外的人：還沒傳完的加起來有上限（開上傳就預留整個大小，只開不送會把空間占住）。
             pending_limit=None
             if principal.is_owner

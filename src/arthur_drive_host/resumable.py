@@ -79,7 +79,9 @@ class Pending:
     folder_limited: bool = False
     """經由可以編輯的連結開的：資料夾上限從開始就預留，一直留到傳完、取消或過期。"""
     share_group: int | None = None
-    """經由分享開的：那一組的編號（那一組有設空間上限時，跟連結一樣從開始就預留）。"""
+    """1.0 以前經由分享開的：那一組的編號（那一組有設空間上限時，跟連結一樣從開始就預留）。"""
+    share_email: str | None = None
+    """經由分享（或分享給的權限比連結高時經由連結）開的：這個人每一組涵蓋這個位置、設了上限的分享都預留。"""
     folder_keys: tuple[str, ...] = ()
     """預留在哪些資料夾（只在記憶體，不存檔；啟動時重新算）。"""
     released: bool = False
@@ -149,7 +151,7 @@ class ResumableUploads:
             except StorageError:
                 self._remove_files(stem)
                 continue
-            limits = self._limits(pending.segments, pending.folder_limited, pending.share_group)
+            limits = self._limits(pending.segments, pending.folder_limited, pending.share_group, pending.share_email)
             if limits:
                 pending.folder_keys = tuple(self.folder_quotas.reserve(pending.segments, pending.size, limits, check=False))
             self._pending[stem] = pending
@@ -204,6 +206,7 @@ class ResumableUploads:
         make_parents: bool,
         folder_limited: bool = False,
         share_group: int | None = None,
+        share_email: str | None = None,
         pending_limit: int | None = None,
     ) -> Pending:
         """pending_limit：這個人還沒傳完的上傳（含這一個）宣告的大小加起來的上限；None 是不限（擁有者）。"""
@@ -229,7 +232,7 @@ class ResumableUploads:
             return self._create(
                 upload_id, owner=owner, actor=actor, space=space, path=path, segments=segments, size=size,
                 sha256=sha256, overwrite=overwrite, make_parents=make_parents, folder_limited=folder_limited,
-                share_group=share_group,
+                share_group=share_group, share_email=share_email,
             )
         finally:
             with self._guard:
@@ -238,10 +241,11 @@ class ResumableUploads:
     def _create(
         self, upload_id: str, *, owner: str, actor: str, space: str, path: str, segments: tuple[str, ...], size: int,
         sha256: str, overwrite: bool, make_parents: bool, folder_limited: bool, share_group: int | None,
+        share_email: str | None = None,
     ) -> Pending:
         self.storage.check_destination(segments, size, make_parents=make_parents, overwrite=overwrite)
         folder_keys: tuple[str, ...] = ()
-        limits = self._limits(segments, folder_limited, share_group)
+        limits = self._limits(segments, folder_limited, share_group, share_email)
         if limits:
             # 資料夾上限在開的時候就預留（不是傳完才查）：不然同時開很多個再一起傳完，每個都會看到「還放得下」。
             folder_keys = tuple(self.folder_quotas.reserve(segments, size, limits))
@@ -267,6 +271,7 @@ class ResumableUploads:
             updated_at=now,
             folder_limited=folder_limited,
             share_group=share_group,
+            share_email=share_email,
             folder_keys=folder_keys,
         )
         try:
@@ -412,10 +417,12 @@ class ResumableUploads:
         self._release_space(pending)
         self._remove_files(pending.id)
 
-    def _limits(self, segments: tuple[str, ...], via_link: bool, share_group: int | None) -> list:
-        if self.folder_quotas is None or not (via_link or share_group is not None):
+    def _limits(
+        self, segments: tuple[str, ...], via_link: bool, share_group: int | None, share_email: str | None = None
+    ) -> list:
+        if self.folder_quotas is None or not (via_link or share_group is not None or share_email):
             return []
-        return self.folder_quotas.limits_for(segments, via_link=via_link, share_group=share_group)
+        return self.folder_quotas.limits_for(segments, via_link=via_link, share_group=share_group, share_email=share_email)
 
     def _release_space(self, pending: Pending) -> None:
         with self._guard:

@@ -20,7 +20,7 @@ def web(configured):  # noqa: F811
 
 
 def batch_headers(root, batch=None):
-    return {"X-Arthur-Batch": batch or str(uuid.uuid4()), "X-Arthur-Batch-Root": quote(root)}
+    return {"X-Arthur-Batch": batch or str(uuid.uuid4()), "X-Arthur-Batch-Root": quote(root, safe="")}
 
 
 def put(web, headers, path, data):

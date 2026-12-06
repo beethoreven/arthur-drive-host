@@ -111,23 +111,49 @@ class FolderQuotas(Listener):
     # ------------------------------------------------------------ 檢查與預留
 
     def limits_for(
-        self, segments: Sequence[str], *, via_link: bool, share_group: int | None = None
+        self,
+        segments: Sequence[str],
+        *,
+        via_link: bool,
+        share_group: int | None = None,
+        share_email: str | None = None,
     ) -> list[FolderLimit]:
-        """這次上傳要守住哪些上限：經由連結時是涵蓋它的每一條可以編輯的連結；經由有設上限的分享時是那一組的上限。"""
+        """這次上傳要守住哪些上限。
+
+        via_link：涵蓋這個位置的每一條可以編輯的連結。
+        share_email：這個人每一組涵蓋這個位置、設了上限的分享（巢狀的分享各組都要守：從裡面那一組進去，
+        外面那一組的上限照樣算，換一個入口繞不過去）。
+        share_group：只看那一組（0.x 開的、還沒傳完的續傳存的是這個）。
+        """
         segments = tuple(segments)
         limits: list[FolderLimit] = []
         if via_link:
             for link in self.links.editable_covering(segments):
                 assert link.quota_bytes is not None
                 limits.append(FolderLimit(link.segments, link.quota_bytes))
-        if share_group is not None and self.shares is not None:
-            quota = self.shares.quota(share_group)
-            members = self.shares._rows("WHERE group_id = ? AND disabled_at IS NULL", (share_group,))
-            if quota is not None and members:
-                base = split_path(members[0]["path"])
-                if _under(segments, base):
-                    limits.append(FolderLimit(base, quota))
-        return limits
+        if self.shares is not None:
+            groups: list[int] = []
+            if share_group is not None:
+                groups.append(share_group)
+            if share_email:
+                groups.extend(share.group_id for share in self.shares.active_for(share_email) if _under(segments, share.segments))
+            for group in dict.fromkeys(groups):
+                quota = self.shares.quota(group)
+                members = self.shares._rows("WHERE group_id = ? AND disabled_at IS NULL", (group,))
+                if quota is not None and members:
+                    base = split_path(members[0]["path"])
+                    if _under(segments, base):
+                        limits.append(FolderLimit(base, quota))
+        return list(dict.fromkeys(limits))
+
+    def tightest(self, limits: Sequence[FolderLimit]) -> dict[str, int] | None:
+        """幾個上限裡剩下最少的那一個（網頁顯示用）：{"limit", "used"}；沒有上限回 None。"""
+        best: dict[str, int] | None = None
+        for limit in limits:
+            used = self.usage(limit.segments)
+            if best is None or limit.quota_bytes - used < best["limit"] - best["used"]:
+                best = {"limit": limit.quota_bytes, "used": used}
+        return best
 
     def check(self, segments: Sequence[str], size: int, limits: Sequence[FolderLimit]) -> None:
         """要在 segments 放 size 位元組：每一個上限都還放得下，否則 FolderFull。"""
