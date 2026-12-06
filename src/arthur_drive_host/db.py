@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import datetime as dt
 import hashlib
 import json
@@ -325,18 +326,56 @@ EVENT_CONTEXT: contextvars.ContextVar[dict[str, object] | None] = contextvars.Co
 """這個請求寫的每一筆活動紀錄都要多帶的細節。網頁入口用它標出從 App 來的請求（via=app、app_os）。"""
 
 
+@dataclasses.dataclass(frozen=True)
+class Batch:
+    """同一批上傳或下載（用戶端在每個請求帶 X-Arthur-Batch 與 X-Arthur-Batch-Root）。
+
+    id 是用戶端產生的隨機編號，root 是那一批的資料夾在雲端硬碟裡的完整位置（顯示在紀錄上）。"""
+
+    id: str
+    root: str
+
+
+BATCH: contextvars.ContextVar[Batch | None] = contextvars.ContextVar("event_batch", default=None)
+"""這個請求屬於哪一批。設了的話，上傳與下載不各寫一筆，而是併進那一批的一筆（見 Events.record）。"""
+
+BATCH_ACTIONS = {"upload": "upload_folder", "download": "download_batch"}
+"""每個檔案的動作 → 併成一筆時的動作。"""
+BATCH_TTL = dt.timedelta(hours=24)
+"""同一批的對應表留多久（只放在記憶體：服務重新啟動後，同一批接下來的檔案會變成新的一筆）。"""
+BATCH_MAX = 10_000
+
+
+@dataclasses.dataclass
+class _BatchRow:
+    event_id: int
+    count: int
+    size: int
+    started: dt.datetime
+
+
 class Events:
     """活動紀錄：誰在什麼時候對哪個位置做了什麼。阿舍雲管理的「紀錄」頁讀這裡。"""
 
     def __init__(self, db: Database, *, clock: Callable[[], dt.datetime] = utcnow) -> None:
         self.db = db
         self._clock = clock
+        self._batches: dict[tuple[str, str, str], _BatchRow] = {}
+        self._batch_lock = threading.Lock()
 
-    def record(self, actor: str, action: str, path: str | None = None, **detail: object) -> None:
+    def record(self, actor: str, action: str, path: str | None = None, **detail: object) -> int:
+        """寫一筆，回傳它的編號。在一批裡（BATCH）的上傳與下載併進那一批的一筆，回傳那一筆的編號。"""
+        batch = BATCH.get()
+        if batch is not None and action in BATCH_ACTIONS:
+            size = detail.get("size")
+            return self._record_batch(actor, BATCH_ACTIONS[action], batch, size if isinstance(size, int) else 0)
+        return self._insert(actor, action, path, detail)
+
+    def _insert(self, actor: str, action: str, path: str | None, detail: dict[str, object]) -> int:
         context = EVENT_CONTEXT.get()
         if context:
             detail = {**context, **detail}
-        self.db.connection().execute(
+        cursor = self.db.connection().execute(
             "INSERT INTO events(at, actor, action, path, detail) VALUES(?, ?, ?, ?, ?)",
             (
                 to_iso(self._clock()),
@@ -346,6 +385,38 @@ class Events:
                 json.dumps(detail, ensure_ascii=False) if detail else None,
             ),
         )
+        return int(cursor.lastrowid or 0)
+
+    def update_detail(self, event_id: int, **changes: object) -> None:
+        """改一筆紀錄的細節（只改給的欄位）。"""
+        conn = self.db.connection()
+        row = conn.execute("SELECT detail FROM events WHERE id = ?", (event_id,)).fetchone()
+        if row is None:
+            return
+        detail = json.loads(row["detail"]) if row["detail"] else {}
+        detail.update(changes)
+        conn.execute("UPDATE events SET detail = ? WHERE id = ?", (json.dumps(detail, ensure_ascii=False), event_id))
+
+    def _record_batch(self, actor: str, action: str, batch: Batch, size: int) -> int:
+        key = (actor, batch.id, action)
+        now = self._clock()
+        # 整段拿著鎖：同一批的兩個檔案同時完成時，不會各自開一筆。
+        with self._batch_lock:
+            row = self._batches.get(key)
+            if row is not None and now - row.started > BATCH_TTL:
+                row = None
+            if row is None:
+                if len(self._batches) >= BATCH_MAX:
+                    self._batches = {k: v for k, v in self._batches.items() if now - v.started <= BATCH_TTL}
+                    if len(self._batches) >= BATCH_MAX:
+                        self._batches.clear()
+                event_id = self._insert(actor, action, batch.root, {"count": 1, "size": size})
+                self._batches[key] = _BatchRow(event_id, 1, size, now)
+                return event_id
+            row.count += 1
+            row.size += size
+            self.update_detail(row.event_id, count=row.count, size=row.size)
+            return row.event_id
 
     def recent(self, limit: int = 50) -> list[dict[str, object]]:
         return self.query(limit=limit)

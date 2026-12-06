@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import Callable
 
-from arthur_drive_host.db import Events
+from arthur_drive_host.db import Batch, Events
 
 
 class RateLimit:
@@ -118,6 +118,8 @@ class Ticket:
     space: str
     relative: tuple[str, ...]
     expires: float
+    batch: Batch | None = None
+    """App 的批次下載：換票時帶了批次的標頭，下載時併進那一批的一筆紀錄。"""
 
 
 class Tickets:
@@ -138,6 +140,7 @@ class Tickets:
         space: str,
         relative,
         session_id: int | None = None,
+        batch: Batch | None = None,
     ) -> str:
         now = self._clock()
         code = secrets.token_urlsafe(24)
@@ -147,7 +150,7 @@ class Tickets:
                 if len(self._tickets) >= self.MAX_OUTSTANDING:
                     raise OverflowError("下載票太多了，稍後再試")
             self._tickets[code] = Ticket(
-                principal_kind, email, session_id, link_id, space, tuple(relative), now + self._ttl
+                principal_kind, email, session_id, link_id, space, tuple(relative), now + self._ttl, batch
             )
         return code
 

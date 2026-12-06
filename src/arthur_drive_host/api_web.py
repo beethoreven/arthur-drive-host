@@ -20,8 +20,10 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import threading
 from typing import TYPE_CHECKING
+from urllib.parse import unquote
 
 from flask import Flask, Response, g, request
 
@@ -45,7 +47,7 @@ from arthur_drive_host.auth_google import LoginRejected, LoginUnavailable
 from arthur_drive_host.awake import schedule_report
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import join_path, split_path
-from arthur_drive_host.db import EVENT_CONTEXT
+from arthur_drive_host.db import BATCH, EVENT_CONTEXT, Batch
 from arthur_drive_host.limits import KeyedRateLimit, RateLimit, RejectionLog, Tickets
 from arthur_drive_host.resumable import Pending
 from arthur_drive_host.storage import (
@@ -66,9 +68,14 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-ALLOWED_HEADERS = "Authorization, Content-Type, X-Arthur-Link, X-Arthur-Sha256, X-Arthur-Overwrite, Upload-Offset"
+ALLOWED_HEADERS = (
+    "Authorization, Content-Type, X-Arthur-Link, X-Arthur-Sha256, X-Arthur-Overwrite, Upload-Offset, "
+    "X-Arthur-Batch, X-Arthur-Batch-Root"
+)
 EXPOSED_HEADERS = "Retry-After, X-Arthur-Mtime, Upload-Offset, Upload-Length"
 RESUMABLE_CONTENT_TYPE = "application/offset+octet-stream"
+BATCH_ID = re.compile(r"^[0-9A-Za-z-]{8,64}$")
+BATCH_ROOT_MAX = 2000
 
 
 class Unauthorized(StorageError):
@@ -327,6 +334,33 @@ def create_web_app(
             return None
         return {"limit": quota, "used": folder_quotas.usage(share.segments)}
 
+    resumable_batches: dict[str, Batch] = {}
+    resumable_batches_lock = threading.Lock()
+
+    def request_batch(grant: Grant) -> Batch | None:
+        """這個請求屬於哪一批（X-Arthur-Batch 與 X-Arthur-Batch-Root）。沒帶、格式不對、或那一批的資料夾
+        不在這個檔案的上層，都當成沒帶（照舊每個檔案一筆，不拒絕請求）。"""
+        batch_id = request.headers.get("X-Arthur-Batch", "").strip()
+        raw_root = request.headers.get("X-Arthur-Batch-Root")
+        if not batch_id or raw_root is None or not BATCH_ID.match(batch_id) or len(raw_root) > BATCH_ROOT_MAX:
+            return None
+        try:
+            root = split_path(unquote(raw_root.strip(), errors="strict"))
+        except (StorageError, UnicodeDecodeError, ValueError):
+            return None
+        relative = grant.relative
+        if len(root) >= len(relative) or relative[: len(root)] != root:
+            return None
+        return Batch(batch_id, join_path((*grant.base, *root)))
+
+    @contextlib.contextmanager
+    def in_batch(batch: Batch | None):
+        token = BATCH.set(batch)
+        try:
+            yield
+        finally:
+            BATCH.reset(token)
+
     # ------------------------------------------------------------ 不用登入
 
     @app.get("/web/v1/ping")
@@ -561,6 +595,7 @@ def create_web_app(
                 link_id=principal.link.id if principal.link is not None else None,
                 space=space,
                 relative=grant.relative,
+                batch=request_batch(grant),
             )
         except OverflowError:
             raise RateLimited("下載的請求太多，稍後再試", retry_after=60) from None
@@ -599,7 +634,8 @@ def create_web_app(
         grant = authorize(principal, ticket_info.space, ticket_info.relative, READ)
         target = storage.resolve(grant.segments)
         handle = storage.open_read(target)
-        service.events.record(principal.actor, "download", target.display, size=target.size)
+        with in_batch(ticket_info.batch):
+            service.events.record(principal.actor, "download", target.display, size=target.size)
         return send_file(service, handle, target.segments[-1])
 
     def check_size_limit(principal: Principal, size: int) -> None:
@@ -662,7 +698,7 @@ def create_web_app(
         limits = upload_limits(principal, space, grant)
         limited = bool(limits) and not (digest and storage.is_identical(grant.segments, size, digest))
         reservation = folder_quotas.reservation(grant.segments, size, limits) if limited else contextlib.nullcontext()
-        with reservation:
+        with reservation, in_batch(request_batch(grant)):
             result = receive_upload(
                 service,
                 grant.segments,
@@ -732,6 +768,13 @@ def create_web_app(
             if principal.is_owner
             else rules.RESUMABLE_PENDING_FACTOR * settings.others_file_limit_bytes,
         )
+        batch = request_batch(grant)
+        if batch is not None:
+            # PATCH 不帶批次的標頭：記在這個續傳上（只在記憶體，服務重新啟動後這個檔案會自己一筆）。
+            with resumable_batches_lock:
+                if len(resumable_batches) >= rules.RESUMABLE_PER_OWNER * 200:
+                    resumable_batches.clear()
+                resumable_batches[pending.id] = batch
         return resumable_headers(Response(json.dumps(pending.to_dict(), ensure_ascii=False), 201, mimetype="application/json"), pending)
 
     @app.get("/web/v1/resumable")
@@ -768,7 +811,15 @@ def create_web_app(
             # 帳號被停用或權限被收回。被擋下時收到的內容留著，重新登入後送一次空的 PATCH 就會存進去。
             recheck_write(principal, pending.space, grant)
             # 資料夾上限在開上傳時就預留了（再查一次會把自己的預留算兩次）。
-            result = resumable.finish(pending, grant.segments)
+            with resumable_batches_lock:
+                batch = resumable_batches.get(pending.id)
+            try:
+                with in_batch(batch):
+                    result = resumable.finish(pending, grant.segments)
+            finally:
+                # 存進去或失敗（失敗時這個上傳就結束了，用戶端會重新開一個）都不再需要。
+                with resumable_batches_lock:
+                    resumable_batches.pop(pending.id, None)
         payload = {**pending.to_dict(), "done": result is not None}
         if result is not None:
             payload["result"] = {
@@ -783,6 +834,8 @@ def create_web_app(
     def resumable_cancel(upload_id: str):
         principal = require_principal()
         resumable.cancel(upload_id, upload_owner(principal))
+        with resumable_batches_lock:
+            resumable_batches.pop(upload_id, None)
         return {"ok": True}
 
     # ------------------------------------------------------------ 整理（只有擁有者）
