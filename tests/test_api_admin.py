@@ -277,6 +277,44 @@ def test_restoring_a_shared_folder_asks_before_its_shares_come_back(admin, servi
     assert bool(service.shares.active_for(FRIEND)) is keep
 
 
+@pytest.mark.parametrize("route", ["trash", "deleted"])
+def test_declining_access_takes_effect_only_when_the_restore_succeeds(admin, service, data_dir, route):
+    """選了「不要一起恢復」但救回失敗（原位置已經有同名的）：分享不能先被改成手動停用，下次救回照樣要問。"""
+    (data_dir / "X").mkdir()
+    (data_dir / "X" / "a.txt").write_bytes(b"a")
+    share = service.shares.create(("X",), FRIEND, "viewer", actor="test")
+    admin("POST", "/admin/v1/files/delete", json={"path": "X"})
+    [item] = admin("GET", "/admin/v1/trash").json["items"]
+    (data_dir / "X").mkdir()  # 同名的占住原位置
+
+    def restore(**extra):
+        if route == "trash":
+            return admin("POST", f"/admin/v1/trash/{item['id']}/restore", json=extra)
+        return admin("POST", "/admin/v1/deleted/restore", json={"id": f"trash:{item['id']}", **extra})
+
+    failed = restore(restore_access=False)
+    assert failed.status_code == 409 and failed.json["error"] == "exists"
+    assert service.shares.get(share.id).disabled_reason == "deleted", "救回失敗時分享的狀態不動"
+    assert not service.events.query(action="share_kept_closed")
+    (data_dir / "X").rmdir()
+    asked = restore()
+    assert asked.status_code == 409 and asked.json["error"] == "access_will_return", "下次救回照樣先問"
+    done = restore(restore_access=False)
+    assert done.status_code == 200 and (data_dir / "X" / "a.txt").exists()
+    assert service.shares.get(share.id).disabled_reason == "manual" and not service.shares.active_for(FRIEND)
+
+
+def test_restoring_elsewhere_asks_about_what_comes_back_there(admin, service, data_dir):
+    """救回到別的位置：跟著恢復的是那個位置底下的，原位置的分享不會回來，所以不問、原位置的分享維持停用。"""
+    (data_dir / "X").mkdir()
+    share = service.shares.create(("X",), FRIEND, "viewer", actor="test")
+    admin("POST", "/admin/v1/files/delete", json={"path": "X"})
+    [item] = admin("GET", "/admin/v1/trash").json["items"]
+    done = admin("POST", f"/admin/v1/trash/{item['id']}/restore", json={"to": "Y"})
+    assert done.status_code == 200 and (data_dir / "Y").is_dir()
+    assert service.shares.get(share.id).disabled_reason == "deleted" and not service.shares.active_for(FRIEND)
+
+
 def test_restoring_without_shares_does_not_ask(admin, data_dir):
     (data_dir / "a.txt").write_bytes(b"x")
     admin("POST", "/admin/v1/files/delete", json={"path": "a.txt"})

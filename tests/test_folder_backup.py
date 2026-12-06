@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import os
 import time
 
@@ -156,13 +157,69 @@ def test_same_size_with_a_new_time_is_copied(backup, data_dir, target):
     assert (files_dir(target) / "a.txt").read_bytes() == b"ONE"
 
 
-def test_time_within_two_seconds_counts_as_unchanged(backup, data_dir, target):
+@pytest.fixture
+def coarse_target(monkeypatch):
+    """把備份位置當成 FAT／exFAT（修改時間只記到 2 秒）：測試的暫存資料夾是 NTFS，試寫一定是精確的。"""
+    monkeypatch.setattr(fb, "_mtime_tolerance", lambda folder: rules.BACKUP_MTIME_TOLERANCE_NS)
+
+
+def test_time_within_two_seconds_counts_as_unchanged(backup, data_dir, target, coarse_target):
     """FAT／exFAT 的外接硬碟只記到 2 秒，修改時間會被捨去。"""
     write(data_dir / "a.txt", b"one", mtime=1_700_000_001)
     enable(backup, target)
     backup.run_round()
     os.utime(files_dir(target) / "a.txt", (1_700_000_000, 1_700_000_000))
     assert backup.run_round()["copied"] == 0
+
+
+def test_backup_folder_that_keeps_exact_times_is_detected(target):
+    target.mkdir()
+    assert fb._mtime_tolerance(str(target)) == rules.BACKUP_MTIME_PRECISE_TOLERANCE_NS, "NTFS 記得住精確的修改時間"
+    assert list(target.iterdir()) == [], "試寫的暫存檔要刪掉"
+
+
+def test_unreachable_backup_folder_falls_back_to_two_seconds(tmp_path):
+    assert fb._mtime_tolerance(str(tmp_path / "不存在")) == rules.BACKUP_MTIME_TOLERANCE_NS
+
+
+def test_same_size_saved_again_within_two_seconds_is_copied(backup, data_dir, target):
+    """備份位置記得住精確的修改時間時，2 秒內同樣大小再存一次的也要再複製。"""
+    write(data_dir / "doc.txt", b"AAAA")
+    t0 = 1_700_000_000_000_000_000
+    os.utime(data_dir / "doc.txt", ns=(t0, t0))
+    enable(backup, target)
+    backup.run_round()
+    (data_dir / "doc.txt").write_bytes(b"BBBB")
+    os.utime(data_dir / "doc.txt", ns=(t0 + 1_500_000_000, t0 + 1_500_000_000))
+    assert backup.run_round()["copied"] == 1
+    assert (files_dir(target) / "doc.txt").read_bytes() == b"BBBB"
+    assert backup.run_round()["copied"] == 0, "複製好之後就不再複製"
+
+
+def test_file_changed_while_copying_is_copied_again(backup, data_dir, target, coarse_target, monkeypatch):
+    """複製途中檔案又被存了一次（同樣大小、修改時間只差 1 秒）：就算容許 2 秒誤差，下一輪也一定再複製。"""
+    source = data_dir / "doc.txt"
+    write(source, b"AAAA", mtime=1_700_000_000)
+    original = fb._open_shared
+    changed = []
+
+    def open_then_change(path):
+        if changed:
+            return original(path)
+        changed.append(True)
+        with original(path) as reader:
+            before = io.BytesIO(reader.read())  # 複製拿到的是改之前的內容
+        source.write_bytes(b"BBBB")  # 複製期間來源被改掉
+        os.utime(source, (1_700_000_001, 1_700_000_001))
+        return before
+
+    monkeypatch.setattr(fb, "_open_shared", open_then_change)
+    enable(backup, target)
+    assert backup.run_round()["copied"] == 1
+    assert (files_dir(target) / "doc.txt").read_bytes() == b"AAAA", "第一輪複製到的是改之前的內容"
+    assert backup.run_round()["copied"] == 1
+    assert (files_dir(target) / "doc.txt").read_bytes() == b"BBBB"
+    assert os.stat(files_dir(target) / "doc.txt").st_mtime == 1_700_000_001, "再複製後修改時間跟來源一樣"
 
 
 def test_deleted_files_stay_in_the_backup(backup, data_dir, target):

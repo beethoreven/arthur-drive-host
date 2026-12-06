@@ -239,10 +239,10 @@ App 傳大檔時網路常會斷，所以網頁入口另外有一套可以接續�
 | `POST /web/v1/spaces/<空間>/resumable` | 開一個上傳：`path`、`size`、`sha256`（一定要給）、`overwrite`。檢查跟一般上傳一樣（權限、類型、大小限制、資料夾上限、空間），通過就先預留這個大小。回應帶編號與 `Upload-Offset: 0`。 |
 | `HEAD`／`GET /web/v1/resumable/<編號>` | 問收到哪裡（`Upload-Offset`、`Upload-Length`）。 |
 | `PATCH /web/v1/resumable/<編號>` | 從 `Upload-Offset` 接著送，`Content-Type: application/offset+octet-stream`，一定要帶 `Content-Length`。位置對不上回 409 `offset_mismatch`。送到最後一個 byte 時核對 SHA-256、存進正式位置（同一套暫存→核對→改名），回應帶 `done` 與結果。 |
-| `DELETE /web/v1/resumable/<編號>` | 放棄，刪掉收到的部分、放掉預留。 |
+| `DELETE /web/v1/resumable/<編號>` | 放棄，刪掉收到的部分、放掉預留。那一刻正在收內容的話也馬上成功：先標成取消，那一段收完或斷掉時才刪、才放掉預留。 |
 | `GET /web/v1/resumable` | 列出自己還沒傳完的上傳（App 重新打開時接著做）。 |
 
-- 收到一半的內容放在 `.arthur-drive\uploads`（`<編號>.part` 加一份 `<編號>.json`），連線斷掉也留著，服務重新啟動後照樣接得上。7 天沒有再送的，維護工作會刪掉並放掉預留。每個人最多同時 50 個（超過回 429 `too_many_uploads`）。
+- 收到一半的內容放在 `.arthur-drive\uploads`（`<編號>.part` 加一份 `<編號>.json`），連線斷掉也留著，服務重新啟動後照樣接得上。7 天沒有再送的，維護工作會刪掉並放掉預留；開了之後一個 byte 都沒送到的，24 小時就刪掉（開新的上傳時也會先清一次過期的）。每個人最多同時 50 個（超過回 429 `too_many_uploads`）；擁有者以外的人，還沒傳完的加起來最多是「別人上傳的單檔上限」的 2 倍（超過回 429 `pending_too_large`）：開上傳就預留整個大小，不限的話只開不送就能把空間占住。最後一段送完、存進去之前，跟一般上傳一樣再驗一次登入、帳號停用與權限；被擋下時收到的內容留著，重新登入後送一段空的就存好。
 - 只有開這個上傳的那個身分（同一個帳號；經由連結時還要同一條連結）能接著送或放棄；每次 `PATCH` 都重新檢查權限：傳到一半分享被收回、連結被停用，就送不下去。
 - 預留算進空間上限，不會傳到最後才發現放不下。
 
@@ -299,7 +299,7 @@ App 傳大檔時網路常會斷，所以網頁入口另外有一套可以接續�
 
 - 為什麼：雲端資料夾只在一顆硬碟上。硬碟壞掉、誤刪、被分享的人亂刪時，要有另一份。
 - 做法（`folder_backup.py`）：在阿舍雲管理的「備份」頁設定備份位置（例如另一顆硬碟上的資料夾）與週期（1 到 168 小時，預設 1 小時）。**預設關閉**，打開時一定要有備份位置；位置不存在就建立，但上一層一定要在（外接硬碟沒接上時不在別處亂建）。
-- 只複製改過的檔案：備份裡沒有、或大小、修改時間跟雲端資料夾的不一樣才複製，修改時間跟著複製過去，下一輪才比得出沒改過。修改時間容許 2 秒誤差（FAT／exFAT 的外接硬碟只記到 2 秒）。底層是自己用 Python 複製（先寫暫存檔、再換成正式的名字），跟 robocopy 的 `/XO` 同一個判斷。
+- 只複製改過的檔案：備份裡沒有、或大小、修改時間跟雲端資料夾的不一樣才複製，修改時間跟著複製過去，下一輪才比得出沒改過。每一輪開始時在備份位置試寫一個暫存檔，看記不記得住精確的修改時間：記得住（NTFS）就照精確的時間比，2 秒內同樣大小再存一次的也會再複製；記不住（FAT／exFAT 只記到 2 秒）就容許 2 秒誤差。複製途中來源又被改了，備份那一份的修改時間會往前調一小時，下一輪一定再複製。底層是自己用 Python 複製（先寫暫存檔、再換成正式的名字），跟 robocopy 的 `/XO` 同一個判斷。
 - 刻意的取捨（擁有者決定的）：**雲端資料夾裡刪掉的東西，備份裡留著不刪**，誤刪或被亂刪時救得回來，代價是備份會越來越大，要偶爾自己清；**檔案改過時直接覆蓋**，不留舊版本。雲端資料夾裡同一個名字從檔案換成資料夾（或反過來）時，備份裡舊的那個改名成「名稱 (備份時被取代 <時間>)」留著。
 - 什麼時候備份：監看（檔案總管的改動、監看漏掉的期間）與存放（經過阿舍雲的上傳、搬移、刪除、救回）一有改動就標「有改動」；每隔一個週期看一次，有改動才整個比對、複製一輪。沒有改動的那一輪不碰磁碟。服務剛啟動時不知道停著的期間改了什麼，一律當成有改動。不用 NTFS 的變更日誌（USN journal）是因為讀它要系統管理員權限，服務是用一般使用者的身分跑的。
 - 備份位置裡有兩個資料夾：`雲端資料夾\`（雲端資料夾的內容，服務自己用的 `.arthur-drive\` 不備份：垃圾桶裡的東西本來就是刪掉的，備份又不跟著刪）與 `資料庫備份\`（設定資料夾 `backups\` 裡的資料庫備份，救回檔案時分享與連結的設定也在）。
@@ -863,10 +863,10 @@ Large uploads from the app often lose the connection, so the web entrance also o
 | `POST /web/v1/spaces/<space>/resumable` | Open an upload: `path`, `size`, `sha256` (required), `overwrite`. The same checks as a normal upload (permission, type, size limit, folder limit, space); if they pass, the size is reserved. The response carries the ID and `Upload-Offset: 0`. |
 | `HEAD`/`GET /web/v1/resumable/<id>` | Ask how much has arrived (`Upload-Offset`, `Upload-Length`). |
 | `PATCH /web/v1/resumable/<id>` | Continue from `Upload-Offset` with `Content-Type: application/offset+octet-stream`; `Content-Length` is required. A wrong offset gets 409 `offset_mismatch`. When the last byte arrives, the SHA-256 is verified and the file is saved in place (the same temporary file → verify → rename), and the response carries `done` and the result. |
-| `DELETE /web/v1/resumable/<id>` | Give up: delete what arrived and release the reservation. |
+| `DELETE /web/v1/resumable/<id>` | Give up: delete what arrived and release the reservation. It succeeds right away even while a piece is being received: the upload is marked cancelled and is deleted, and its reservation released, when that piece ends. |
 | `GET /web/v1/resumable` | List your own unfinished uploads (so the app can continue after it reopens). |
 
-- Partly received content lives in `.arthur-drive\uploads` (`<id>.part` plus `<id>.json`) and survives dropped connections and service restarts. Uploads with nothing sent for 7 days are deleted by maintenance and their reservation released. At most 50 at a time per person (beyond that, 429 `too_many_uploads`).
+- Partly received content lives in `.arthur-drive\uploads` (`<id>.part` plus `<id>.json`) and survives dropped connections and service restarts. Uploads with nothing sent for 7 days are deleted by maintenance and their reservation released; uploads that never received a single byte are deleted after 24 hours (expired ones are also cleared whenever a new upload is opened). At most 50 at a time per person (beyond that, 429 `too_many_uploads`); for anyone but the owner, the declared sizes of unfinished uploads add up to at most twice the "others' single-file limit" (beyond that, 429 `pending_too_large`): opening an upload reserves its whole size, so without this, opening uploads and never sending could hold the space. Before the last piece is saved, the session, a disabled account and the permission are checked again, as for a normal upload; if that fails what arrived is kept, and an empty piece after signing in again saves it.
 - Only the identity that opened the upload (the same account, and for links the same link) can continue or cancel it, and every `PATCH` checks permission again: if a share is revoked or a link disabled mid-upload, it cannot continue.
 - The reservation counts toward the quota, so an upload does not find out at the very end that it does not fit.
 
@@ -923,7 +923,7 @@ Large uploads from the app often lose the connection, so the web entrance also o
 
 - Why: the cloud folder lives on a single disk. If the disk fails, or something is deleted by mistake or by someone it is shared with, there has to be another copy.
 - How (`folder_backup.py`): on the manager's Backup page, set a backup location (for example a folder on another disk) and an interval (1 to 168 hours, 1 hour by default). It is **off by default**, and turning it on requires a location; a missing location is created, but its parent must exist (so nothing is created somewhere else when an external disk is unplugged).
-- Only changed files are copied: a file is copied when the backup has no copy or its size or modification time differs from the cloud folder's. The modification time is copied along, so the next round can tell the file has not changed. Times within 2 seconds count as equal (FAT/exFAT external disks only record 2-second times). Copying is done in Python (write a temporary file, then rename it into place), using the same test as robocopy's `/XO`.
+- Only changed files are copied: a file is copied when the backup has no copy or its size or modification time differs from the cloud folder's. The modification time is copied along, so the next round can tell the file has not changed. At the start of each round a temporary file is written in the backup folder to see whether it keeps exact modification times: if it does (NTFS), times are compared exactly, so a file saved again within 2 seconds with the same size is copied again; if not (FAT/exFAT only record 2-second times), times within 2 seconds count as equal. If the source changes while it is being copied, the backup copy's time is set an hour earlier so the next round always copies it again. Copying is done in Python (write a temporary file, then rename it into place), using the same test as robocopy's `/XO`.
 - Deliberate trade-offs (the owner's decision): **things deleted from the cloud folder stay in the backup**, so mistaken or malicious deletions can be recovered, at the cost of a backup that keeps growing and needs an occasional manual clean-up; **a changed file overwrites the backup copy**, with no old versions kept. When a name in the cloud folder changes from a file to a folder (or the other way round), the old item in the backup is renamed to "name (備份時被取代 <time>)" and kept.
 - When a backup runs: the watcher (File Explorer changes, periods the watcher missed) and storage (uploads, moves, deletes and restores through arthur-drive) mark "changed" as soon as anything changes; once per interval the mark is checked, and only if something changed is the whole folder compared and copied. A round with no changes does not touch the disk. Right after the service starts it cannot know what changed while it was stopped, so it always counts as changed. The NTFS change journal (USN journal) is not used because reading it needs administrator rights, and the service runs as the ordinary user.
 - The backup location holds two folders: `雲端資料夾\` (the cloud folder's contents; the service's own `.arthur-drive\` is not backed up: what is in the trash was deleted already, and the backup keeps deleted things anyway) and `資料庫備份\` (the database backups from the home folder's `backups\`, so the share and link settings come back along with the files).

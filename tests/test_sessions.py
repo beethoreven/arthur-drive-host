@@ -28,6 +28,19 @@ def test_unknown_or_malformed_tokens(sessions, token):
     assert sessions.authenticate(token) is None
 
 
+@pytest.mark.parametrize(
+    "token", [TOKEN_PREFIX + "x" * 42, TOKEN_PREFIX + "x" * 44, TOKEN_PREFIX + "x" * 42 + "!", "ads-" + "x" * 43]
+)
+def test_tokens_in_the_wrong_format_never_reach_the_database(sessions, db, monkeypatch, token):
+    """格式不對的憑證一定查不到：不查資料庫（亂送的請求不會每一個都打到資料庫）。"""
+
+    def refuse():
+        raise AssertionError("不該查資料庫")
+
+    monkeypatch.setattr(db, "connection", refuse)
+    assert sessions.authenticate(token) is None
+
+
 def test_last_used_time_is_written_at_most_hourly(sessions, clock):
     session, token = sessions.create(EMAIL, None)
     clock.advance(minutes=59)

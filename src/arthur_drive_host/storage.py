@@ -1085,8 +1085,15 @@ class Storage:
         return [dict(row) for row in rows]
 
     def trash_restore(
-        self, trash_id: str, to_segments: Sequence[str] | None = None, *, actor: str
+        self,
+        trash_id: str,
+        to_segments: Sequence[str] | None = None,
+        *,
+        actor: str,
+        on_restored: Callable[[tuple[str, ...]], object] | None = None,
     ) -> dict[str, object]:
+        """on_restored：真的救回來之後（還在鎖裡、通知分享與連結恢復之前）呼叫，參數是救回的位置。
+        救回失敗（同名已存在、內容不完整等）就不會呼叫。"""
         # 用垃圾桶項目的編號鎖住：同一項不會一邊被救回、一邊被清掉（例如你按救回時，維護工作剛好在清過期的）。
         with self._locks.hold(f"trash:{trash_id}"):
             row = self._trash_row(trash_id)
@@ -1115,6 +1122,8 @@ class Storage:
                     raise Busy("救回失敗，稍後再試") from exc
                 _rmdir_quietly(slot)
                 self._delete_trash_row(trash_id)
+                if on_restored is not None:
+                    on_restored(segments)
         self.events.record(actor, "restore", target.display, trash_id=trash_id)
         self._notify("restored", segments)
         return {"path": target.display, "trash_id": trash_id, "kind": row["kind"], "size": row["size"]}

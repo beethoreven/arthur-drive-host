@@ -6,7 +6,9 @@
 
 - 收到一半的內容放在雲端資料夾的 .arthur-drive\\uploads 裡（<編號>.part 與 <編號>.json），服務重新啟動後還在。
 - 開上傳時就把整個大小預留在空間上限裡，直到傳完、取消或過期；別的上傳不會把位置搶光。
-- 7 天沒有送任何東西就清掉（rules.RESUMABLE_IDLE）。
+- 7 天沒有送任何東西就清掉（rules.RESUMABLE_IDLE）；開了之後一個 byte 都沒送到的，24 小時就清掉（rules.RESUMABLE_EMPTY_IDLE）。
+- 擁有者以外的人，還沒傳完的上傳宣告的大小加起來有上限（create 的 pending_limit），只開不送不能占住空間。
+- 正在收內容時取消：先標成取消、馬上回應，那一段收完（或斷掉）時才刪檔、放掉預留。
 - 每次送都重新檢查權限（權限可能在傳到一半時被收回），而且只有開這個上傳的人（同一個帳號、同一條連結）能接著送。
 """
 
@@ -48,6 +50,12 @@ class TooManyUploads(StorageError):
     status, code = 429, "too_many_uploads"
 
 
+class PendingTooLarge(StorageError):
+    """還沒傳完的上傳加起來太大：先傳完或取消一些（跟 too_many_uploads 一樣，用戶端稍後再試）。"""
+
+    status, code = 429, "pending_too_large"
+
+
 @dataclasses.dataclass
 class Pending:
     """一個還沒傳完的上傳。"""
@@ -74,6 +82,8 @@ class Pending:
     """經由分享開的：那一組的編號（那一組有設空間上限時，跟連結一樣從開始就預留）。"""
     folder_keys: tuple[str, ...] = ()
     """預留在哪些資料夾（只在記憶體，不存檔；啟動時重新算）。"""
+    released: bool = False
+    """預留已經放掉了（只在記憶體，不存檔）。取消、提交、清掉可能同時發生，預留只能放一次。"""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -84,8 +94,14 @@ class Pending:
             "sha256": self.sha256,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
-            "expires_at": to_iso((from_iso(self.updated_at) or utcnow()) + rules.RESUMABLE_IDLE),
+            "expires_at": to_iso(self.expires_at()),
         }
+
+    def expires_at(self) -> dt.datetime:
+        """什麼時候清掉：一個 byte 都還沒收到的從開的時候算 24 小時（送空的內容不會延長），其他的從最後一次送算 7 天。"""
+        if self.offset == 0 and self.size > 0:
+            return (from_iso(self.created_at) or utcnow()) + rules.RESUMABLE_EMPTY_IDLE
+        return (from_iso(self.updated_at) or utcnow()) + rules.RESUMABLE_IDLE
 
 
 class ResumableUploads:
@@ -99,8 +115,9 @@ class ResumableUploads:
         self._clock = clock
         self._guard = threading.Lock()
         self._pending: dict[str, Pending] = {}
-        self._opening: dict[str, str] = {}  # 正在開（還沒放進 _pending）的上傳：id → owner，數每人上限時也要算
+        self._opening: dict[str, tuple[str, int]] = {}  # 正在開（還沒放進 _pending）的上傳：id → (owner, 大小)，數每人上限時也要算
         self._busy: set[str] = set()
+        self._cancelled: set[str] = set()  # 正在收內容時被取消的：那一段結束時才刪檔、放掉預留
 
     # ------------------------------------------------------------ 啟動與維護
 
@@ -117,6 +134,7 @@ class ResumableUploads:
                 with open(os.path.join(self.directory, name), encoding="utf-8") as handle:
                     data = json.load(handle)
                 data.pop("folder_keys", None)
+                data.pop("released", None)
                 pending = Pending(**{**data, "segments": tuple(data["segments"])})
                 pending.offset = os.path.getsize(self._part(stem))
             except (OSError, ValueError, TypeError, KeyError):
@@ -146,19 +164,20 @@ class ResumableUploads:
         self.purge_expired()
 
     def purge_expired(self) -> int:
-        cutoff = self._clock() - rules.RESUMABLE_IDLE
+        now = self._clock()
         with self._guard:
             expired = [
                 pending
                 for pending in self._pending.values()
-                if pending.id not in self._busy and (from_iso(pending.updated_at) or cutoff) <= cutoff
+                if pending.id not in self._busy and pending.expires_at() <= now
             ]
             for pending in expired:
                 del self._pending[pending.id]
         for pending in expired:
             self._discard(pending)
         if expired:
-            log.info("清掉 %d 個超過 %d 天沒動的上傳", len(expired), rules.RESUMABLE_IDLE.days)
+            log.info("清掉 %d 個過期的上傳（%d 天沒動，或開了 %d 小時都沒送任何內容）", len(expired),
+                     rules.RESUMABLE_IDLE.days, rules.RESUMABLE_EMPTY_IDLE.total_seconds() // 3600)
         return len(expired)
 
     def close(self) -> None:
@@ -185,18 +204,27 @@ class ResumableUploads:
         make_parents: bool,
         folder_limited: bool = False,
         share_group: int | None = None,
+        pending_limit: int | None = None,
     ) -> Pending:
+        """pending_limit：這個人還沒傳完的上傳（含這一個）宣告的大小加起來的上限；None 是不限（擁有者）。"""
         if not re.fullmatch(r"[0-9a-f]{64}", sha256 or ""):
             raise BadRequest("sha256 要是 64 個十六進位字元")
         upload_id = secrets.token_hex(16)
+        # 維護工作一天才跑一次：開新的之前先清掉已經過期的（只看記憶體裡的清單），過期的預留不會擋住新的上傳。
+        self.purge_expired()
         # 數與佔位在同一個鎖裡：同時開很多個時，先數再加的話每個都會看到「還沒滿」。
         with self._guard:
-            mine = sum(1 for item in self._pending.values() if item.owner == owner) + sum(
-                1 for item in self._opening.values() if item == owner
-            )
-            if mine >= rules.RESUMABLE_PER_OWNER:
+            sizes = [item.size for item in self._pending.values() if item.owner == owner] + [
+                item_size for item_owner, item_size in self._opening.values() if item_owner == owner
+            ]
+            if len(sizes) >= rules.RESUMABLE_PER_OWNER:
                 raise TooManyUploads(f"還沒傳完的上傳太多（最多 {rules.RESUMABLE_PER_OWNER} 個），先傳完或取消一些")
-            self._opening[upload_id] = owner
+            if pending_limit is not None and sum(sizes) + size > pending_limit:
+                raise PendingTooLarge(
+                    f"還沒傳完的上傳加起來太大（最多 {rules.format_bytes(pending_limit)}），先傳完或取消一些",
+                    retry_after=60,
+                )
+            self._opening[upload_id] = (owner, size)
         try:
             return self._create(
                 upload_id, owner=owner, actor=actor, space=space, path=path, segments=segments, size=size,
@@ -264,11 +292,21 @@ class ResumableUploads:
             return [item for item in self._pending.values() if item.owner == owner]
 
     def cancel(self, upload_id: str, owner: str) -> None:
+        """取消。正在收內容時不等它：先從清單拿掉並標成取消（之後查、接著送都是「找不到」），
+        那一段收完或斷掉時（_hold 結束時）才刪檔、放掉預留。"""
         pending = self.get(upload_id, owner)
-        with self._hold(pending):
-            with self._guard:
-                self._pending.pop(pending.id, None)
+        with self._guard:
+            if self._pending.pop(pending.id, None) is None:
+                raise NotFound("找不到這個上傳（可能已經傳完或取消了）")
+            if pending.id in self._busy:
+                self._cancelled.add(pending.id)
+                return
+            self._busy.add(pending.id)
+        try:
             self._discard(pending)
+        finally:
+            with self._guard:
+                self._busy.discard(pending.id)
 
     # ------------------------------------------------------------ 接著送
 
@@ -285,6 +323,8 @@ class ResumableUploads:
                 handle.seek(offset)
                 try:
                     while remaining > 0:
+                        if pending.id in self._cancelled:
+                            break  # 收的途中被取消：不再讀，_hold 結束時刪檔
                         chunk = stream.read(min(CHUNK, remaining))
                         if not chunk:
                             break
@@ -296,6 +336,8 @@ class ResumableUploads:
                 os.fsync(handle.fileno())
                 handle.truncate()
                 pending.offset = handle.tell()
+            if pending.id in self._cancelled:
+                raise NotFound("這個上傳已經取消了")
             pending.updated_at = to_iso(self._clock()) or pending.updated_at
             self._save(pending)
             if failure is not None or remaining:
@@ -328,6 +370,8 @@ class ResumableUploads:
                     self._remove_quietly(self._meta(pending.id))
                     self._remove_quietly(part)
 
+            if pending.id in self._cancelled:
+                raise NotFound("這個上傳已經取消了")
             # 提交失敗（例如上傳期間出現同名的檔案、資料夾被刪）時 release 也會被呼叫：這個上傳就結束了，
             # 用戶端照錯誤處理（例如問要不要覆蓋）後重新開一個上傳。
             return self.storage.commit_prepared(
@@ -358,6 +402,11 @@ class ResumableUploads:
         finally:
             with self._guard:
                 self._busy.discard(pending.id)
+                cancelled = pending.id in self._cancelled
+                self._cancelled.discard(pending.id)
+            if cancelled:
+                # 收內容的途中被取消了：現在才刪（收的時候檔案還開著）。提交已經成功的話，release 放過預留了，不會放兩次。
+                self._discard(pending)
 
     def _discard(self, pending: Pending) -> None:
         self._release_space(pending)
@@ -369,6 +418,10 @@ class ResumableUploads:
         return self.folder_quotas.limits_for(segments, via_link=via_link, share_group=share_group)
 
     def _release_space(self, pending: Pending) -> None:
+        with self._guard:
+            if pending.released:
+                return
+            pending.released = True
         self.storage.release(pending.size)
         if pending.folder_keys and self.folder_quotas is not None:
             self.folder_quotas.release(pending.folder_keys, pending.size)
@@ -378,6 +431,7 @@ class ResumableUploads:
         data = dataclasses.asdict(pending)
         data.pop("offset")
         data.pop("folder_keys")
+        data.pop("released")
         data["segments"] = list(pending.segments)
         tmp = self._meta(pending.id) + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as handle:

@@ -2,7 +2,8 @@
 
 續傳要守的：斷線時收到的部分留著；位置不對就說服務收到哪裡；只有開上傳的人能接著送；權限收回下一段就擋；
 全部收到才核對檢查碼與提交（跟一般上傳一樣進垃圾桶、算用量）；空間從開始就預留；服務重新啟動後讀得回來；
-7 天沒動就清掉。
+7 天沒動就清掉（一個 byte 都沒送的 24 小時）；正在收的時候取消也放得掉預留；最後一段存進去之前再驗身分；
+擁有者以外的人只開不送不能占住空間。
 """
 
 from __future__ import annotations
@@ -10,12 +11,14 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import threading
 
 import pytest
 
 from arthur_drive_host.api_web import create_web_app
 from arthur_drive_host.core import rules
 from arthur_drive_host.resumable import ResumableUploads
+from arthur_drive_host.storage import NotFound
 from test_api_web import FRIEND, OWNER, configured, events, login, share  # noqa: F401（fixture）
 
 APP_UA = {"User-Agent": "ArthurDriveApp/0.1.0 (Android 15)"}
@@ -191,6 +194,190 @@ def test_cancel_releases(web, configured):
     assert web.delete(f"/web/v1/resumable/{upload_id}", headers=headers).json == {"ok": True}
     assert configured.storage._reserved == 0
     assert web.delete(f"/web/v1/resumable/{upload_id}", headers=headers).status_code == 404
+
+
+def test_cancel_while_receiving_releases_everything_when_the_piece_ends(web, configured, data_dir):
+    """取消時那個上傳正在收內容：取消馬上成功；那一段結束時刪掉收到的內容，全域與分享上限的預留都放掉。"""
+    (data_dir / "共用").mkdir()
+    created = configured.shares.create(("共用",), FRIEND, "editor", actor="test")
+    configured.shares.set_quota(created.group_id, 10 * rules.MB, actor="test")
+    friend = login(web, FRIEND)
+    data = b"x" * (8 * rules.MB)
+    upload_id = start(web, friend, "big.bin", data, space=created.space).json["id"]
+    pending = configured.resumable.get(upload_id, f"user:{FRIEND}")
+    receiving, release = threading.Event(), threading.Event()
+
+    class Slow(io.BytesIO):
+        def read(self, size=-1):
+            receiving.set()
+            release.wait(5)
+            return super().read(min(size, 1024))
+
+    ended = []
+
+    def receive():
+        try:
+            configured.resumable.append(pending, 0, len(data), Slow(data))
+        except Exception as exc:  # noqa: BLE001（記下那一段怎麼結束）
+            ended.append(exc)
+
+    worker = threading.Thread(target=receive)
+    worker.start()
+    assert receiving.wait(5)
+    cancel = web.delete(f"/web/v1/resumable/{upload_id}", headers=friend)
+    assert cancel.status_code == 200 and cancel.json == {"ok": True}, "正在收也取消得了（不是 503 busy）"
+    assert web.head(f"/web/v1/resumable/{upload_id}", headers=friend).status_code == 404, "取消後就查不到"
+    release.set()
+    worker.join(10)
+    assert not worker.is_alive()
+    assert len(ended) == 1 and isinstance(ended[0], NotFound), "收到一半的那一段知道已經取消"
+    assert configured.storage._reserved == 0
+    assert not any(configured.folder_quotas._reserved.values()), "分享上限的預留也放掉"
+    assert os.listdir(data_dir / ".arthur-drive" / "uploads") == []
+    small = b"y" * (3 * rules.MB)
+    check = web.post(f"/web/v1/spaces/{created.space}/uploads", json={"path": "other.bin", "size": len(small)}, headers=friend)
+    assert check.status_code == 200, check.json
+
+
+def test_cancel_while_committing_releases_only_once(configured, data_dir):  # noqa: F811
+    """提交途中取消：提交照樣完成（已經在存了），預留只放一次（不會變成負的）。"""
+    uploads = configured.resumable
+    data = b"commit-me"
+    pending = uploads.create(
+        owner="user:me", actor="web:me", space="drive", path="h.bin", segments=("h.bin",), size=len(data),
+        sha256=sha(data), overwrite=False, make_parents=True,
+    )
+    uploads.append(pending, 0, len(data), io.BytesIO(data))
+    original = configured.storage.commit_prepared
+
+    def commit_after_cancel(*args, **kwargs):
+        uploads.cancel(pending.id, "user:me")
+        return original(*args, **kwargs)
+
+    configured.storage.commit_prepared = commit_after_cancel
+    try:
+        result = uploads.finish(pending, ("h.bin",))
+    finally:
+        configured.storage.commit_prepared = original
+    assert result["state"] == "created" and (data_dir / "h.bin").read_bytes() == data
+    assert configured.storage._reserved == 0
+    assert os.listdir(data_dir / ".arthur-drive" / "uploads") == []
+
+
+@pytest.mark.parametrize("revoke", ["logout_all", "disabled"])
+def test_last_piece_rechecks_the_session_before_committing(web, configured, data_dir, monkeypatch, revoke):
+    """最後一段送的期間被登出所有裝置或帳號被停用：跟一般上傳一樣不存進去；收到的留著，重新登入後送空的一段就存好。"""
+    (data_dir / "共用").mkdir()
+    space = share(configured, "共用", FRIEND, "editor")
+    friend = login(web, FRIEND)
+    data = b"0123456789"
+    upload_id = start(web, friend, "新.txt", data, space=space).json["id"]
+    assert send(web, friend, upload_id, 0, data[:4]).status_code == 200
+    original = configured.resumable.append
+
+    def append_then_revoke(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if revoke == "logout_all":
+            configured.sessions.revoke_all(FRIEND)
+        else:
+            configured.people.set_disabled(FRIEND, True)
+        return result
+
+    monkeypatch.setattr(configured.resumable, "append", append_then_revoke)
+    blocked = send(web, friend, upload_id, 4, data[4:])
+    assert blocked.status_code in (401, 403), blocked.json
+    assert not (data_dir / "共用" / "新.txt").exists(), "身分失效就不存進去"
+    monkeypatch.setattr(configured.resumable, "append", original)
+    if revoke == "disabled":
+        configured.people.set_disabled(FRIEND, False)
+    friend = login(web, FRIEND)
+    done = web.patch(
+        f"/web/v1/resumable/{upload_id}",
+        data=b"",
+        headers={**friend, "Upload-Offset": str(len(data)), "Content-Type": OCTET},
+        environ_overrides={"CONTENT_LENGTH": "0"},  # 測試用的用戶端遇到空的內容不帶 Content-Length
+    )
+    assert done.status_code == 200 and done.json["done"] is True, done.json
+    assert (data_dir / "共用" / "新.txt").read_bytes() == data
+
+
+def test_others_cannot_reserve_space_by_opening_uploads_they_never_send(web, configured, data_dir):
+    """被分享可以編輯（沒設上限）的人開很多個單檔上限大小的上傳、都不送：加起來最多單檔上限的 2 倍。"""
+    (data_dir / "共用").mkdir()
+    space = share(configured, "共用", FRIEND, "editor")
+    friend = login(web, FRIEND)
+    configured.settings.quota_gb = 100
+    size = configured.settings.others_file_limit_bytes
+    replies = [
+        web.post(
+            f"/web/v1/spaces/{space}/resumable",
+            json={"path": f"x{i}.bin", "size": size, "sha256": sha(str(i).encode())},
+            headers=friend,
+        )
+        for i in range(rules.RESUMABLE_PENDING_FACTOR + 3)
+    ]
+    opened = [reply for reply in replies if reply.status_code == 201]
+    refused = [reply for reply in replies if reply.status_code != 201]
+    assert len(opened) == rules.RESUMABLE_PENDING_FACTOR
+    assert refused and all(r.status_code == 429 and r.json["error"] == "pending_too_large" for r in refused)
+    assert configured.storage._reserved == rules.RESUMABLE_PENDING_FACTOR * size
+    web.delete(f"/web/v1/resumable/{opened[0].json['id']}", headers=friend)
+    again = web.post(
+        f"/web/v1/spaces/{space}/resumable", json={"path": "y.bin", "size": size, "sha256": sha(b"y")}, headers=friend
+    )
+    assert again.status_code == 201, "取消一個就能再開"
+
+
+def test_owner_is_not_limited_by_the_pending_total(web, configured):
+    headers = login(web, OWNER)
+    configured.settings.quota_gb = 100
+    size = configured.settings.others_file_limit_bytes
+    for i in range(rules.RESUMABLE_PENDING_FACTOR + 2):
+        reply = web.post(
+            "/web/v1/spaces/drive/resumable",
+            json={"path": f"o{i}.bin", "size": size, "sha256": sha(str(i).encode())},
+            headers=headers,
+        )
+        assert reply.status_code == 201, reply.json
+
+
+def test_uploads_that_never_received_anything_expire_after_a_day(configured, data_dir, clock):  # noqa: F811
+    uploads = configured.resumable
+
+    def open_one(name, data):
+        return uploads.create(
+            owner="user:me", actor="web:me", space="drive", path=name, segments=(name,), size=len(data),
+            sha256=sha(data), overwrite=False, make_parents=True,
+        )
+
+    empty = open_one("empty.bin", b"never-sent")
+    started = open_one("started.bin", b"half-sent")
+    uploads.append(started, 0, 4, io.BytesIO(b"half"))
+    clock.advance(hours=23)
+    uploads.append(empty, 0, 0, io.BytesIO(b""))  # 送空的內容不會延長
+    assert uploads.purge_expired() == 0
+    clock.advance(hours=1, minutes=1)
+    assert uploads.purge_expired() == 1, "一個 byte 都沒收到的 24 小時就清掉"
+    with pytest.raises(NotFound):
+        uploads.get(empty.id, "user:me")
+    assert uploads.get(started.id, "user:me").offset == 4, "收到過內容的照 7 天算"
+    assert configured.storage._reserved == len(b"half-sent")
+
+
+def test_opening_a_new_upload_clears_expired_ones_first(configured, clock):  # noqa: F811
+    """維護工作一天才跑一次：開新的上傳時先清掉過期的，過期的預留不會擋住新的。"""
+    uploads = configured.resumable
+    uploads.create(
+        owner="user:me", actor="web:me", space="drive", path="old.bin", segments=("old.bin",), size=10,
+        sha256=sha(b"0123456789"), overwrite=False, make_parents=True,
+    )
+    clock.advance(hours=25)
+    uploads.create(
+        owner="user:me", actor="web:me", space="drive", path="new.bin", segments=("new.bin",), size=5,
+        sha256=sha(b"01234"), overwrite=False, make_parents=True,
+    )
+    assert [item.path for item in uploads.list("user:me")] == ["new.bin"]
+    assert configured.storage._reserved == 5
 
 
 def test_survives_restart_and_expires(configured, data_dir, clock):  # noqa: F811

@@ -95,6 +95,31 @@ def test_removing_the_last_member_removes_the_share(admin):
     assert again["group_id"] != only["group_id"], "組的編號不重用：舊網址不會打開新的分享"
 
 
+def quota_rows(configured):
+    return configured.db.connection().execute("SELECT group_id FROM share_quotas").fetchall()
+
+
+def test_a_share_with_no_members_left_drops_its_quota(admin, configured):
+    """最後一個人被移除（或改到別的權限）時，那一組的空間上限也刪掉；之後新開的那一組不帶舊的上限。"""
+    only = add(admin, A)
+    assert admin("PUT", f"/admin/v1/share-groups/{only['group_id']}/quota", json={"quota_bytes": 20 * 1024 * 1024}).status_code == 200
+    assert admin("DELETE", f"/admin/v1/shares/{only['id']}").status_code == 200
+    assert quota_rows(configured) == [], "沒有成員的組不留上限"
+    again = add(admin, A)
+    assert configured.shares.quota(again["group_id"]) is None
+
+    admin("PUT", f"/admin/v1/share-groups/{again['group_id']}/quota", json={"quota_bytes": 20 * 1024 * 1024})
+    moved = admin("PATCH", f"/admin/v1/shares/{again['id']}", json={"role": "viewer"}).json["share"]
+    assert moved["group_id"] != again["group_id"] and quota_rows(configured) == [], "改權限移走最後一個人也一樣"
+
+
+def test_a_share_that_still_has_members_keeps_its_quota(admin, configured):
+    first, second = add(admin, A), add(admin, B)
+    admin("PUT", f"/admin/v1/share-groups/{first['group_id']}/quota", json={"quota_bytes": 20 * 1024 * 1024})
+    admin("DELETE", f"/admin/v1/shares/{second['id']}")
+    assert configured.shares.quota(first["group_id"]) == 20 * 1024 * 1024
+
+
 def test_changing_a_role_moves_the_person_to_the_other_share(admin):
     add(admin, A)
     viewer = add(admin, B, role="viewer")
@@ -211,6 +236,23 @@ def test_a_failing_batch_writes_nothing(admin, configured, monkeypatch):
         configured.shares.create_many(("劇本", "群組事件紀錄"), "x1@gmail.com, x2@gmail.com, x3@gmail.com", "viewer", actor="admin")
     monkeypatch.setattr(configured.shares.events, "record", original)
     assert configured.shares.list() == [], "整批失敗時一個人都沒加"
+
+
+def test_batch_url_is_the_share_people_were_added_to(admin, configured, data_dir):
+    """同一個位置還留著舊項目（檔案總管刪掉再建同名的）那一組停用的分享：回傳的是真的加進去的那一組。"""
+    (data_dir / "X").mkdir()
+    old = add(admin, A, path="X")
+    (data_dir / "X").rmdir()
+    (data_dir / "X").mkdir()
+    configured.shares.list()  # 比對項目：舊的那一組停用
+    preview = batch(admin, B, path="X", dry_run=True)
+    assert preview["group_id"] is None and preview["url"] is None, "預覽時沒有使用中的那一組，不給舊組的網址"
+    done = batch(admin, B, path="X")
+    bob = next(s for s in configured.shares.list() if s.email == B)
+    assert bob.group_id != old["group_id"]
+    assert done["group_id"] == bob.group_id and done["url"] == f"{ORIGIN}/#space=s{bob.group_id}"
+    again = batch(admin, B, path="X")
+    assert again["added"] == [] and again["group_id"] == bob.group_id, "沒加任何人時照使用中的那一組"
 
 
 def test_batch_with_nothing_to_add_writes_nothing(admin):

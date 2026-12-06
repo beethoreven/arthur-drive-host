@@ -721,6 +721,10 @@ def create_web_app(
             # 開的時候就預留資料夾上限，一直留到傳完（重新啟動時照這兩個值重新算要守哪些上限）。
             folder_limited=grant.via_link,
             share_group=None if grant.via_link else share_group_of(principal, space),
+            # 擁有者以外的人：還沒傳完的加起來有上限（開上傳就預留整個大小，只開不送會把空間占住）。
+            pending_limit=None
+            if principal.is_owner
+            else rules.RESUMABLE_PENDING_FACTOR * settings.others_file_limit_bytes,
         )
         return resumable_headers(Response(json.dumps(pending.to_dict(), ensure_ascii=False), 201, mimetype="application/json"), pending)
 
@@ -754,6 +758,9 @@ def create_web_app(
         g.body_consumed = True
         result = None
         if new_offset == pending.size:
+            # 跟一般上傳一樣，存進去之前再驗一次身分與權限：最後一段可能傳了很久，這段期間可能被登出、
+            # 帳號被停用或權限被收回。被擋下時收到的內容留著，重新登入後送一次空的 PATCH 就會存進去。
+            recheck_write(principal, pending.space, grant)
             # 資料夾上限在開上傳時就預留了（再查一次會把自己的預留算兩次）。
             result = resumable.finish(pending, grant.segments)
         payload = {**pending.to_dict(), "done": result is not None}

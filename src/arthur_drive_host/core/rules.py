@@ -86,11 +86,28 @@ SESSION_MAX_AGE = dt.timedelta(days=180)
 SESSION_TOUCH_INTERVAL = dt.timedelta(hours=1)
 """「最後使用時間」最多每小時寫一次資料庫（過期是以 90 天計，一小時的誤差無關緊要）。"""
 TICKET_TTL = dt.timedelta(seconds=60)
+"""下載用的一次性票，發出後多久內有效。"""
+ISSUED_SECRET = re.compile(r"[A-Za-z0-9_-]{43}")
+"""服務發出的隨機字串（登入憑證去掉 ads_ 之後的部分、連結的隨機碼）的樣子：secrets.token_urlsafe(32)。"""
+
+
+def looks_issued(text: str | None, prefix: str = "") -> bool:
+    """看起來是不是服務發出的憑證或隨機碼（prefix＋43 個 base64url 字元）。不是的話一定查不到，
+    不用查資料庫：亂送的憑證或連結碼不會每一個都打到資料庫（它們照樣算在沒登入的共用上限裡）。"""
+    return bool(text) and text.startswith(prefix) and ISSUED_SECRET.fullmatch(text[len(prefix):]) is not None
+
+
 RESUMABLE_IDLE = dt.timedelta(days=7)
 """續傳的上傳多久沒有送任何東西就清掉（收到一半的內容與預留的空間）。"""
+RESUMABLE_EMPTY_IDLE = dt.timedelta(hours=24)
+"""開了之後一個 byte 都沒送到的上傳，從開的時候算這麼久就清掉（不照 RESUMABLE_IDLE 留 7 天）：
+開上傳就會預留整個大小，只開不送的話，預留會把空間占住。"""
 RESUMABLE_PER_OWNER = 50
 """同一個人（同一個帳號、同一條連結）同時可以有幾個還沒傳完的上傳。"""
-"""下載用的一次性票，發出後多久內有效。"""
+RESUMABLE_PENDING_FACTOR = 2
+"""擁有者以外的人，還沒傳完的上傳宣告的大小加起來最多是「別人上傳的單檔上限」的幾倍。
+開上傳就會預留整個大小：沒有這個上限的話，被分享可以編輯的人開很多個單檔上限大小的上傳、什麼都不送，
+就能占住好幾十 GB 的空間，擁有者自己反而上傳不了。2 倍讓一個檔案在傳的同時，下一個也能先開好。"""
 LINK_PUBLIC, LINK_SIGNED_IN = "public", "signed_in"
 LINK_ACCESSES = (LINK_PUBLIC, LINK_SIGNED_IN)
 """連結的兩種：公開（不用登入，一定只能檢視）、不公開（拿到連結再用任何 Google 帳號登入，可以設檢視或編輯）。"""
@@ -577,7 +594,12 @@ BACKUP_FILES_DIR = "雲端資料夾"
 BACKUP_DATABASE_DIR = "資料庫備份"
 """備份位置裡放資料庫備份（設定、分享、連結）的子資料夾。"""
 BACKUP_MTIME_TOLERANCE_NS = 2_000_000_000
-"""比對修改時間的容許誤差：FAT／exFAT 的外接硬碟只記到 2 秒。"""
+"""比對修改時間的容許誤差：FAT／exFAT 的外接硬碟只記到 2 秒。備份位置記得住精確的修改時間（NTFS）時
+改用 BACKUP_MTIME_PRECISE_TOLERANCE_NS，2 秒內同樣大小再存一次的也看得出來。"""
+BACKUP_MTIME_PRECISE_TOLERANCE_NS = 1_000
+"""備份位置記得住精確的修改時間時的容許誤差（NTFS 記到 100 奈秒，比這個細的部分會被捨去）。"""
+BACKUP_RECOPY_SHIFT_NS = 3600 * 1_000_000_000
+"""複製時來源又被改了：備份那一份的修改時間往前調這麼多，不管容許誤差多少，下一輪一定看得出不同而再複製。"""
 BACKUP_FAILED_KEEP = 50
 """一輪備份最多記幾個複製失敗的檔案（總數另外記）。"""
 
@@ -616,6 +638,12 @@ def same_drive(first: str, second: str) -> bool:
     return os.path.normcase(os.path.splitdrive(first)[0]) == os.path.normcase(os.path.splitdrive(second)[0])
 
 
-def backup_unchanged(source_size: int, source_mtime_ns: int, target_size: int, target_mtime_ns: int) -> bool:
+def backup_unchanged(
+    source_size: int,
+    source_mtime_ns: int,
+    target_size: int,
+    target_mtime_ns: int,
+    tolerance_ns: int = BACKUP_MTIME_TOLERANCE_NS,
+) -> bool:
     """備份裡的檔案跟雲端資料夾的一樣（大小相同、修改時間在容許誤差內）就不用再複製。"""
-    return source_size == target_size and abs(source_mtime_ns - target_mtime_ns) <= BACKUP_MTIME_TOLERANCE_NS
+    return source_size == target_size and abs(source_mtime_ns - target_mtime_ns) <= tolerance_ns

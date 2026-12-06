@@ -15,6 +15,7 @@ import datetime as dt
 import hmac
 import logging
 import os
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from flask import Flask, g, request
@@ -603,9 +604,14 @@ def create_admin_app(service: Service) -> Flask:
             result: dict[str, object] = {**service.shares.plan_many(segments, emails, role), "group_id": None}
         else:
             result = service.shares.create_many(segments, emails, role, actor=ACTOR)
-        members = service.shares.group_of(segments, rules.validate_role(role))
+        # 網址照真的加進去的那一組；沒加任何人（預覽、全部已經在裡面）時照這個項目現在使用中的那一組。
+        # 不能只照位置與權限找：同一個位置可能還留著舊項目（檔案總管刪掉再建同名的）那一組停用的分享。
+        group_id = result["group_id"]
+        if group_id is None:
+            group_id = service.shares.active_group_id(segments, rules.validate_role(role))
+        members = service.shares.group(group_id) if group_id is not None else []
         result["url"] = share_url(members[0]) if members else None
-        result["group_id"] = members[0].group_id if members else result["group_id"]
+        result["group_id"] = group_id
         return result
 
     @app.patch("/admin/v1/shares/<int:share_id>")
@@ -841,19 +847,23 @@ def create_admin_app(service: Service) -> Flask:
             "folder": store.root.trash_dir,
         }
 
-    def access_gate(trash_key: str, data: dict) -> None:
+    def access_gate(
+        trash_key: str, data: dict, target: tuple[str, ...] | None = None
+    ) -> Callable[[tuple[str, ...]], object] | None:
         """救回會讓分享或連結跟著恢復時，先問擁有者（用刪除來收回權限的話，救回時權限會悄悄回來）。
 
         restore_access 沒給：丟 409 access_will_return，附 shares／links 筆數，管理程式問完再送一次。
-        true：照舊一起恢復。false：那些分享與連結維持停用（改成手動停用）。
+        true：照舊一起恢復。false：回傳一個要在真的救回之後呼叫的函式（交給 on_restored），
+        把那些分享與連結維持停用（改成手動停用）；救回失敗就不會改，下次救回照樣會問。
+        target：指定救回到別的位置時的那個位置（跟著恢復的是救回位置底下的，筆數照它算）。
         """
         row = storage()._trash_row(trash_key)
         if row is None:
-            return  # 讓救回本身回「已經清掉」
-        segments = split_path(row["original_path"])
+            return None  # 讓救回本身回「已經清掉」
+        segments = target or split_path(row["original_path"])
         shares, links = service.shares.would_restore(segments), service.links.would_restore(segments)
         if not (shares or links):
-            return
+            return None
         choice = data.get("restore_access")
         if choice is None:
             parts = [f"{shares} 筆分享" if shares else "", f"{links} 條連結" if links else ""]
@@ -863,9 +873,14 @@ def create_admin_app(service: Service) -> Flask:
             )
         if not isinstance(choice, bool):
             raise BadRequest("restore_access 要是 true 或 false")
-        if not choice:
-            service.shares.keep_closed(segments, actor=ACTOR)
-            service.links.keep_closed(segments, actor=ACTOR)
+        if choice:
+            return None
+
+        def keep_closed(restored_at: tuple[str, ...]) -> None:
+            service.shares.keep_closed(restored_at, actor=ACTOR)
+            service.links.keep_closed(restored_at, actor=ACTOR)
+
+        return keep_closed
 
     def trash_key_of(item_id: str) -> str | None:
         source, _, key = item_id.partition(":")
@@ -875,8 +890,9 @@ def create_admin_app(service: Service) -> Flask:
     def restore(trash_id: str):
         data = body()
         to = data.get("to")
-        access_gate(trash_id, data)
-        return storage().trash_restore(trash_id, segments_of(to, allow_root=False) if to else None, actor=ACTOR)
+        target = segments_of(to, allow_root=False) if to else None
+        on_restored = access_gate(trash_id, data, target)
+        return storage().trash_restore(trash_id, target, actor=ACTOR, on_restored=on_restored)
 
     @app.delete("/admin/v1/trash/<trash_id>")
     def purge(trash_id: str):
@@ -914,9 +930,8 @@ def create_admin_app(service: Service) -> Flask:
         if not isinstance(item_id, str) or not item_id:
             raise BadRequest("要給 id（從 GET /admin/v1/deleted 來）")
         key = trash_key_of(item_id)
-        if key is not None:
-            access_gate(key, data)
-        return service.require_deleted().restore(item_id, rename=rename_flag(data), actor=ACTOR)
+        on_restored = access_gate(key, data) if key is not None else None
+        return service.require_deleted().restore(item_id, rename=rename_flag(data), actor=ACTOR, on_restored=on_restored)
 
     @app.post("/admin/v1/events/<int:event_id>/restore")
     def restore_event(event_id: int):
@@ -926,9 +941,8 @@ def create_admin_app(service: Service) -> Flask:
             raise NotFound("活動紀錄裡沒有這一筆（可能超過 90 天被清掉了）")
         deleted = service.require_deleted()
         key = trash_key_of(deleted.find_for_event(event))
-        if key is not None:
-            access_gate(key, data)
-        return deleted.restore_event(event, rename=rename_flag(data), actor=ACTOR)
+        on_restored = access_gate(key, data) if key is not None else None
+        return deleted.restore_event(event, rename=rename_flag(data), actor=ACTOR, on_restored=on_restored)
 
     @app.post("/admin/v1/usage/rescan")
     def rescan():

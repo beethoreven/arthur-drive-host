@@ -315,6 +315,14 @@ class Shares(_Items):
         ).fetchone()
         return int(row["group_id"]) if row is not None else next_counter(conn, "share_group_id")
 
+    @staticmethod
+    def _drop_empty_quotas(conn) -> None:
+        """一組沒有任何成員了（最後一個人被移除或改到別的權限），它的空間上限也刪掉，不留沒有對象的設定。
+        之後再分享同一個項目會是新的一組、不設上限（要設再到阿舍雲管理設）。"""
+        conn.execute(
+            "DELETE FROM share_quotas WHERE group_id NOT IN (SELECT group_id FROM shares WHERE group_id IS NOT NULL)"
+        )
+
     def create(self, segments: Sequence[str], email: str, role: str, *, actor: str) -> Share:
         """把 segments 開給 email，加進「這個項目、這個權限」那一組（沒有就開新的一組）。
         同一個人對同一個項目已經有分享時，改成新的權限（移到那個權限的組）並重新套用。"""
@@ -334,6 +342,7 @@ class Shares(_Items):
                 "disabled_at = NULL, disabled_reason = NULL",
                 (path, path_key(segments), kind, identity, email, role, now, group_id),
             )
+            self._drop_empty_quotas(conn)
         row = self.db.connection().execute(
             "SELECT * FROM shares WHERE path_key = ? AND email = ?", (path_key(segments), email)
         ).fetchone()
@@ -401,12 +410,16 @@ class Shares(_Items):
                         self.events.record(actor, "share_role", path, email=email, role=role, from_role=moved_from[email])
                     else:
                         self.events.record(actor, "share_add", path, email=email, role=role)
+                self._drop_empty_quotas(conn)
         return {**plan, "group_id": group_id}
 
-    def group_of(self, segments: Sequence[str], role: str) -> list[Share]:
-        """這個項目、這個權限的那一筆的成員（還沒有就是空的）。"""
-        rows = self._rows("WHERE path_key = ? AND role = ?", (path_key(tuple(segments)), role))
-        return [_share(row) for row in rows]
+    def active_group_id(self, segments: Sequence[str], role: str) -> int | None:
+        """這個項目、這個權限現在使用中的那一組（先比對項目，對不上的停用）；沒有就是 None。"""
+        for row in self._rows("WHERE path_key = ? AND role = ?", (path_key(tuple(segments)), role)):
+            row = self._verify(row)
+            if row["disabled_at"] is None and row["group_id"] is not None:
+                return int(row["group_id"])
+        return None
 
     def get(self, share_id: int) -> Share:
         return _share(self._verify(self._require(share_id)))
@@ -469,12 +482,15 @@ class Shares(_Items):
         with self.db.transaction() as conn:
             group_id = self._group_for(conn, row["path_key"], role, row["item_id"], row["email"])
             conn.execute("UPDATE shares SET role = ?, group_id = ? WHERE id = ?", (role, group_id, share_id))
+            self._drop_empty_quotas(conn)
         self.events.record(actor, "share_role", row["path"], id=share_id, email=row["email"], role=role)
         return self.get(share_id)
 
     def remove(self, share_id: int, *, actor: str) -> Share:
         row = self._require(share_id)
-        self.db.connection().execute("DELETE FROM shares WHERE id = ?", (share_id,))
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM shares WHERE id = ?", (share_id,))
+            self._drop_empty_quotas(conn)
         self.events.record(actor, "share_remove", row["path"], id=share_id, email=row["email"])
         return _share(row)
 
@@ -567,8 +583,8 @@ class Links(_Items):
 
     def by_code(self, code: str) -> Link | None:
         """拿隨機碼找連結：停用、到期、項目對不上的都回 None。"""
-        if not code or len(code) > 100:
-            return None
+        if not rules.looks_issued(code):
+            return None  # 格式不對的一定查不到：不碰資料庫
         row = self.db.connection().execute("SELECT * FROM links WHERE code = ?", (link_code_hash(code),)).fetchone()
         if row is None:
             return None

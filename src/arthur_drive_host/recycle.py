@@ -264,8 +264,16 @@ class DeletedItems:
 
     # ------------------------------------------------------------ 救回
 
-    def restore(self, item_id: str, *, rename: bool = False, actor: str) -> dict[str, object]:
-        """救回一項。原位置已經有同名的項目時：rename=False 丟 Exists（附建議的新名稱），True 就用那個名稱救回。"""
+    def restore(
+        self,
+        item_id: str,
+        *,
+        rename: bool = False,
+        actor: str,
+        on_restored: Callable[[tuple[str, ...]], object] | None = None,
+    ) -> dict[str, object]:
+        """救回一項。原位置已經有同名的項目時：rename=False 丟 Exists（附建議的新名稱），True 就用那個名稱救回。
+        on_restored 見 Storage.trash_restore（真的救回來才呼叫）。"""
         source, _, key = str(item_id).partition(":")
         if source != TRASH:
             raise BadRequest(f"不認得的項目：{item_id!r}")
@@ -278,7 +286,9 @@ class DeletedItems:
         for attempt in range(5):
             target = self._free_target(segments, rename=rename)
             try:
-                result = self.storage.trash_restore(key, target if target != segments else None, actor=actor)
+                result = self.storage.trash_restore(
+                    key, target if target != segments else None, actor=actor, on_restored=on_restored
+                )
             except Exists:
                 if not rename or attempt == 4:
                     raise
@@ -359,6 +369,13 @@ class DeletedItems:
             )
         return best[1]
 
-    def restore_event(self, event: dict[str, object], *, rename: bool, actor: str) -> dict[str, object]:
+    def restore_event(
+        self,
+        event: dict[str, object],
+        *,
+        rename: bool,
+        actor: str,
+        on_restored: Callable[[tuple[str, ...]], object] | None = None,
+    ) -> dict[str, object]:
         item_id = self.find_for_event(event)
-        return {**self.restore(item_id, rename=rename, actor=actor), "id": item_id}
+        return {**self.restore(item_id, rename=rename, actor=actor, on_restored=on_restored), "id": item_id}

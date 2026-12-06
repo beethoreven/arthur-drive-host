@@ -102,6 +102,7 @@ class FolderBackup:
         self._run_now = False
         self._progress: dict[str, int] | None = None
         self._sweep = True  # 剛啟動或上一輪沒做完：這一輪順便清掉複製到一半留下的暫存檔
+        self._tolerance = rules.BACKUP_MTIME_TOLERANCE_NS  # 每一輪開始時照備份位置的檔案系統重新判斷
 
     # ------------------------------------------------------------ 設定
 
@@ -240,6 +241,7 @@ class FolderBackup:
                         raise RoundFailed("還沒設定備份位置")
                     if not os.path.isdir(extended(folder)):
                         raise RoundFailed(f"找不到備份位置：{folder}（外接硬碟沒接上？）")
+                    self._tolerance = _mtime_tolerance(folder)
                     self._copy_tree(self.data_root, os.path.join(folder, rules.BACKUP_FILES_DIR), result, top=True)
                     if os.path.isdir(self.database_backups):
                         # 只在複製每一個檔案時拿資料庫備份的鎖（不是整個資料夾複製完），
@@ -339,7 +341,9 @@ class FolderBackup:
         if current is not None and stat.S_ISDIR(current.st_mode):
             # 雲端資料夾裡原本是資料夾、現在換成同名的檔案：舊的資料夾改名留著（備份不刪東西）。
             _set_aside(target)
-        elif current is not None and rules.backup_unchanged(st.st_size, st.st_mtime_ns, current.st_size, current.st_mtime_ns):
+        elif current is not None and rules.backup_unchanged(
+            st.st_size, st.st_mtime_ns, current.st_size, current.st_mtime_ns, self._tolerance
+        ):
             return
         # 用長路徑（\\?\ 開頭）查：很深的檔案，所在資料夾的路徑可能超過 260 個字。
         free = self._disk_free(extended(os.path.dirname(target)))
@@ -372,10 +376,16 @@ class FolderBackup:
         self._progress.update(copied=int(result["copied"]), bytes=int(result["bytes"]))
         try:
             after = os.stat(extended(source), follow_symlinks=False)
-            if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
-                self.mark_dirty()  # 複製的時候檔案又被改了：下一輪再複製一次
         except OSError:
-            pass
+            return  # 複製完就被刪掉或搬走了：下一輪照監看的改動處理
+        if (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+            # 複製的時候檔案又被改了：下一輪再複製一次。只標「有改動」不夠：新的修改時間可能跟複製開始時
+            # 只差不到容許誤差、大小也一樣，下一輪會當成沒變。備份那一份的修改時間往前調，下一輪一定會再複製。
+            try:
+                os.utime(extended(target), ns=(st.st_atime_ns, st.st_mtime_ns - rules.BACKUP_RECOPY_SHIFT_NS))
+            except OSError as exc:
+                log.info("備份裡 %s 的修改時間調不了：%s", target, exc)
+            self.mark_dirty()
 
     def _fail(self, result: dict[str, object], path: str, exc: OSError) -> None:
         result["failed_count"] = int(result["failed_count"]) + 1
@@ -457,6 +467,24 @@ def _set_aside(path: str) -> None:
 
 
 TEMPORARY_PREFIX = ".arthur-backup-"
+PROBE_MTIME_NS = 1_700_000_000_123_456_700
+"""試寫修改時間用的值：秒以下有零頭（100 奈秒的倍數），只記到 2 秒或 10 毫秒的檔案系統存不回一樣的值。"""
+
+
+def _mtime_tolerance(folder: str) -> int:
+    """備份位置記不記得住精確的修改時間：試寫一個暫存檔、設修改時間再讀回來。記得住（NTFS）就幾乎不容許誤差，
+    同樣大小、2 秒內再存一次的檔案也會再複製；記不住（FAT／exFAT）或試不了就照 2 秒的容許誤差。"""
+    probe = os.path.join(folder, f"{TEMPORARY_PREFIX}{secrets.token_hex(6)}.tmp")
+    try:
+        open(extended(probe), "xb").close()
+        try:
+            os.utime(extended(probe), ns=(PROBE_MTIME_NS, PROBE_MTIME_NS))
+            precise = os.stat(extended(probe)).st_mtime_ns == PROBE_MTIME_NS
+        finally:
+            _remove_quietly(probe)
+    except OSError:
+        return rules.BACKUP_MTIME_TOLERANCE_NS
+    return rules.BACKUP_MTIME_PRECISE_TOLERANCE_NS if precise else rules.BACKUP_MTIME_TOLERANCE_NS
 
 
 def _sweep_temporaries(target: str) -> None:

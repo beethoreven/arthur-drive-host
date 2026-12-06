@@ -157,6 +157,19 @@ def test_link_codes(svc, clock):
         svc.links.create(("相片",), expires_at=clock() - dt.timedelta(seconds=1), actor="test")
 
 
+@pytest.mark.parametrize("code", ["guess", "x" * 42, "x" * 44, "x" * 42 + "=", "ads_" + "x" * 43])
+def test_link_codes_in_the_wrong_format_never_reach_the_database(svc, monkeypatch, code):
+    """連結碼是 secrets.token_urlsafe(32)（43 個 base64url 字元）：不是這個樣子的不查資料庫。"""
+    link = svc.links.create(("相片",), expires_at=None, actor="test")
+    assert svc.links.by_code(link.code).id == link.id, "真的連結碼照常查得到"
+
+    def refuse():
+        raise AssertionError("不該查資料庫")
+
+    monkeypatch.setattr(svc.links.db, "connection", refuse)
+    assert svc.links.by_code(code) is None
+
+
 def test_link_open_time_is_written_at_most_once_a_minute(svc, clock):
     link = svc.links.create(("相片",), expires_at=None, actor="test")
     svc.links.opened(link)

@@ -57,8 +57,8 @@ class Sessions:
 
     def authenticate(self, token: str | None) -> Session | None:
         """登入憑證有效就回傳它的紀錄；過期的順便刪掉。最後使用時間最多每小時寫一次。"""
-        if not token or not token.startswith(TOKEN_PREFIX) or len(token) > 200:
-            return None
+        if not rules.looks_issued(token, TOKEN_PREFIX):
+            return None  # 格式不對的一定查不到：不碰資料庫
         conn = self.db.connection()
         row = conn.execute("SELECT * FROM sessions WHERE token_hash = ?", (_hash(token),)).fetchone()
         if row is None:
