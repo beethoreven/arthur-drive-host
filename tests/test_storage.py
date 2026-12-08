@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import logging
 import os
@@ -157,6 +158,18 @@ def test_file_placed_directly_before_commit_goes_to_trash(storage, root, data_di
     assert trash_content(root, item) == b"from explorer", "被蓋掉的那份要救得回來"
 
 
+def windows_rename(real_rename, source, destination):
+    """os.rename 照 Windows 的語意：目標已經存在就丟 FileExistsError，不蓋掉。
+
+    storage 靠這個語意發現「上傳期間有人用檔案總管放了同名的檔案」（正式的服務只跑在 Windows 上）；
+    macOS／Linux 的 os.rename 會直接蓋掉，所以測試在每個系統上都用 Windows 的語意，測的是 storage 收到
+    FileExistsError 之後怎麼處理。
+    """
+    if os.path.exists(destination):
+        raise FileExistsError(errno.EEXIST, "目標已經存在", destination)
+    return real_rename(source, destination)
+
+
 def test_file_appearing_during_rename_goes_to_trash(storage, root, data_dir, monkeypatch):
     real_rename = os.rename
     target = os.path.join(root.path, "race.txt")
@@ -165,7 +178,7 @@ def test_file_appearing_during_rename_goes_to_trash(storage, root, data_dir, mon
         if dst == target and not os.path.exists(target):
             with open(target, "wb") as handle:
                 handle.write(b"from explorer")
-        return real_rename(src, dst)
+        return windows_rename(real_rename, src, dst)
 
     monkeypatch.setattr(os, "rename", racing_rename)
     result = put(storage, "race.txt", b"new")
@@ -621,7 +634,7 @@ def test_file_appearing_during_upload_without_overwrite(storage, data_dir, monke
     def explorer_wins(source, destination):
         if str(destination).endswith("a.txt") and not os.path.exists(destination):
             (data_dir / "a.txt").write_bytes(b"from explorer")
-        return real_rename(source, destination)
+        return windows_rename(real_rename, source, destination)
 
     with pytest.raises(Exists):
         with storage.begin_upload(("a.txt",), 1, None, "test", overwrite=False) as upload:

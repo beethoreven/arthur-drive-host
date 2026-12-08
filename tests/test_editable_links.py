@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 
 import pytest
@@ -189,6 +190,7 @@ def test_older_database_gets_link_permission_columns(tmp_path):
     from arthur_drive_host.access import Links
     from arthur_drive_host.core.paths import DataRoot
     from arthur_drive_host.db import Events, link_code_hash
+    from arthur_drive_host.protect import unprotect
 
     path = str(tmp_path / "old.db")
     db = Database(path)
@@ -210,7 +212,10 @@ def test_older_database_gets_link_permission_columns(tmp_path):
     try:
         row = db.connection().execute("SELECT * FROM links").fetchone()
         assert (row["role"], row["quota_bytes"], row["access"]) == ("viewer", None, "public")
-        assert row["code"] == link_code_hash("old-code") and "old-code" not in (row["code_secret"] or "")
+        assert row["code"] == link_code_hash("old-code")
+        assert unprotect(row["code_secret"]) == "old-code", "隨機碼轉成 protect() 存的值"
+        if os.name == "nt":  # 只有 Windows 用 DPAPI 加密；其他系統的 protect() 原樣存（protect.py）
+            assert "old-code" not in row["code_secret"]
         version = db.connection().execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
         assert int(version["value"]) == SCHEMA_VERSION, "升到最新版"
         root = tmp_path / "root"

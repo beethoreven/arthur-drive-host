@@ -301,8 +301,13 @@ def test_agent_thread_delivers_and_stops_with_close(cloud, make_drive):
     assert time.monotonic() - started < 2, "關閉時不用等背景送件睡醒"
 
 
+@pytest.mark.windows
 def test_second_service_for_the_same_home_exits_with_code_3(cloud):
-    """阿舍雲管理靠結束代碼 3 分辨「已經有服務在跑」（例如你從命令列啟動了一個）。"""
+    """阿舍雲管理靠結束代碼 3 分辨「已經有服務在跑」（例如你從命令列啟動了一個）。
+
+    只在 Windows 上跑：同一個設定資料夾只能有一個服務，靠的是 Windows 的具名 mutex（cli.py 的 cmd_serve），
+    其他系統不檢查，第二個服務會一直跑下去。
+    """
     second = run_host(
         "--home", str(cloud.home),
         "serve", "--port", "0", "--public-port", "0", "--no-power-management",

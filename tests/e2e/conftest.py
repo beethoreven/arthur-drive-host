@@ -27,9 +27,12 @@ def cloud(tmp_path):
     )
     cloud.host("setup", "--data", str(cloud.data))  # 服務還沒啟動：直接記下雲端資料夾
     cloud.service.start()
-    cloud.host("app", "add", APP, "--key-file", str(cloud.key_file))  # 經過執行中服務的管理入口
-    yield cloud
-    cloud.service.stop()
+    try:
+        cloud.host("app", "add", APP, "--key-file", str(cloud.key_file))  # 經過執行中服務的管理入口
+        yield cloud
+    finally:
+        # 準備到一半失敗（例如 app add）也要停掉服務，不然它會一直在背景跑下去。
+        cloud.service.stop()
 
 
 @pytest.fixture
