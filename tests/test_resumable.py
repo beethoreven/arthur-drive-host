@@ -139,8 +139,8 @@ def test_only_the_starter_can_continue_and_revoking_stops_it(web, configured, da
     data = b"hello world"
     upload_id = start(web, friend, "新.txt", data, space=space).json["id"]
     assert send(web, owner, upload_id, 0, data).status_code == 404, "別人（連擁有者）接不了別人的上傳"
-    assert web.get("/web/v1/resumable", headers=owner).json["uploads"] == []
-    assert [item["id"] for item in web.get("/web/v1/resumable", headers=friend).json["uploads"]] == [upload_id]
+    assert web.head(f"/web/v1/resumable/{upload_id}", headers=owner).status_code == 404, "別人查不到別人的上傳"
+    assert web.head(f"/web/v1/resumable/{upload_id}", headers=friend).status_code == 200
 
     send(web, friend, upload_id, 0, data[:5])
     for row in configured.shares.list():
@@ -376,7 +376,7 @@ def test_opening_a_new_upload_clears_expired_ones_first(configured, clock):  # n
         owner="user:me", actor="web:me", space="drive", path="new.bin", segments=("new.bin",), size=5,
         sha256=sha(b"01234"), overwrite=False, make_parents=True,
     )
-    assert [item.path for item in uploads.list("user:me")] == ["new.bin"]
+    assert [item.path for item in uploads._pending.values()] == ["new.bin"]
     assert configured.storage._reserved == 5
 
 

@@ -109,7 +109,6 @@ def test_preflight(web):
 def test_login_status_logout(web, configured, verifier):
     headers = login(web, OWNER)
     assert verifier.calls == [(f"good:{OWNER}", "123-abc.apps.googleusercontent.com")], "拿設定裡的用戶端 ID 驗證"
-    assert web.get("/web/v1/auth/status", headers=headers).json == {"logged_in": True, "email": OWNER, "role": "owner"}
     me = web.get("/web/v1/me", headers=headers).json
     assert [space["id"] for space in me["spaces"]] == ["drive"] and "schedule" in me
     assert len(verifier.calls) == 1, "Google 的憑證只在登入時驗一次，之後用自己發的登入憑證"
@@ -117,7 +116,6 @@ def test_login_status_logout(web, configured, verifier):
     assert event["actor"] == f"web:{OWNER}"
 
     assert web.post("/web/v1/auth/logout", headers=headers).json == {"ok": True}
-    assert web.get("/web/v1/auth/status", headers=headers).json == {"logged_in": False}
     reply = web.get("/web/v1/me", headers=headers)
     assert reply.status_code == 401 and "重新登入" in reply.json["message"]
 
@@ -646,7 +644,6 @@ def test_public_link_reads_but_never_writes(web, configured, photos):
     assert web.post("/web/v1/spaces/link/folders", json={"path": "x"}, headers=headers).status_code == 403, "只能檢視的連結不能建資料夾"
     assert web.get("/web/v1/me", headers=headers).status_code == 401
     assert web.get("/web/v1/spaces/drive/entries", headers=headers).status_code == 403
-    assert web.get("/web/v1/auth/status", headers=headers).json == {"logged_in": False}
 
 
 def test_disabled_expired_and_guessed_links(web, configured, clock, photos):

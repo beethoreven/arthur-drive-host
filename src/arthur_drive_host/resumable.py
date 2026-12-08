@@ -292,10 +292,6 @@ class ResumableUploads:
             raise NotFound("找不到這個上傳（可能已經傳完、取消，或超過 7 天沒動被清掉了）")
         return pending
 
-    def list(self, owner: str) -> list[Pending]:
-        with self._guard:
-            return [item for item in self._pending.values() if item.owner == owner]
-
     def cancel(self, upload_id: str, owner: str) -> None:
         """取消。正在收內容時不等它：先從清單拿掉並標成取消（之後查、接著送都是「找不到」），
         那一段收完或斷掉時（_hold 結束時）才刪檔、放掉預留。"""

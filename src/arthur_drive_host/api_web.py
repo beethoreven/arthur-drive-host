@@ -458,14 +458,6 @@ def create_web_app(
         )
         return {"token": token, "email": email, "name": identity.name, "role": principal.kind}
 
-    @app.get("/web/v1/auth/status")
-    def auth_status():
-        principal: Principal | None = g.principal
-        if principal is None or not principal.email:
-            return {"logged_in": False}
-        role = "owner" if principal.is_owner else ("user" if principal.kind == "link" else principal.kind)
-        return {"logged_in": True, "email": principal.email, "role": role}
-
     @app.post("/web/v1/auth/logout")
     def logout():
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
@@ -896,11 +888,6 @@ def create_web_app(
                     resumable_batches.clear()
                 resumable_batches[pending.id] = batch
         return resumable_headers(Response(json.dumps(pending.to_dict(), ensure_ascii=False), 201, mimetype="application/json"), pending)
-
-    @app.get("/web/v1/resumable")
-    def resumable_list():
-        principal = require_principal()
-        return {"uploads": [item.to_dict() for item in resumable.list(upload_owner(principal))]}
 
     @app.route("/web/v1/resumable/<upload_id>", methods=["GET", "HEAD"])
     def resumable_status(upload_id: str):

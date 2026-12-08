@@ -174,7 +174,8 @@ class WindowsPower:
 
         self._api = winapi
         self.manage_power = manage_power
-        # 沒有名字：只有服務自己會設定它（管理工作都經過管理入口，在服務裡呼叫 notify）。
+        # 沒有名字：只有服務自己會設定它（管理入口改了設定時呼叫 AwakeManager.refresh，
+        # 傳輸開始／結束時 Activity 直接呼叫 signal）。
         self._signal = winapi.Event.create()
         self._wake = winapi.WaitableTimer.create()
         self._reevaluate = winapi.WaitableTimer.create()

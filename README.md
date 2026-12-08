@@ -242,7 +242,6 @@ App 傳大檔時網路常會斷，所以網頁入口另外有一套可以接續�
 | `HEAD`／`GET /web/v1/resumable/<編號>` | 問收到哪裡（`Upload-Offset`、`Upload-Length`）。 |
 | `PATCH /web/v1/resumable/<編號>` | 從 `Upload-Offset` 接著送，`Content-Type: application/offset+octet-stream`，一定要帶 `Content-Length`。位置對不上回 409 `offset_mismatch`。送到最後一個 byte 時核對 SHA-256、存進正式位置（同一套暫存→核對→改名），回應帶 `done` 與結果。 |
 | `DELETE /web/v1/resumable/<編號>` | 放棄，刪掉收到的部分、放掉預留。那一刻正在收內容的話也馬上成功：先標成取消，那一段收完或斷掉時才刪、才放掉預留。 |
-| `GET /web/v1/resumable` | 列出自己還沒傳完的上傳（App 重新打開時接著做）。 |
 
 - 收到一半的內容放在 `.arthur-drive\uploads`（`<編號>.part` 加一份 `<編號>.json`），連線斷掉也留著，服務重新啟動後照樣接得上。7 天沒有再送的，維護工作會刪掉並放掉預留；開了之後一個 byte 都沒送到的，24 小時就刪掉（開新的上傳時也會先清一次過期的）。每個人最多同時 50 個（超過回 429 `too_many_uploads`）；擁有者以外的人，還沒傳完的加起來最多是「別人上傳的單檔上限」的 2 倍（超過回 429 `pending_too_large`）：開上傳就預留整個大小，不限的話只開不送就能把空間占住。最後一段送完、存進去之前，跟一般上傳一樣再驗一次登入、帳號停用與權限；被擋下時收到的內容留著，重新登入後送一段空的就存好。
 - 只有開這個上傳的那個身分（同一個帳號；經由連結時還要同一條連結）能接著送或放棄；每次 `PATCH` 都重新檢查權限：傳到一半分享被收回、連結被停用，就送不下去。
@@ -887,7 +886,6 @@ Large uploads from the app often lose the connection, so the web entrance also o
 | `HEAD`/`GET /web/v1/resumable/<id>` | Ask how much has arrived (`Upload-Offset`, `Upload-Length`). |
 | `PATCH /web/v1/resumable/<id>` | Continue from `Upload-Offset` with `Content-Type: application/offset+octet-stream`; `Content-Length` is required. A wrong offset gets 409 `offset_mismatch`. When the last byte arrives, the SHA-256 is verified and the file is saved in place (the same temporary file → verify → rename), and the response carries `done` and the result. |
 | `DELETE /web/v1/resumable/<id>` | Give up: delete what arrived and release the reservation. It succeeds right away even while a piece is being received: the upload is marked cancelled and is deleted, and its reservation released, when that piece ends. |
-| `GET /web/v1/resumable` | List your own unfinished uploads (so the app can continue after it reopens). |
 
 - Partly received content lives in `.arthur-drive\uploads` (`<id>.part` plus `<id>.json`) and survives dropped connections and service restarts. Uploads with nothing sent for 7 days are deleted by maintenance and their reservation released; uploads that never received a single byte are deleted after 24 hours (expired ones are also cleared whenever a new upload is opened). At most 50 at a time per person (beyond that, 429 `too_many_uploads`); for anyone but the owner, the declared sizes of unfinished uploads add up to at most twice the "others' single-file limit" (beyond that, 429 `pending_too_large`): opening an upload reserves its whole size, so without this, opening uploads and never sending could hold the space. Before the last piece is saved, the session, a disabled account and the permission are checked again, as for a normal upload; if that fails what arrived is kept, and an empty piece after signing in again saves it.
 - Only the identity that opened the upload (the same account, and for links the same link) can continue or cancel it, and every `PATCH` checks permission again: if a share is revoked or a link disabled mid-upload, it cannot continue.
