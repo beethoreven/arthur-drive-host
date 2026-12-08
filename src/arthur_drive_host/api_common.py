@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 import unicodedata
 from collections.abc import Callable
 from typing import TYPE_CHECKING, BinaryIO
@@ -24,6 +25,9 @@ log = logging.getLogger(__name__)
 
 JSON_BODY_LIMIT = 64 * 1024
 DOWNLOAD_BUFFER = 256 * 1024
+# 處理超過這麼久的請求記一行到 host.log（用戶端等回應的上限是 20 秒）。用來分辨「服務本身慢」
+# 與「慢在網路上」：用戶端說等不到、這裡卻沒有紀錄，就是慢在服務之外（頻寬、Funnel、Tailscale）。
+SLOW_REQUEST_SECONDS = 3.0
 PATH_ERROR_STATUS = {"bad_path": 400, "forbidden": 403, "conflict": 409}
 HTTP_ERROR_CODES = {
     400: ("bad_request", "請求的格式不對"),
@@ -77,6 +81,25 @@ def read_json(limit: int = JSON_BODY_LIMIT) -> dict:
     return body
 
 
+def log_if_slow(response: Response) -> None:
+    """從收到請求到交出回應超過 SLOW_REQUEST_SECONDS 就記一行。
+
+    量的是服務處理的時間，不含之後把下載內容送出去的時間，也不含在伺服器排隊等執行緒的時間。
+    上傳（內容比 JSON 大）本來就要收完內容才回應，不記。網址只記路由的樣式：實際的路徑裡有檔名，
+    下載的網址裡還有一次性的票。
+    """
+    started = g.get("request_started")
+    if started is None:
+        return
+    elapsed = time.monotonic() - started
+    if elapsed < SLOW_REQUEST_SECONDS:
+        return
+    if (request.content_length or 0) > JSON_BODY_LIMIT or "chunked" in request.headers.get("Transfer-Encoding", "").lower():
+        return
+    rule = request.url_rule.rule if request.url_rule is not None else "（沒有對應的 API）"
+    log.warning("慢請求：%s %s 花了 %.1f 秒才回應（狀態 %d）", request.method, rule, elapsed, response.status_code)
+
+
 def install_common(app: Flask) -> None:
     """錯誤一律回 JSON；回應加上共同的標頭；內容沒讀完就回應時關掉連線。"""
     # 不要把連續的斜線合併後轉址：路徑由 split_path 自己判斷，「a//b」直接拒絕。
@@ -84,8 +107,13 @@ def install_common(app: Flask) -> None:
     app.json.ensure_ascii = False
     app.json.sort_keys = False
 
+    @app.before_request
+    def start_clock() -> None:
+        g.request_started = time.monotonic()
+
     @app.after_request
     def finish(response: Response) -> Response:
+        log_if_slow(response)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         if response.mimetype == "application/json":
             response.headers["Cache-Control"] = "no-store"

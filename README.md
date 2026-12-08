@@ -69,6 +69,8 @@ arthur-drive/                      （專案外層，本身不部署）
     └── trash\<編號>\<原本的名稱>    （垃圾桶，預設不自動清）
 ```
 
+`host.log` 記服務的啟動與停止、常駐工作的狀態和錯誤，不記一般的請求。只有處理超過 3 秒才回應的請求會記一行「慢請求」，寫下方法、路由的樣式（不含實際的路徑與下載票）、花了幾秒和狀態碼，上傳不記。用戶端說等不到回應、這裡卻沒有慢請求的紀錄，就表示慢在服務之外（頻寬、Funnel、Tailscale）。
+
 ### 為什麼自己寫服務，不用現成的檔案伺服器
 
 最早打算直接用現成的 copyparty。放棄的原因有兩個：它的帳號是密碼制，做不到「照 Google 帳號對個別檔案或資料夾授權」；公開入口又要求「沒通過授權的請求，在讀任何上傳內容之前就拒絕」，而且每條路由都經過同一個授權函式。這兩件事都要自己掌握請求的處理順序，所以改成自己寫。
@@ -711,6 +713,8 @@ Data lives in two places:
     ├── tmp\                       (temporary files of uploads in progress)
     └── trash\<id>\<original name>  (the trash, never purged automatically by default)
 ```
+
+`host.log` records the service starting and stopping and the state and errors of the background work, not ordinary requests. Only a request that takes more than 3 seconds to answer gets a "slow request" line with the method, the route pattern (never the actual path or download ticket), the seconds taken and the status code; uploads are left out. If a client reports no answer but there is no slow-request line here, the delay is outside the service (bandwidth, Funnel, Tailscale).
 
 ### Why write a service instead of using an existing file server
 

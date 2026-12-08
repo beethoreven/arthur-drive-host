@@ -786,3 +786,28 @@ def test_search_stops_at_the_limit(service, data_dir):
     target = service.storage.resolve(())
     found = service.storage.search(target, "x", limit=3)
     assert len(found["results"]) == 3 and found["truncated"] is True
+
+
+def test_slow_request_is_logged_with_route_pattern_only(web, photos, monkeypatch, caplog):
+    """處理超過門檻的請求記一行（只記路由樣式，不記檔名）；快的不記。用來分辨慢在服務還是慢在網路上。"""
+    import logging
+
+    from arthur_drive_host import api_common
+
+    headers = login(web, OWNER)
+    caplog.set_level(logging.WARNING, logger="arthur_drive_host.api_common")
+    assert web.get("/web/v1/spaces/drive/entries/相片", headers=headers).status_code == 200
+    assert not [r for r in caplog.records if "慢請求" in r.getMessage()], "快的請求不記"
+
+    monkeypatch.setattr(api_common, "SLOW_REQUEST_SECONDS", 0.0)
+    assert web.get("/web/v1/spaces/drive/entries/相片", headers=headers).status_code == 200
+    slow = [r.getMessage() for r in caplog.records if "慢請求" in r.getMessage()]
+    assert len(slow) == 1, slow
+    assert "GET /web/v1/spaces/<space>/entries/<path:subpath>" in slow[0]
+    assert "狀態 200" in slow[0]
+    assert "相片" not in slow[0], "網址裡的檔名不寫進紀錄"
+
+    caplog.clear()
+    ticket = web.post("/web/v1/spaces/drive/tickets", json={"path": "相片/a.jpg"}, headers=headers).json["url"]
+    web.get(ticket)
+    assert not any(ticket.rsplit("/", 1)[-1] in r.getMessage() for r in caplog.records), "下載票不寫進紀錄"
