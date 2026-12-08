@@ -158,9 +158,9 @@ def test_editable_link_needs_a_folder_and_a_quota(configured, inbox):
 def test_changing_a_link_to_view_only_takes_effect_on_the_next_request(web, configured, inbox):
     link, headers = editable(configured)
     assert put(web, "a.txt", b"a", headers).status_code == 201
-    configured.links.set_permission(link.id, rules.VIEWER, None, actor="test")
+    configured.links.update(link.id, permission=(rules.VIEWER, None), actor="test")
     assert put(web, "b.txt", b"b", headers).status_code == 403
-    configured.links.set_permission(link.id, rules.EDITOR, 20 * MB, actor="test")
+    configured.links.update(link.id, permission=(rules.EDITOR, 20 * MB), actor="test")
     assert put(web, "b.txt", b"b", headers).status_code == 201
 
 

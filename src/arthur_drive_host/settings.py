@@ -10,8 +10,6 @@ from arthur_drive_host.core import rules
 from arthur_drive_host.db import Database
 from arthur_drive_host.timeutil import from_iso, to_iso
 
-_MISSING = object()
-
 
 class Settings:
     def __init__(self, db: Database) -> None:

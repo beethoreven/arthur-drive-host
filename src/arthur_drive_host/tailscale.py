@@ -258,14 +258,3 @@ def run_checks(port: int, *, public_port: int | None = None, public_enabled: boo
         if funnel[-1].ok is True and url:
             checks.append(probe_public(url))
     return checks
-
-
-def read_public_url() -> str | None:
-    """公開入口的網址；Tailscale 沒裝或沒連上就回 None。"""
-    executable = find_cli()
-    if executable is None:
-        return None
-    try:
-        return public_url(_run_json(executable, "status", "--json"))
-    except (OSError, RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError):
-        return None

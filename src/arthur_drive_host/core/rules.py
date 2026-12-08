@@ -76,7 +76,6 @@ HELLO_SCHEDULE_DAYS = 14
 DEFAULT_SCHEDULE: tuple[dict[str, str], ...] = ({"start": "09:00", "end": "24:00"},)
 
 DEFAULT_PRIVATE_PORT = SETTING_LIMITS["private_port"][2]
-DEFAULT_PUBLIC_PORT = SETTING_LIMITS["public_port"][2]
 
 # ---------------------------------------------------------------- 公開入口（網頁）
 

@@ -458,13 +458,6 @@ class Shares(_Items):
         self.events.record(actor, "share_quota", rows[0]["path"], group_id=group_id, quota_bytes=quota_bytes)
         return self.quota(group_id)
 
-    def by_space(self, email: str, space: str) -> Share | None:
-        """這個人在這個空間（#space=s…）的那一筆分享。"""
-        for share in self.active_for(email):
-            if share.space == space:
-                return share
-        return None
-
     def list(self, *, email: str | None = None) -> list[Share]:
         """全部（含已停用的）。還在使用中的會先比對一次項目，對不上的在這裡就停用。"""
         rows = self._rows("WHERE email = ?", (email,)) if email else self._rows()
@@ -602,12 +595,6 @@ class Links(_Items):
             )
             self.events.record(actor, "link_disable", row["path"], id=link_id)
         return self.get(link_id)
-
-    def set_expiry(self, link_id: int, expires_at: dt.datetime | None, *, actor: str) -> Link:
-        return self.update(link_id, expiry=(expires_at,), actor=actor)
-
-    def set_permission(self, link_id: int, role: str, quota_bytes: int | None, *, actor: str) -> Link:
-        return self.update(link_id, permission=(role, quota_bytes), actor=actor)
 
     def update(
         self,
