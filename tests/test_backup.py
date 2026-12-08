@@ -86,6 +86,21 @@ def test_daily_backups_keep_the_last_seven_days(service):
     assert dailies[0] == "daily-2026-12-04.db" and dailies[-1] == "daily-2026-12-10.db"
 
 
+def test_saving_leaves_no_temporary_files_and_clears_old_ones(service):
+    """複製時 SQLite 開的 -shm、-wal 要清掉（以前每次都留一個 .db.tmp-shm，清舊備份不認得，一直累積）；
+    以前留下的暫存檔，下次存備份時清掉。"""
+    folder = backup_folder(service)
+    os.makedirs(folder, exist_ok=True)
+    for leftover in ("daily-2026-11-01.db.tmp-shm", "latest.db.tmp", "latest.db.tmp-wal"):
+        with open(os.path.join(folder, leftover), "wb") as handle:
+            handle.write(b"x")
+    for offset in range(3):
+        service.backups.save(dt.date(2026, 12, 1) + dt.timedelta(days=offset))
+    assert sorted(os.listdir(folder)) == [
+        "daily-2026-12-01.db", "daily-2026-12-02.db", "daily-2026-12-03.db", "latest.db",
+    ]
+
+
 def test_a_wiped_database_offers_the_backup_and_restores_it(tmp_path, data_dir, clock, disk, verifier):
     home = Home(tmp_path / "home")
     home.ensure()

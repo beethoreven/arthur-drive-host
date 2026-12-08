@@ -30,6 +30,8 @@ KEPT_KEEP = 5
 LATEST_NAME = "latest.db"
 _DAILY_PATTERN = re.compile(r"^daily-(\d{4}-\d{2}-\d{2})\.db$")
 _KEPT_PATTERN = re.compile(r"^kept-(\d{8}T\d{6}Z)(-\d+)?\.db$")
+# 複製到一半的暫存檔與 SQLite 跟著它開的 -wal、-shm（例如 latest.db.tmp、daily-….db.tmp-shm）。
+_TEMPORARY_PATTERN = re.compile(r"^.+\.db\.tmp(-wal|-shm|-journal)?$")
 
 
 def _meta(conn: sqlite3.Connection, key: str) -> str | None:
@@ -80,6 +82,7 @@ class Backups:
                 if not _has_data_root(source):
                     return
                 os.makedirs(self.folder, exist_ok=True)
+                self._remove_temporaries()
                 latest = os.path.join(self.folder, LATEST_NAME)
                 if os.path.exists(latest) and _file_meta(latest, "db_id") != _meta(source, "db_id"):
                     self._keep(latest)
@@ -94,8 +97,7 @@ class Backups:
     @staticmethod
     def _copy(source: sqlite3.Connection, destination: str) -> None:
         temporary = destination + ".tmp"
-        if os.path.exists(temporary):
-            os.remove(temporary)
+        _remove_with_sidecars(temporary)
         target = sqlite3.connect(temporary)
         try:
             source.backup(target)
@@ -103,7 +105,19 @@ class Backups:
             target.execute("PRAGMA journal_mode=DELETE")
         finally:
             target.close()
+        # 複製出來的檔案原本是 WAL 模式，換成 DELETE 時 SQLite 開的 -shm 關掉後也不會刪，要自己清，
+        # 不然每次複製都留一個，清舊備份只認 daily-*.db，會一直累積。
+        _remove_sidecars(temporary)
         os.replace(temporary, destination)
+
+    def _remove_temporaries(self) -> None:
+        """清掉以前留下的暫存檔（舊版每次複製都留一個 -shm；複製到一半當掉也會留下 .tmp）。"""
+        for name in os.listdir(self.folder):
+            if _TEMPORARY_PATTERN.match(name):
+                try:
+                    os.remove(os.path.join(self.folder, name))
+                except OSError:
+                    log.warning("刪不掉留下來的暫存檔：%s", name)
 
     def _keep(self, latest: str) -> None:
         """latest.db 是另一個資料庫存的：改名留著，例如資料庫被清空後在設定頁按了「開始」而不是「還原」。"""
@@ -206,3 +220,15 @@ class Backups:
             # 備份裡的登入憑證是當時的：之後收回、登出、停用而作廢的，還原後會整批復活。
             # 所以還原一律讓所有人重新登入（重新登入時照還原後的人員與分享再查一次）。
             self.db.connection().execute("DELETE FROM sessions")
+
+
+def _remove_sidecars(path: str) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        if os.path.exists(path + suffix):
+            os.remove(path + suffix)
+
+
+def _remove_with_sidecars(path: str) -> None:
+    if os.path.exists(path):
+        os.remove(path)
+    _remove_sidecars(path)
