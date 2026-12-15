@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import shutil
 
 import pytest
 
@@ -50,9 +51,13 @@ def test_folder_must_be_the_same_folder(svc, data_dir):
     (data_dir / "相片").mkdir()
     assert check_item(svc.root, ("相片",), "dir", share.item_id) == REPLACED, "後來新建的同名資料夾不算"
     [listed] = svc.shares.list()
-    assert not listed.active and listed.disabled_reason == REPLACED
+    assert listed.active and listed.path == "相片-舊", "分享跟著改名後的資料夾走，不套到新建的同名資料夾"
+    os.rename(data_dir / "相片-舊", data_dir / "相片" / "裡面")
+    shutil.rmtree(data_dir / "相片")
+    [listed] = svc.shares.list()
+    assert not listed.active and listed.disabled_reason == MISSING
     [event] = svc.events.query(action="share_disabled")
-    assert event["actor"] == "system" and event["detail"]["reason"] == REPLACED
+    assert event["actor"] == "system" and event["detail"]["reason"] == MISSING
 
 
 def test_file_saved_the_usual_way_still_matches(svc, data_dir):

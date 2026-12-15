@@ -706,7 +706,8 @@ def test_owner_opening_a_share_url_is_told_where_it_is(web, configured, photos):
     assert reply.status_code == 200 and reply.json == {"space": "drive", "path": "相片", "kind": "dir", "active": True}
     assert web.get("/web/v1/shares/999/location", headers=owner).status_code == 404
     friend = login(web, FRIEND)
-    assert web.get(f"/web/v1/shares/{space[1:]}/location", headers=friend).status_code == 403, "被分享的人不該知道上層的路徑"
+    reply = web.get(f"/web/v1/shares/{space[1:]}/location", headers=friend)
+    assert reply.json == {"space": space, "path": "", "role": "viewer", "kind": "dir", "active": True}, "不給上層的路徑"
     assert web.get(f"/web/v1/spaces/{space}/entries", headers=friend).status_code == 200, "被分享的人照舊用 s<編號> 打開"
 
 

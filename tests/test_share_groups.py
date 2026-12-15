@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 
 import pytest
@@ -62,8 +63,8 @@ def groups(admin):
 def test_same_item_and_role_is_one_share_with_one_url(admin):
     first, second, third = add(admin, A), add(admin, B), add(admin, C, role="viewer")
     assert first["group_id"] == second["group_id"] != third["group_id"], "檢視與編輯分開成兩筆"
-    assert first["url"] == second["url"] == f"{ORIGIN}/#space=s{first['group_id']}"
-    assert third["url"] != first["url"]
+    assert re.fullmatch(rf"{re.escape(ORIGIN)}/#item=[A-Za-z0-9_-]{{22}}", first["url"])
+    assert first["url"] == second["url"] == third["url"], "網址代表項目：同一個項目，檢視與編輯都是同一條網址"
     listed = groups(admin)
     assert len(listed) == 2
     editors = next(g for g in listed if g["role"] == "editor")
@@ -215,7 +216,7 @@ def test_batch_format_duplicates_and_existing_members(admin, configured):
     assert done["added"] == preview["added"] and done["moved"] == preview["moved"]
     [editors] = groups(admin)
     assert {m["email"] for m in editors["members"]} == {A, C, "b1@gmail.com", "b2@gmail.com"}
-    assert done["url"] == f"{ORIGIN}/#space=s{editors['id']}"
+    assert done["url"] == preview["url"] == editors["url"]
     actions = [(e["action"], e["detail"]["email"]) for e in configured.events.query(limit=20) if e["action"].startswith("share_")]
     assert ("share_add", "b1@gmail.com") in actions and ("share_add", "b2@gmail.com") in actions
     assert ("share_role", C) in actions, "活動紀錄每個人一筆"
@@ -250,7 +251,7 @@ def test_batch_url_is_the_share_people_were_added_to(admin, configured, data_dir
     done = batch(admin, B, path="X")
     bob = next(s for s in configured.shares.list() if s.email == B)
     assert bob.group_id != old["group_id"]
-    assert done["group_id"] == bob.group_id and done["url"] == f"{ORIGIN}/#space=s{bob.group_id}"
+    assert done["group_id"] == bob.group_id and done["url"].startswith(f"{ORIGIN}/#item=")
     again = batch(admin, B, path="X")
     assert again["added"] == [] and again["group_id"] == bob.group_id, "沒加任何人時照使用中的那一組"
 

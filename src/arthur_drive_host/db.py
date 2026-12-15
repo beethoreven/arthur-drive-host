@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator
 from arthur_drive_host.protect import protect
 from arthur_drive_host.timeutil import to_iso, utcnow
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 """1：第一階段。2：加上人員、分享、公開連結、登入憑證（只新增資料表，舊的資料庫直接升級）。
 3：程式加上「允許從網際網路連」（apps.public_at，舊的資料庫補欄位，預設不允許）。
 4：公開連結加上權限與資料夾的上限（links.role、links.quota_bytes，舊的連結是檢視、沒有上限）。
@@ -34,7 +34,8 @@ SCHEMA_VERSION = 8
    垃圾桶保留天數還是舊預設（30）的改成 0（不自動清）。
 7：同一個項目、同一個權限的分享合成一筆（shares.group_id，每個人仍是一列，個別收回）；人員可以由擁有者
    設名字（people.display_name）。升級時把同項目、同權限、同項目身分的列合成一組。
-8：可以編輯的分享可以設空間上限（share_quotas，照組記；沒有這一列就是不設上限）。只新增資料表。"""
+8：可以編輯的分享可以設空間上限（share_quotas，照組記；沒有這一列就是不設上限）。只新增資料表。
+9：網址照項目產生（items：每個資料夾或檔案一個代號，網址是 #item=<代號>）。只新增資料表。"""
 
 
 def link_code_hash(code: str) -> str:
@@ -121,6 +122,15 @@ CREATE TABLE IF NOT EXISTS share_quotas(
     group_id INTEGER PRIMARY KEY,
     quota_bytes INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS items(
+    code TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    path_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS items_path ON items(path_key);
 CREATE TABLE IF NOT EXISTS links(
     id INTEGER PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,

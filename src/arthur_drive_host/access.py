@@ -10,29 +10,39 @@
   被分享的人經由連結進來時，取分享與連結兩者較高的權限。
 - 權限每個請求都現查資料庫：在阿舍雲管理收回分享、停用連結或停用整個人，下一個請求就被拒絕。
 
-分享與連結記的是「路徑＋當時那個項目的身分」。路徑上的東西不見了、或換成另一個，
-就自動停用並在阿舍雲管理標出來，不會默默套到後來新建的同名資料夾上：
-- 資料夾：嚴格比對檔案編號（NTFS 的檔案編號；資料夾改名、搬動都不變，刪掉再建同名的就不同）。
-- 單一檔案：只要那個位置還是一個檔案就算。實測（NTFS）：暫存檔＋os.replace（阿舍雲自己的覆蓋也是）、
-  暫存檔＋ReplaceFileW（Office 一類）、刪舊檔再改名，三種常見的存檔方式都會換掉檔案編號；
-  嚴格比對的話，對方每存一次檔分享就失效。
+分享、連結與網址代號（items）記的是「路徑＋那個項目的身分（磁碟區序號＋檔案編號）」，每次用到時照 follow 找：
+1. 那個位置上還是同一個：資料夾要編號一樣；單一檔案只要還是一個檔案就算，並把記下的編號更新成現在的。
+   實測（NTFS）：暫存檔＋os.replace（阿舍雲自己的覆蓋也是）、暫存檔＋ReplaceFileW（Office 一類）、
+   刪舊檔再改名，三種常見的存檔方式都會換掉檔案編號，嚴格比對的話對方每存一次檔分享就失效。
+2. 不然用記下的編號找它現在在哪裡（identity.locate）：在檔案總管改名、搬到雲端資料夾裡別的地方，
+   路徑跟著改（資料夾底下記的也一起改），並寫一筆紀錄。
+3. 都找不到（刪掉、搬出雲端資料夾、丟進資源回收筒或阿舍雲的垃圾桶）：分享與連結停用，網址代號回「找不到」。
+不會默默套到後來新建的同名資料夾上。限制：服務沒在跑時，同一個檔案先存檔又改名，記下的編號已經舊了，找不到；
+兩個檔案互換名稱時，單一檔案的分享留在原本的名字上（存檔軟體也會「改名、寫新檔、刪舊檔」，所以位置上還是
+檔案時一律當成同一個，不去追舊的編號）。
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
 import secrets
 import sqlite3
-from collections.abc import Callable, Sequence
+import logging
+import threading
+from collections.abc import Callable, Iterator, Sequence
 
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import DataRoot, PathError, Resolved, join_path, path_key, split_path
 from arthur_drive_host.db import Database, Events, link_code_hash, next_counter
+from arthur_drive_host.identity import locate
 from arthur_drive_host.protect import protect, unprotect
 from arthur_drive_host.settings import Settings
 from arthur_drive_host.storage import BadRequest, Forbidden, Listener, NotFound
 from arthur_drive_host.timeutil import from_iso, to_iso, utcnow
+
+log = logging.getLogger(__name__)
 
 READ, WRITE, DELETE, MANAGE = "read", "write", "delete", "manage"
 """動作：讀（清單、預覽、下載）、寫（上傳新檔、覆蓋）、刪除、整理（建資料夾、改名、移動；可以編輯的人就能做，起點本身不能動）。"""
@@ -50,6 +60,15 @@ class NoAccess(Forbidden):
     """登入了，但沒有被授權（或分享已收回）。訊息刻意不透露那個位置存不存在。"""
 
     code = "no_access"
+
+
+class ItemNotFound(NotFound):
+    """網址代號打不開：不存在、不見了、在垃圾桶、沒有權限，一律同一句話，不透露是哪一種。"""
+
+    code = "item_not_found"
+
+
+ITEM_NOT_FOUND_MESSAGE = "找不到這個項目，或你目前登入的帳號沒有權限"
 
 
 class ShareRoot(Forbidden):
@@ -75,6 +94,135 @@ def check_item(root: DataRoot, segments: Sequence[str], kind: str, recorded_id: 
     if kind == "dir":
         return None if target.is_dir and item_id(target) == recorded_id else REPLACED
     return None if target.is_file else REPLACED
+
+
+def follow(
+    root: DataRoot, segments: Sequence[str], kind: str, recorded_id: str
+) -> tuple[tuple[str, ...] | None, str | None, str | None]:
+    """這一筆記的項目現在在哪裡。回傳 (位置, 現在的身分, None)，找不到回 (None, None, 原因)。"""
+    segments = tuple(segments)
+    try:
+        target: Resolved | None = root.resolve(segments)
+    except PathError:
+        target = None  # 例如路徑上換成了連結、或中間一段變成檔案
+    if target is not None and target.exists:
+        if kind == "file" and target.is_file:
+            return segments, item_id(target), None
+        if kind == "dir" and target.is_dir and item_id(target) == recorded_id:
+            return segments, recorded_id, None
+    found = locate(root, recorded_id)
+    if found is not None and path_key(found) != path_key(segments) and _is_kind(root, found, kind):
+        return found, recorded_id, None
+    return None, None, (MISSING if target is None or not target.exists else REPLACED)
+
+
+def _is_kind(root: DataRoot, segments: Sequence[str], kind: str) -> bool:
+    try:
+        target = root.resolve(segments)
+    except PathError:
+        return False
+    return target.is_dir if kind == "dir" else target.is_file
+
+
+TRACKED_TABLES = ("shares", "links", "items")
+"""記著項目位置的資料表：改名、搬移時一起改。"""
+
+
+@contextlib.contextmanager
+def _write(db: Database) -> Iterator[sqlite3.Connection]:
+    """寫入的交易；呼叫的人已經在交易裡時就併進那個交易。"""
+    conn = db.connection()
+    if conn.in_transaction:
+        yield conn
+        return
+    with db.transaction() as conn:
+        yield conn
+
+
+def _relocate(
+    conn: sqlite3.Connection, events: Events, old: tuple[str, ...], new: tuple[str, ...], *, reason: str,
+    clock: Callable[[], dt.datetime] = utcnow,
+) -> None:
+    """old（含底下）改到 new：三張表一起改。要在交易裡呼叫。分享與連結各記一筆（reason：explorer＝在檔案總管、
+    aside：經過阿舍雲，經過阿舍雲的那一次本身已經有紀錄，這裡不另外記）。
+
+    同一個人在新位置上已經有一筆分享（唯一的鍵是位置＋信箱）：那一筆已經停用的話，它指的項目早就不在那裡了，
+    刪掉；還在使用中的（兩筆指到同一個位置），搬過來的這一筆停用。"""
+    key = path_key(old)
+    for table in TRACKED_TABLES:
+        id_column = "code" if table == "items" else "id"
+        rows = conn.execute(
+            f"SELECT * FROM {table} WHERE path_key = ? OR substr(path_key, 1, ?) = ?",
+            (key, len(key) + 1, key + "/"),
+        ).fetchall()
+        for row in rows:
+            segments = split_path(row["path"])
+            moved = tuple(new) + segments[len(old) :]
+            path, moved_key = join_path(moved), path_key(moved)
+            if path == row["path"]:
+                continue
+            if table == "shares":
+                blocker = conn.execute(
+                    "SELECT id, disabled_at FROM shares WHERE path_key = ? AND email = ? AND id != ?",
+                    (moved_key, row["email"], row["id"]),
+                ).fetchone()
+                if blocker is not None:
+                    if blocker["disabled_at"] is not None:
+                        conn.execute("DELETE FROM shares WHERE id = ?", (blocker["id"],))
+                    elif row["disabled_at"] is None:
+                        conn.execute(
+                            "UPDATE shares SET disabled_at = ?, disabled_reason = ? WHERE id = ?",
+                            (to_iso(clock()), REPLACED, row["id"]),
+                        )
+                        events.record("system", "share_disabled", row["path"], id=row["id"], reason=REPLACED)
+                        continue
+                    else:
+                        continue
+            conn.execute(
+                f"UPDATE {table} SET path = ?, path_key = ? WHERE {id_column} = ?", (path, moved_key, row[id_column])
+            )
+            if table != "items" and reason == "explorer" and row["disabled_at"] is None:
+                events.record("explorer", f"{table[:-1]}_followed", path, id=row["id"], **{"from": row["path"]})
+
+
+def follow_explorer_change(
+    db: Database, root: DataRoot, events: Events, action: str, old: tuple[str, ...], new: tuple[str, ...],
+    *, clock: Callable[[], dt.datetime] = utcnow,
+) -> None:
+    """監看看到檔案總管的改名或搬移（old → new）：把三張表裡記在 old（含底下）的改到 new。
+
+    監看只是提示，真正的依據是磁碟上現在的樣子：
+    - 只改大小寫：照改（路徑的鍵一樣，只是記下的大小寫）。
+    - 改名（同一個資料夾裡，系統給的是成對的改名事件）：old 已經沒有東西、new 有東西才改。存檔軟體的
+      「原檔改名成暫存→寫新檔→刪暫存」整理時原位置又有檔案了，就不會跟去暫存檔。
+    - 搬移（整理時從「同名的一刪一增」猜的）：記在 old 的那一筆的編號要跟 new 現在的一樣才改。
+    其他情況留給用到時的 follow（用編號找）。"""
+    if path_key(old) == path_key(new):
+        if old != new:
+            with _write(db) as conn:
+                _relocate(conn, events, old, new, reason="aside", clock=clock)
+        return
+    try:
+        if root.resolve(old).exists:
+            return
+        target = root.resolve(new)
+    except PathError:
+        return
+    if not target.exists:
+        return
+    if action == "move":
+        current = item_id(target)
+        conn = db.connection()
+        key = path_key(old)
+        recorded = [
+            row["item_id"]
+            for table in TRACKED_TABLES
+            for row in conn.execute(f"SELECT item_id FROM {table} WHERE path_key = ?", (key,)).fetchall()
+        ]
+        if current not in recorded:
+            return
+    with _write(db) as conn:
+        _relocate(conn, events, old, new, reason="explorer", clock=clock)
 
 
 def _under(segments: Sequence[str], base: Sequence[str]) -> bool:
@@ -217,12 +365,25 @@ class _Items(Listener):
         return self.db.connection().execute(f"SELECT * FROM {self.table} {where} ORDER BY id", tuple(params)).fetchall()
 
     def _verify(self, row: sqlite3.Row) -> sqlite3.Row:
-        """還在使用中的那一筆對不上項目了，就停用並寫進紀錄。回傳最新的那一列。"""
+        """還在使用中的那一筆照 follow 找項目：在原位就更新記下的編號（檔案存過檔）；在檔案總管改名、搬走了
+        就跟著改路徑；找不到就停用並寫進紀錄。回傳最新的那一列。已經停用的不動（不自動救回來）。"""
         if row["disabled_at"] is not None:
             return row
-        reason = check_item(self.root, split_path(row["path"]), row["kind"], row["item_id"])
+        segments = split_path(row["path"])
+        found, identity, reason = follow(self.root, segments, row["kind"], row["item_id"])
         if reason is None:
-            return row
+            assert found is not None
+            if found == segments and identity == row["item_id"]:
+                return row
+            with _write(self.db) as conn:
+                current = conn.execute(f"SELECT * FROM {self.table} WHERE id = ?", (row["id"],)).fetchone()
+                if current is None or current["disabled_at"] is not None or current["path"] != row["path"]:
+                    return current or row  # 別的執行緒已經處理過了
+                if identity != row["item_id"]:
+                    conn.execute(f"UPDATE {self.table} SET item_id = ? WHERE id = ?", (identity, row["id"]))
+                if found != segments:
+                    _relocate(conn, self.events, segments, found, reason="explorer", clock=self._clock)
+            return self._row(row["id"]) or row
         now = to_iso(self._clock())
         cursor = self.db.connection().execute(
             f"UPDATE {self.table} SET disabled_at = ?, disabled_reason = ? WHERE id = ? AND disabled_at IS NULL",
@@ -231,6 +392,14 @@ class _Items(Listener):
         if cursor.rowcount:
             self.events.record("system", f"{self.table[:-1]}_disabled", row["path"], id=row["id"], reason=reason)
         return self._row(row["id"]) or row
+
+    def verify_all(self) -> None:
+        """每一筆還在使用中的都照 follow 找一次（服務啟動時、檔案總管有改動時）。"""
+        for row in self._rows("WHERE disabled_at IS NULL"):
+            try:
+                self._verify(row)
+            except Exception:
+                log.exception("比對%s %s 失敗", self.label, row["id"])
 
     def _row(self, row_id: int) -> sqlite3.Row | None:
         return self.db.connection().execute(f"SELECT * FROM {self.table} WHERE id = ?", (row_id,)).fetchone()
@@ -254,14 +423,9 @@ class _Items(Listener):
     # ------------------------------------------------------------ 經過阿舍雲的改名、移動、刪除、救回
 
     def moved(self, old: tuple[str, ...], new: tuple[str, ...]) -> None:
-        for row in self._rows():
-            segments = split_path(row["path"])
-            if _under(segments, old):
-                path = join_path(new + segments[len(old) :])
-                self.db.connection().execute(
-                    f"UPDATE {self.table} SET path = ?, path_key = ? WHERE id = ?",
-                    (path, path_key(split_path(path)), row["id"]),
-                )
+        """經過阿舍雲的改名、移動（紀錄由那一次自己記）。三張表一起改；分享與連結都會被通知，第二次就沒有要改的了。"""
+        with _write(self.db) as conn:
+            _relocate(conn, self.events, tuple(old), tuple(new), reason="aside", clock=self._clock)
 
     def deleted(self, segments: tuple[str, ...]) -> None:
         now = to_iso(self._clock())
@@ -460,13 +624,16 @@ class Shares(_Items):
 
     def list(self, *, email: str | None = None) -> list[Share]:
         """全部（含已停用的）。還在使用中的會先比對一次項目，對不上的在這裡就停用。"""
-        rows = self._rows("WHERE email = ?", (email,)) if email else self._rows()
-        return [_share(self._verify(row)) for row in rows]
+        where, params = ("WHERE email = ?", (email,)) if email else ("", ())
+        for row in self._rows(where, params):
+            self._verify(row)
+        # 重新讀：比對時跟著改名走的，可能把新位置上早就停用的舊列刪掉了。
+        return [_share(row) for row in self._rows(where, params)]
 
     def active_for(self, email: str) -> list[Share]:
-        rows = self._rows("WHERE email = ? AND disabled_at IS NULL", (email,))
-        shares = [_share(self._verify(row)) for row in rows]
-        return [share for share in shares if share.active]
+        for row in self._rows("WHERE email = ? AND disabled_at IS NULL", (email,)):
+            self._verify(row)
+        return [_share(row) for row in self._rows("WHERE email = ? AND disabled_at IS NULL", (email,))]
 
     def set_role(self, share_id: int, role: str, *, actor: str) -> Share:
         """改一個人的權限＝從原本那一組移到新權限的那一組。"""
@@ -673,6 +840,79 @@ class Links(_Items):
         return {row["path_key"]: int(row["n"]) for row in rows}
 
 
+ITEM_CODE_LENGTH = 22
+"""網址代號：16 位元組的隨機碼（base64url，22 個字）。"""
+
+
+def looks_like_item_code(code: object) -> bool:
+    text = str(code or "")
+    return len(text) == ITEM_CODE_LENGTH and all(c.isascii() and (c.isalnum() or c in "-_") for c in text)
+
+
+class Items:
+    """網址代號：每個資料夾或檔案一個，網址是 #item=<代號>，誰複製都一樣；打開時照每個人自己的權限算。
+
+    代號不是秘密（還要登入、而且有權限才打得開），明文存、不重用。不記「誰」，也不停用：每次用到時照 follow
+    找項目，找不到（刪掉、在垃圾桶、搬出雲端資料夾）就回「找不到」；從垃圾桶救回原位後同一個代號又能用。
+    """
+
+    def __init__(self, db: Database, root: DataRoot, events: Events, *, clock: Callable[[], dt.datetime] = utcnow):
+        self.db = db
+        self.root = root
+        self.events = events
+        self._clock = clock
+        self._lock = threading.Lock()  # 同一個位置不要同時建出兩個代號
+
+    def code_for(self, segments: Sequence[str]) -> str:
+        """這個位置上那個項目的代號；還沒有就建一個。位置上沒有東西丟 NotFound。"""
+        segments = tuple(segments)
+        key = path_key(segments)
+        with self._lock:
+            rows = self.db.connection().execute(
+                "SELECT * FROM items WHERE path_key = ? ORDER BY created_at, code", (key,)
+            ).fetchall()
+            for row in rows:
+                found = self._follow(row)
+                if found is not None and path_key(found) == key:
+                    return row["code"]
+            target = self.root.resolve(segments)
+            if not target.exists or not (target.is_dir or target.is_file):
+                raise NotFound(f"找不到：{target.display or '/'}")
+            code = secrets.token_urlsafe(16)
+            self.db.connection().execute(
+                "INSERT INTO items(code, path, path_key, kind, item_id, created_at) VALUES(?, ?, ?, ?, ?, ?)",
+                (code, join_path(segments), key, "dir" if target.is_dir else "file", item_id(target),
+                 to_iso(self._clock())),
+            )
+            return code
+
+    def find(self, code: str) -> tuple[tuple[str, ...], str] | None:
+        """代號指的項目現在在哪裡：(位置, 種類)。代號格式不對、沒有這個代號、項目不見了，都回 None。"""
+        if not looks_like_item_code(code):
+            return None  # 格式不對的一定查不到：不碰資料庫
+        row = self.db.connection().execute("SELECT * FROM items WHERE code = ?", (code,)).fetchone()
+        if row is None:
+            return None
+        found = self._follow(row)
+        return (found, row["kind"]) if found is not None else None
+
+    def _follow(self, row: sqlite3.Row) -> tuple[str, ...] | None:
+        """照 follow 找；位置或編號變了就記下來（資料夾的話底下記的一起改）。"""
+        segments = split_path(row["path"])
+        found, identity, reason = follow(self.root, segments, row["kind"], row["item_id"])
+        if reason is not None or found is None:
+            return None
+        if found != segments or identity != row["item_id"]:
+            with _write(self.db) as conn:
+                if identity != row["item_id"]:
+                    conn.execute("UPDATE items SET item_id = ? WHERE code = ?", (identity, row["code"]))
+                if found != segments:
+                    current = conn.execute("SELECT path FROM items WHERE code = ?", (row["code"],)).fetchone()
+                    if current is not None and current["path"] == row["path"]:
+                        _relocate(conn, self.events, segments, found, reason="explorer", clock=self._clock)
+        return found
+
+
 def _share(row: sqlite3.Row) -> Share:
     return Share(
         id=row["id"],
@@ -853,11 +1093,14 @@ class Grant:
 
 
 class Access:
-    def __init__(self, settings: Settings, shares: Shares, links: Links, people: People) -> None:
+    def __init__(
+        self, settings: Settings, shares: Shares, links: Links, people: People, *, items: Items | None = None
+    ) -> None:
         self.settings = settings
         self.shares = shares
         self.links = links
         self.people = people
+        self.items = items
 
     def user_principal(self, email: str, *, name: str | None = None, session_id: int | None = None) -> Principal:
         kind = "owner" if email == self.settings.owner_email else "user"
@@ -889,6 +1132,34 @@ class Access:
             }
             for share in shares
         ]
+
+    def place(self, principal: Principal, segments: Sequence[str]) -> dict[str, object]:
+        """雲端硬碟裡的一個位置，對這個人要從哪個空間進去：{space, path, role}。
+
+        擁有者從整個雲端硬碟進去。被分享的人挑涵蓋這個位置的分享裡最上層的那一筆（路徑列最長，也不會超出他
+        看得到的範圍），權限照舊取所有涵蓋的分享裡最高的。看不到就丟 ItemNotFound（跟不存在同一句話）。"""
+        segments = tuple(segments)
+        if principal.kind == "owner":
+            return {"space": OWNER_SPACE, "path": join_path(segments), "role": rules.OWNER}
+        if principal.kind == "user" and principal.email and not self.people.disabled(principal.email):
+            shares = self.shares.active_for(principal.email)
+            covering = [share for share in shares if _under(segments, share.segments)]
+            if covering:
+                top = min(covering, key=lambda share: (len(share.segments), share.id))
+                return {
+                    "space": top.space,
+                    "path": join_path(segments[len(top.segments) :]),
+                    "role": self._user_role(shares, segments),
+                }
+        raise ItemNotFound(ITEM_NOT_FOUND_MESSAGE)
+
+    def open_item(self, principal: Principal, code: str) -> dict[str, object]:
+        """網址代號（#item=）換成這個人要怎麼打開：{space, path, kind, role}。"""
+        found = self.items.find(code) if self.items is not None else None
+        if found is None:
+            raise ItemNotFound(ITEM_NOT_FOUND_MESSAGE)
+        segments, kind = found
+        return {**self.place(principal, segments), "kind": kind}
 
     def authorize(self, principal: Principal, space: str, relative: Sequence[str], action: str) -> Grant:
         """所有網頁路由共用的關卡。通過回傳 Grant，不通過丟 NoAccess（或 Forbidden）。"""

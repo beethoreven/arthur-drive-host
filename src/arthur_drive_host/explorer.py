@@ -259,6 +259,7 @@ class ExplorerWatcher:
         settings,
         *,
         on_change: Callable[[], None] = lambda: None,
+        on_changes: Callable[[list[Change]], None] = lambda changes: None,
         on_deleted: Callable[[tuple[str, ...]], None] = lambda segments: None,
         clock: Callable[[], dt.datetime] = utcnow,
         monotonic: Callable[[], float] = time.monotonic,
@@ -268,6 +269,7 @@ class ExplorerWatcher:
         self.own_writes = own_writes
         self.settings = settings
         self._on_change = on_change
+        self._on_changes = on_changes
         self._on_deleted = on_deleted
         self._clock = clock
         self._monotonic = monotonic
@@ -352,6 +354,10 @@ class ExplorerWatcher:
                         log.exception("交出要留複本的 %s 失敗", join_path(segments))
         if changes:
             self._on_change()
+            try:
+                self._on_changes(changes)
+            except Exception:
+                log.exception("處理檔案總管的改動（分享與連結跟著走）失敗")
 
     def stop(self) -> None:
         if self._thread is None:

@@ -344,7 +344,7 @@ def test_share_group_quota_set_list_and_clear(admin, service, photos):
 def test_shares(admin, service, photos):
     admin("PATCH", "/admin/v1/settings", json={"web_url": "https://someone.github.io/"})
     created = share(admin, email="Friend@Gmail.com").json["share"]
-    assert created["email"] == FRIEND and created["url"] == f"https://someone.github.io/#space=s{created['id']}", "直接打開那一筆分享"
+    assert created["email"] == FRIEND and created["url"].startswith("https://someone.github.io/#item="), "那個項目的網址"
     assert share(admin, path="").status_code == 400, "不能把整個雲端硬碟開給別人"
     assert share(admin, role="owner").status_code == 400
     assert share(admin, email="not-an-email").status_code == 400

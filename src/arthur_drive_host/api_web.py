@@ -39,7 +39,9 @@ from arthur_drive_host.access import (
     READ,
     SHARE_SPACE_PREFIX,
     WRITE,
+    ITEM_NOT_FOUND_MESSAGE,
     Grant,
+    ItemNotFound,
     NoAccess,
     Principal,
 )
@@ -346,12 +348,13 @@ def create_web_app(
         via_link, email = limit_scope(principal, space)
         return folder_quotas.limits_for(grant.segments, via_link=via_link, share_email=email)
 
-    def folder_quota(principal: Principal, space: str) -> dict[str, int] | None:
-        """空間起點上剩下最少的那一個資料夾上限（能上傳的人才給）。"""
+    def folder_quota(principal: Principal, space: str, relative: tuple[str, ...] = ()) -> dict[str, int] | None:
+        """目前所在的資料夾（space＋relative）剩下最少的那一個資料夾上限（能上傳的人才給）。
+        照目前的資料夾算：從上層的分享進來、到了底下另一筆設了上限的分享裡，也看得到那個上限。"""
         if principal.is_owner:
             return None
         try:
-            grant = access.authorize(principal, space, (), READ)
+            grant = access.authorize(principal, space, relative, READ)
         except (Forbidden, BadRequest):
             return None
         if grant.role != rules.EDITOR:
@@ -512,12 +515,18 @@ def create_web_app(
 
     @app.get("/web/v1/shares/<int:share_id>/location")
     def share_location(share_id: int):  # share_id：分享那一組的編號（#space=s<編號>）
-        """擁有者打開分享的網址（#space=s<編號>）時，網頁問這裡那筆分享在雲端硬碟裡的位置，改成打開那裡。
-        只給擁有者：被分享的人本來就是從 s<編號> 定址，不需要（也不該）知道上層的路徑。"""
+        """不是那一組成員的人打開舊的分享網址（#space=s<編號>）時，網頁問這裡要從哪裡打開：擁有者拿到雲端硬碟裡的
+        位置；其他人照那筆分享現在的位置、用自己的權限找（跟 #item= 一樣，只給自己看得到的空間與路徑）。"""
         principal = require_principal(sessions_only=True)
-        if principal.kind != "owner":
-            raise NoAccess("沒有權限")
         members = service.shares.group(share_id)  # 網址裡的編號是那一組的編號
+        if principal.kind != "owner":
+            # 不是這一組成員的人打開舊的分享網址（#space=s<編號>）：照那筆分享現在的位置，用他自己的權限找
+            # 要從哪個空間進去（跟 #item= 一樣）。看不到就是同一句「找不到」，不透露那筆分享存不存在。
+            active = [member for member in members if member.active]
+            if not active:
+                raise ItemNotFound(ITEM_NOT_FOUND_MESSAGE)
+            share = active[0]
+            return {**access.place(principal, share.segments), "kind": share.kind, "active": True}
         if not members:
             raise NotFound("沒有這一筆分享（可能已經收回）")
         share = members[0]
@@ -531,10 +540,35 @@ def create_web_app(
         principal = require_principal()
         grant = authorize(principal, space, split_path(subpath), READ)
         listing = describe(grant, principal, space)
-        quota = folder_quota(principal, space)
+        quota = folder_quota(principal, space, grant.relative if listing.get("type") == "dir" else grant.relative[:-1])
         if quota is not None:
             listing["quota"] = quota
+        if space != LINK_SPACE and principal.kind != "link":
+            # 目前位置的網址代號（網址列一律顯示 #item=<代號>，隨時可以直接複製給別人）。經由連結的不給：
+            # 網址列留著連結的網址。
+            with contextlib.suppress(StorageError):
+                listing["item"] = service.items.code_for(grant.segments)
         return listing
+
+    @app.post("/web/v1/spaces/<space>/item", defaults={"subpath": ""})
+    @app.post("/web/v1/spaces/<space>/item/<path:subpath>")
+    def item_code(space: str, subpath: str):
+        """這個位置（例如預覽中的檔案）的網址代號，還沒有就建一個。經由連結的不給。"""
+        principal = require_principal(sessions_only=True)
+        grant = authorize(principal, space, split_path(subpath), READ)
+        return {"item": service.items.code_for(grant.segments)}
+
+    @app.get("/web/v1/items/<code>")
+    def open_item(code: str):
+        """網址 #item=<代號> 對這個人要怎麼打開：{space, path, kind, role}。不存在、不見了、在垃圾桶、沒有權限，
+        一律同一個 404 與同一句話。要登入（經由連結的請求不算）；帳號停用只說停用。"""
+        principal = require_principal(sessions_only=True)
+        try:
+            place = access.open_item(principal, code)
+        except ItemNotFound:
+            service.events.record(principal.actor, "rejected", None, reason="item_not_found", attempted=READ)
+            raise
+        return place
 
     stats_slots = threading.BoundedSemaphore(2)
     search_slots = threading.BoundedSemaphore(4)

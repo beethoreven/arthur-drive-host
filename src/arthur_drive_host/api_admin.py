@@ -522,10 +522,33 @@ def create_admin_app(service: Service) -> Flask:
 
     # ------------------------------------------------------------ 分享
 
+    def item_url(segments) -> str | None:
+        """一個位置的網址（#item=<代號>，誰複製都一樣，打開時照每個人自己的權限算）。項目不在了回 None。"""
+        web_url = settings.web_url
+        if not web_url or service.items is None:
+            return None
+        try:
+            return f"{web_url}#item={service.items.code_for(tuple(segments))}"
+        except StorageError:
+            return None
+
     def share_url(share) -> str | None:
-        # 直接打開那一筆分享（網頁認得 #space=s<組的編號>，同一組的人共用；沒登入時網址留著，登入後照它打開）。
+        # 分享的項目本身的網址（#item=）。停用了、項目不在的，退回舊的 #space=s<組的編號>（網頁照舊認得）。
+        url = item_url(share.segments) if share.active else None
+        if url is not None:
+            return url
         web_url = settings.web_url
         return f"{web_url}#space={share.space}" if web_url else None
+
+    @app.post("/admin/v1/items")
+    def item_for_path():
+        """檔案頁「複製網址」：任何項目的網址。沒設網頁的網址時 url 是 null。"""
+        storage()
+        data = body()
+        segments = segments_of(data.get("path"), allow_root=True)
+        code = service.items.code_for(segments)
+        web_url = settings.web_url
+        return {"item": code, "url": f"{web_url}#item={code}" if web_url else None}
 
     def share_dict(share, names: dict[str, str] | None = None) -> dict[str, object]:
         item = share.to_dict()

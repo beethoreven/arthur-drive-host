@@ -17,7 +17,7 @@ import secrets
 import threading
 from collections.abc import Callable
 
-from arthur_drive_host.access import Access, Links, People, Shares
+from arthur_drive_host.access import Access, Items, Links, People, Shares, follow_explorer_change
 from arthur_drive_host.archives import Archives
 from arthur_drive_host.authz import Apps
 from arthur_drive_host.awake import Activity, AwakeManager, PowerBackend, ThreadPower, WindowsPower
@@ -210,6 +210,7 @@ class Service:
         self.storage: Storage | None = None
         self.shares: Shares | None = None
         self.links: Links | None = None
+        self.items: Items | None = None
         self.folder_quotas: FolderQuotas | None = None
         self.resumable: ResumableUploads | None = None
         self.thumbnails: Thumbnails | None = None
@@ -399,10 +400,11 @@ class Service:
             if power is None:
                 power = WindowsPower(manage_power=self._manage_power) if os.name == "nt" else ThreadPower()
             self.root, self.storage, self.shares, self.links = root, storage, shares, links
+            self.items = Items(self.db, root, self.events, clock=self.clock)
             self.folder_quotas = folder_quotas
             self.resumable = resumable
             self.deleted = DeletedItems(storage)
-            self.access = Access(self.settings, shares, links, self.people)
+            self.access = Access(self.settings, shares, links, self.people, items=self.items)
             self.power = power
             self.activity = activity = Activity(on_change=power.signal, clock=self.clock)
             self.folder_backup = folder_backup
@@ -430,6 +432,9 @@ class Service:
                 return
             self.open_storage()
             try:
+                # 服務沒在跑的期間在檔案總管改名、搬移、存檔、刪掉的：分享與連結先跟上（用編號找），數量不多。
+                self.shares.verify_all()
+                self.links.verify_all()
                 self.maintenance.trigger()
                 self.awake.start()
                 self.folder_backup.start()
@@ -438,7 +443,7 @@ class Service:
                     self.keeper.start()
                     self.explorer = ExplorerWatcher(
                         self.root, self.events, self.storage.own_writes, self.settings,
-                        on_change=self._explorer_changed, on_deleted=self.keeper.submit, clock=self.clock,
+                        on_change=self._explorer_changed, on_changes=self._explorer_changes, on_deleted=self.keeper.submit, clock=self.clock,
                     )
                     try:
                         self.explorer.start()
@@ -473,6 +478,18 @@ class Service:
         if self.folder_backup is not None:
             self.folder_backup.mark_dirty()
 
+    def _explorer_changes(self, changes) -> None:
+        """檔案總管的改名、搬移、刪除、存檔：分享、連結、網址代號跟著走（見 access.follow_explorer_change），
+        再把分享與連結整個比對一次（改名後跟上新位置、存檔後更新編號、刪掉的停用）。"""
+        if self.root is None or self.shares is None or self.links is None:
+            return
+        for change in changes:
+            if change.action in ("rename", "move") and change.to is not None:
+                follow_explorer_change(self.db, self.root, self.events, change.action, change.segments, change.to,
+                                       clock=self.clock)
+        self.shares.verify_all()
+        self.links.verify_all()
+
     def _abandon_storage(self) -> None:
         """開到一半失敗（例如埠號被占用）：收掉已經開始的部分，回到只有管理入口的狀態。"""
         for name in ("public_server", "private_server"):
@@ -502,7 +519,7 @@ class Service:
             self.archives.close()
         self.thumbnails = self.archives = None
         self.private_port = self.public_port = None
-        self.root = self.storage = self.shares = self.links = self.access = None
+        self.root = self.storage = self.shares = self.links = self.access = self.items = None
         self.folder_quotas = self.deleted = self.resumable = self.folder_backup = None
         self.power = self.activity = self.maintenance = self.awake = None
 
