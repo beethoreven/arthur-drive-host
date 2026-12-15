@@ -225,6 +225,54 @@ def test_a_new_folder_at_the_old_place_gets_a_new_code(svc, data_dir):
     assert svc.items.find(old) is None
 
 
+@windows_only
+def test_saving_refreshes_the_code_so_a_later_move_is_followed(svc, data_dir):
+    """沒有分享、只複製過網址的檔案：服務在跑時存檔（換了編號）再搬到別的資料夾，代號照樣跟上。"""
+    from arthur_drive_host.explorer import Change
+
+    code = svc.items.code_for(("A", "a.txt"))
+    temp = data_dir / "A" / "~a.tmp"
+    temp.write_bytes(b"v2")
+    os.replace(temp, data_dir / "A" / "a.txt")
+    svc._explorer_changes([Change("modify", ("A", "a.txt"), kind="file")])  # 監看看到存檔
+    (data_dir / "C").mkdir()
+    os.rename(data_dir / "A" / "a.txt", data_dir / "C" / "a.txt")
+    svc._explorer_changes([Change("move", ("A", "a.txt"), to=("C", "a.txt"), kind="file")])
+    assert svc.items.find(code) == (("C", "a.txt"), "file")
+
+
+@windows_only
+def test_late_follow_leaves_the_new_folder_with_the_old_name_alone(svc, data_dir):
+    """服務沒在跑時 A 改名、又建了新的 A：之後才用到舊 A 的代號，新 A 裡的分享與代號留在原地。"""
+    old_a = svc.items.code_for(("A",))
+    os.rename(data_dir / "A", data_dir / "舊的")
+    (data_dir / "A" / "X").mkdir(parents=True)
+    new_x = svc.items.code_for(("A", "X"))
+    share(svc, "A/X", email=OTHER)
+    assert svc.items.find(old_a) == (("舊的",), "dir")
+    rows = svc.db.connection().execute("SELECT path FROM shares").fetchall()
+    assert [row["path"] for row in rows] == ["A/X"], "新 A 裡的分享不跟著舊 A 搬"
+    assert svc.items.find(new_x) == (("A", "X"), "dir")
+
+
+def test_listing_does_not_look_up_old_codes(svc, data_dir, monkeypatch):
+    """同一個位置刪了又建很多次：舊代號的列留著，但打開清單時不會一列一列用編號去找。"""
+    from arthur_drive_host import access
+
+    old = []
+    for _ in range(3):
+        old.append(svc.items.code_for(("A", "B")))
+        shutil.rmtree(data_dir / "A" / "B")
+        (data_dir / "A" / "B").mkdir()
+    current = svc.items.code_for(("A", "B"))
+
+    def no_lookup(*_args):
+        raise AssertionError("code_for 不該用編號去找")
+
+    monkeypatch.setattr(access, "locate", no_lookup)
+    assert current not in old and svc.items.code_for(("A", "B")) == current
+
+
 # ---------------------------------------------------------------- #item= 的網址（網頁入口）
 
 

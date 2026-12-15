@@ -17,7 +17,7 @@ import secrets
 import threading
 from collections.abc import Callable
 
-from arthur_drive_host.access import Access, Items, Links, People, Shares, follow_explorer_change
+from arthur_drive_host.access import Access, Items, Links, People, Shares, follow_explorer_change, refresh_file_ids
 from arthur_drive_host.archives import Archives
 from arthur_drive_host.authz import Apps
 from arthur_drive_host.awake import Activity, AwakeManager, PowerBackend, ThreadPower, WindowsPower
@@ -484,6 +484,8 @@ class Service:
         if self.root is None or self.shares is None or self.links is None:
             return
         for change in changes:
+            if change.action in ("modify", "add") and change.kind == "file":
+                refresh_file_ids(self.db, self.root, change.segments)
             if change.action in ("rename", "move") and change.to is not None:
                 follow_explorer_change(self.db, self.root, self.events, change.action, change.segments, change.to,
                                        clock=self.clock)

@@ -139,12 +139,28 @@ def _write(db: Database) -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+def _still_there(root: DataRoot, segments: Sequence[str], kind: str, recorded_id: str) -> bool:
+    """這一筆記的項目還在記下的位置上（資料夾要編號一樣；檔案只要還是一個檔案）。"""
+    try:
+        target = root.resolve(segments)
+    except PathError:
+        return False
+    if not target.exists:
+        return False
+    if kind == "file":
+        return target.is_file
+    return target.is_dir and item_id(target) == recorded_id
+
+
 def _relocate(
     conn: sqlite3.Connection, events: Events, old: tuple[str, ...], new: tuple[str, ...], *, reason: str,
-    clock: Callable[[], dt.datetime] = utcnow,
+    clock: Callable[[], dt.datetime] = utcnow, root: DataRoot | None = None,
 ) -> None:
     """old（含底下）改到 new：三張表一起改。要在交易裡呼叫。分享與連結各記一筆（reason：explorer＝在檔案總管、
     aside：經過阿舍雲，經過阿舍雲的那一次本身已經有紀錄，這裡不另外記）。
+
+    給了 root（照編號找到、事後才跟上的那種）時，底下各筆先看自己的項目是不是還在原位：在的就不搬（old 之後
+    又建了同名的新資料夾，新資料夾裡的分享、連結、代號留在原地）。
 
     同一個人在新位置上已經有一筆分享（唯一的鍵是位置＋信箱）：那一筆已經停用的話，它指的項目早就不在那裡了，
     刪掉；還在使用中的（兩筆指到同一個位置），搬過來的這一筆停用。"""
@@ -157,6 +173,8 @@ def _relocate(
         ).fetchall()
         for row in rows:
             segments = split_path(row["path"])
+            if root is not None and len(segments) > len(old) and _still_there(root, segments, row["kind"], row["item_id"]):
+                continue  # 底下這一筆的項目還在原位（例如原位置又建了同名的新資料夾，這是新資料夾裡的）：不跟著搬
             moved = tuple(new) + segments[len(old) :]
             path, moved_key = join_path(moved), path_key(moved)
             if path == row["path"]:
@@ -223,6 +241,21 @@ def follow_explorer_change(
             return
     with _write(db) as conn:
         _relocate(conn, events, old, new, reason="explorer", clock=clock)
+
+
+def refresh_file_ids(db: Database, root: DataRoot, segments: tuple[str, ...]) -> None:
+    """監看看到檔案存檔（modify／add）：記在這個位置、種類是檔案的網址代號，把編號更新成現在的。存檔軟體多半
+    換成新的檔案，不更新的話之後在檔案總管搬到別的資料夾，就照編號找不到了。分享與連結由 verify_all 更新。"""
+    try:
+        target = root.resolve(segments)
+    except PathError:
+        return
+    if not target.exists or not target.is_file:
+        return
+    db.connection().execute(
+        "UPDATE items SET item_id = ? WHERE path_key = ? AND kind = 'file' AND item_id != ?",
+        (item_id(target), path_key(segments), item_id(target)),
+    )
 
 
 def _under(segments: Sequence[str], base: Sequence[str]) -> bool:
@@ -382,7 +415,7 @@ class _Items(Listener):
                 if identity != row["item_id"]:
                     conn.execute(f"UPDATE {self.table} SET item_id = ? WHERE id = ?", (identity, row["id"]))
                 if found != segments:
-                    _relocate(conn, self.events, segments, found, reason="explorer", clock=self._clock)
+                    _relocate(conn, self.events, segments, found, reason="explorer", clock=self._clock, root=self.root)
             return self._row(row["id"]) or row
         now = to_iso(self._clock())
         cursor = self.db.connection().execute(
@@ -871,11 +904,15 @@ class Items:
             rows = self.db.connection().execute(
                 "SELECT * FROM items WHERE path_key = ? ORDER BY created_at, code", (key,)
             ).fetchall()
-            for row in rows:
-                found = self._follow(row)
-                if found is not None and path_key(found) == key:
-                    return row["code"]
             target = self.root.resolve(segments)
+            for row in rows:
+                # 只比這個位置上現在的東西，不用編號去找搬走的舊列（舊列可能很多，每次打開清單都會跑）。
+                if _still_there(self.root, segments, row["kind"], row["item_id"]):
+                    if row["kind"] == "file" and target.exists and item_id(target) != row["item_id"]:
+                        self.db.connection().execute(
+                            "UPDATE items SET item_id = ? WHERE code = ?", (item_id(target), row["code"])
+                        )
+                    return row["code"]
             if not target.exists or not (target.is_dir or target.is_file):
                 raise NotFound(f"找不到：{target.display or '/'}")
             code = secrets.token_urlsafe(16)
@@ -909,7 +946,8 @@ class Items:
                 if found != segments:
                     current = conn.execute("SELECT path FROM items WHERE code = ?", (row["code"],)).fetchone()
                     if current is not None and current["path"] == row["path"]:
-                        _relocate(conn, self.events, segments, found, reason="explorer", clock=self._clock)
+                        _relocate(conn, self.events, segments, found, reason="explorer", clock=self._clock,
+                                  root=self.root)
         return found
 
 
