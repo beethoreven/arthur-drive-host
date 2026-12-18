@@ -316,10 +316,6 @@ class AwakeManager:
             if self._thread.is_alive():
                 log.warning("清醒管理的執行緒沒有在 %.0f 秒內結束", timeout)
 
-    def notify(self) -> None:
-        """設定改了（或有傳輸開始／結束），請它重新判斷。"""
-        self._power.signal()
-
     def refresh(self, timeout: float = 2.0) -> bool:
         """請它重新判斷，並等到用新設定判斷完（最多 timeout 秒）。
 

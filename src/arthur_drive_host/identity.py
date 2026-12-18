@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Sequence
 
 from arthur_drive_host.core.paths import INTERNAL_DIR_NAME, DataRoot, PathError
 
@@ -142,12 +141,3 @@ def _final_path_by_id(hint_path: str, inode: int) -> str | None:
             kernel32.CloseHandle(handle)
     finally:
         kernel32.CloseHandle(hint)
-
-
-def same_kind(root: DataRoot, segments: Sequence[str], kind: str) -> bool:
-    """那個位置上是不是這個種類（資料夾或檔案）。"""
-    try:
-        target = root.resolve(segments)
-    except PathError:
-        return False
-    return target.is_dir if kind == "dir" else target.is_file

@@ -89,19 +89,6 @@ def item_id(target: Resolved) -> str:
     return f"{target.stat.st_dev:x}-{target.stat.st_ino:x}"
 
 
-def check_item(root: DataRoot, segments: Sequence[str], kind: str, recorded_id: str) -> str | None:
-    """分享或連結指的項目還在不在、是不是同一個。對得上回 None，否則回停用的原因。"""
-    try:
-        target = root.resolve(segments)
-    except PathError:
-        return REPLACED  # 例如路徑上換成了連結、或中間一段變成檔案
-    if not target.exists:
-        return MISSING
-    if kind == "dir":
-        return None if target.is_dir and item_id(target) == recorded_id else REPLACED
-    return None if target.is_file else REPLACED
-
-
 def same_item_at(path: str, kind: str, recorded_id: str) -> bool:
     """磁碟上 path 那個東西是不是記下的那一個（種類＋編號都要對）。救回時用：救回只會把原本那一份搬回來，
     同一個位置上後來放的另一份同名檔案不算（tells_check 2026-12-18：舊的單檔分享會套到另一份內容上）。"""

@@ -18,7 +18,6 @@ from arthur_drive_host.access import (
     WRITE,
     NoAccess,
     Principal,
-    check_item,
 )
 from arthur_drive_host.storage import BadRequest, Forbidden, NotFound
 
@@ -44,12 +43,9 @@ def friend(svc):
 
 
 def test_folder_must_be_the_same_folder(svc, data_dir):
-    share = svc.shares.create(("相片",), FRIEND, "viewer", actor="test")
-    assert check_item(svc.root, ("相片",), "dir", share.item_id) is None
+    svc.shares.create(("相片",), FRIEND, "viewer", actor="test")
     os.rename(data_dir / "相片", data_dir / "相片-舊")
-    assert check_item(svc.root, ("相片",), "dir", share.item_id) == MISSING
-    (data_dir / "相片").mkdir()
-    assert check_item(svc.root, ("相片",), "dir", share.item_id) == REPLACED, "後來新建的同名資料夾不算"
+    (data_dir / "相片").mkdir()  # 後來新建的同名資料夾不算
     [listed] = svc.shares.list()
     assert listed.active and listed.path == "相片-舊", "分享跟著改名後的資料夾走，不套到新建的同名資料夾"
     os.rename(data_dir / "相片-舊", data_dir / "相片" / "裡面")
@@ -62,14 +58,16 @@ def test_folder_must_be_the_same_folder(svc, data_dir):
 
 def test_file_saved_the_usual_way_still_matches(svc, data_dir):
     """單一檔案只看「那個位置還是一個檔案」：暫存檔＋換名的存檔方式會換掉檔案編號。"""
-    share = svc.shares.create(("文件", "報告.docx"), FRIEND, "editor", actor="test")
+    svc.shares.create(("文件", "報告.docx"), FRIEND, "editor", actor="test")
     temp = data_dir / "文件" / "~報告.tmp"
     temp.write_bytes(b"v2")
     os.replace(temp, data_dir / "文件" / "報告.docx")
-    assert check_item(svc.root, ("文件", "報告.docx"), "file", share.item_id) is None
+    [listed] = svc.shares.list()
+    assert listed.active and listed.path == "文件/報告.docx"
     os.remove(data_dir / "文件" / "報告.docx")
     (data_dir / "文件" / "報告.docx").mkdir()
-    assert check_item(svc.root, ("文件", "報告.docx"), "file", share.item_id) == REPLACED, "換成資料夾就不算"
+    [listed] = svc.shares.list()
+    assert not listed.active and listed.disabled_reason == REPLACED, "換成資料夾就不算"
 
 
 def test_shares_follow_renames_and_moves_through_the_service(svc):

@@ -233,7 +233,7 @@ def test_thread_reevaluates_when_signaled_and_releases_on_stop(settings):
     try:
         _wait_for(lambda: len(calls) >= 1)
         assert power.held, "保持清醒中要撐住"
-        manager.notify()
+        power.signal()  # 請它重新判斷
         _wait_for(lambda: len(calls) >= 2)
     finally:
         manager.stop()
@@ -269,7 +269,7 @@ def test_refresh_waits_for_a_judgement_that_saw_the_new_settings(settings):
         _wait_for(lambda: manager.snapshot().get("evaluated"))
         assert manager.snapshot()["hold"] is True
         blocking.set()
-        manager.notify()
+        power.signal()  # 請它重新判斷
         assert started.wait(3)
         settings.keep_awake_until = None
         threading.Timer(0.2, release.set).start()
