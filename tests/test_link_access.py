@@ -158,7 +158,8 @@ def test_every_open_is_recorded_with_who_and_first_login_separately(web, configu
     web.get("/web/v1/link", headers=headers)
     web.get("/web/v1/link", headers=headers)
     opens = configured.events.query(action="link_open", actor=f"link:{link.id}")
-    assert len(opens) == 2 and all(event["detail"]["email"] == STRANGER for event in opens)
+    assert len(opens) == 1 and opens[0]["detail"]["email"] == STRANGER, "同一個人短時間內打開幾次併成一筆"
+    assert opens[0]["detail"]["count"] == 2
     [first] = configured.events.query(action="first_login")
     assert first["actor"] == f"web:{STRANGER}" and first["detail"]["link"] == link.id
     bearer(login(web, STRANGER, link))
@@ -167,7 +168,7 @@ def test_every_open_is_recorded_with_who_and_first_login_separately(web, configu
     admin = make_caller(configured)
     visitors = admin("GET", f"/admin/v1/links/{link.id}/visitors").json["visitors"]
     assert visitors == [
-        {"email": STRANGER, "name": "stranger", "first_at": opens[-1]["at"], "last_at": opens[0]["at"], "count": 2}
+        {"email": STRANGER, "name": "stranger", "first_at": opens[0]["at"], "last_at": opens[0]["detail"]["last_at"], "count": 2}
     ]
 
 
@@ -232,3 +233,36 @@ def test_upgrade_keeps_a_retention_the_owner_chose(tmp_path):
         assert json.loads(row["value"]) == 7
     finally:
         db.close()
+
+
+def test_a_visitor_opening_a_public_link_over_and_over_adds_one_record(web, configured, clock):
+    """公開連結的訪客一直打開、一直預覽：10 分鐘內各併成一筆、記次數，紀錄不會一直變多（tells_check 2026-12-18）。"""
+    import datetime as dt
+
+    link = configured.links.create(("專案",), expires_at=None, actor="test")
+    headers = {"X-Arthur-Link": link.code}
+    before = configured.db.connection().execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    for _ in range(200):
+        assert web.get("/web/v1/link", headers=headers).status_code == 200
+        assert web.get("/web/v1/spaces/link/content/a.txt", headers=headers).status_code == 200
+    added = configured.db.connection().execute("SELECT COUNT(*) FROM events").fetchone()[0] - before
+    assert added <= 3, f"寫了 {added} 筆"
+    clock.now += dt.timedelta(seconds=11)
+    web.get("/web/v1/link", headers=headers)
+    [opened] = configured.events.query(action="link_open", actor=f"link:{link.id}")
+    assert opened["detail"]["count"] == 201, "過了節流的間隔，次數寫回去"
+    clock.now += dt.timedelta(minutes=11)
+    web.get("/web/v1/link", headers=headers)
+    assert len(configured.events.query(action="link_open", actor=f"link:{link.id}")) == 2, "隔太久就是新的一筆"
+
+
+def test_changing_a_downgraded_links_permission_clears_the_downgrade_mark(configured):
+    """升級時降成檢視的連結，擁有者改過權限（例如改成不公開、可以編輯）之後，連結頁不再提示（tells_check 2026-12-18）。"""
+    link = configured.links.create(("專案",), expires_at=None, actor="test")
+    configured.db.connection().execute("UPDATE links SET downgraded_at = '2026-12-01T00:00:00.000Z' WHERE id = ?", (link.id,))
+    admin = make_caller(configured)
+    assert admin("GET", "/admin/v1/links").json["links"][0]["downgraded"] is True
+    changed = admin("PATCH", f"/admin/v1/links/{link.id}",
+                    json={"access": rules.LINK_SIGNED_IN, "role": rules.EDITOR, "quota_bytes": rules.LINK_QUOTA_MIN_BYTES})
+    assert changed.status_code == 200, changed.json
+    assert admin("GET", "/admin/v1/links").json["links"][0]["downgraded"] is False

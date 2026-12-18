@@ -354,6 +354,21 @@ BATCH_ACTIONS = {"upload": "upload_folder", "download": "download_batch"}
 BATCH_TTL = dt.timedelta(hours=24)
 """同一批的對應表留多久（只放在記憶體：服務重新啟動後，同一批接下來的檔案會變成新的一筆）。"""
 BATCH_MAX = 10_000
+REPEAT_WINDOW = dt.timedelta(minutes=10)
+"""同一個人對同一個位置重複做同一件事（打開連結、預覽、用錯的金鑰），這段時間內併成一筆（見 Events.record_repeat）。"""
+REPEAT_FLUSH = dt.timedelta(seconds=10)
+"""併成一筆時，次數超過 REPEAT_EXACT 之後最多每幾秒寫回一次（一直重複的話，不是每次都寫磁碟）。"""
+REPEAT_EXACT = 20
+"""前幾次每次都寫回（平常人打開幾次，次數一定準）；超過才照 REPEAT_FLUSH 節流。"""
+
+
+@dataclasses.dataclass
+class _RepeatRow:
+    event_id: int
+    count: int
+    started: dt.datetime
+    flushed: dt.datetime
+    written: int
 
 
 @dataclasses.dataclass
@@ -372,6 +387,8 @@ class Events:
         self._clock = clock
         self._batches: dict[tuple[str, str, str], _BatchRow] = {}
         self._batch_lock = threading.Lock()
+        self._repeats: dict[tuple[object, ...], _RepeatRow] = {}
+        self._repeat_lock = threading.Lock()
 
     def record(self, actor: str, action: str, path: str | None = None, **detail: object) -> int:
         """寫一筆，回傳它的編號。在一批裡（BATCH）的上傳與下載併進那一批的一筆，回傳那一筆的編號。"""
@@ -380,6 +397,33 @@ class Events:
             size = detail.get("size")
             return self._record_batch(actor, BATCH_ACTIONS[action], batch, size if isinstance(size, int) else 0)
         return self._insert(actor, action, path, detail)
+
+    def record_repeat(self, actor: str, action: str, path: str | None = None, **detail: object) -> int:
+        """會一直重複的紀錄（連結被打開、預覽、用錯的金鑰）：同一個 actor、動作、位置、細節，REPEAT_WINDOW 內
+        併成一筆，detail 多 count（次數）與 last_at（最後一次）。次數最多每 REPEAT_FLUSH 寫回一次，所以一直送同樣
+        請求的人只會讓這一筆的數字變大，不會讓紀錄一直變多、磁碟一直寫（tells_check 2026-12-18：公開連結的訪客
+        每分鐘可以寫 600 筆）。服務重新啟動、或還沒寫回就停掉時，最後幾秒的次數可能少算。"""
+        key = (actor, action, path, tuple(sorted((k, repr(v)) for k, v in detail.items())))
+        now = self._clock()
+        with self._repeat_lock:
+            row = self._repeats.get(key)
+            if row is not None and now - row.started > REPEAT_WINDOW:
+                row = None
+            if row is None:
+                if len(self._repeats) >= BATCH_MAX:
+                    self._repeats = {k: v for k, v in self._repeats.items() if now - v.started <= REPEAT_WINDOW}
+                    if len(self._repeats) >= BATCH_MAX:
+                        self._repeats.clear()
+                event_id = self._insert(actor, action, path, dict(detail))
+                self._repeats[key] = _RepeatRow(event_id, 1, now, now, 1)
+                return event_id
+            row.count += 1
+            if row.count > REPEAT_EXACT and now - row.flushed < REPEAT_FLUSH:
+                return row.event_id
+            row.flushed, row.written = now, row.count
+            count, event_id = row.count, row.event_id
+        self.update_detail(event_id, count=count, last_at=to_iso(now))
+        return event_id
 
     def _insert(self, actor: str, action: str, path: str | None, detail: dict[str, object]) -> int:
         context = EVENT_CONTEXT.get()

@@ -1244,6 +1244,17 @@ class Storage:
             self._notify("trash_purged")
         return removed
 
+    def trash_source(self, trash_id: str) -> str | None:
+        """垃圾桶裡這一項在磁碟上的位置（救回前比對分享、連結記的是不是同一個用）；不完整或不在了回 None。"""
+        slot = extended(os.path.join(self.root.trash_dir, trash_id))
+        try:
+            names = os.listdir(slot)
+        except OSError:
+            return None
+        if len(names) != 1 or names[0].startswith(PURGING_PREFIX):
+            return None
+        return os.path.join(slot, names[0])
+
     def _trash_row(self, trash_id: str):
         return self.db.connection().execute("SELECT * FROM trash WHERE id = ?", (trash_id,)).fetchone()
 

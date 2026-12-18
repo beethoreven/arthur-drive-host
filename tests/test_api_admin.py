@@ -472,3 +472,61 @@ def test_checking_a_new_programs_folder_before_creating_it(admin, data_dir):
     assert [item["name"] for item in whole["overlaps"]] == ["photos"], "根資料夾是整個雲端硬碟的話包住所有程式"
     assert admin("GET", "/admin/v1/apps/check?name=x&root=../x").status_code == 400
     assert admin("GET", "/admin/v1/apps/check?name=x&root=apps/other").json["overlaps"] == []
+
+
+# ---------------------------------------------------------------- 救回時跟著恢復的分享（tells_check 2026-12-18）
+
+
+def _upload(store, segments, data: bytes) -> None:
+    with store.begin_upload(segments, len(data), None, "owner", overwrite=True) as job:
+        job.write(data)
+        job.commit()
+
+
+def test_a_file_share_does_not_come_back_on_another_file(admin, service, data_dir):
+    """用刪除收回單一檔案的分享，之後同一個位置放了另一份同名檔案、也刪掉：救回的是另一份內容，分享不恢復，也不用問。"""
+    store = service.require_storage()
+    (data_dir / "報告.txt").write_bytes(b"old")
+    share = service.shares.create(("報告.txt",), "bob@example.com", "viewer", actor="test")
+    store.delete(("報告.txt",), "owner")
+    (data_dir / "報告.txt").write_bytes(b"another file")
+    second = store.delete(("報告.txt",), "owner")["trash_id"]
+    restored = admin("POST", f"/admin/v1/trash/{second}/restore", json={})
+    assert restored.status_code == 200, "沒有會恢復的分享，不用問"
+    assert not service.shares.get(share.id).active
+    assert (data_dir / "報告.txt").read_bytes() == b"another file"
+
+
+def test_a_file_share_comes_back_with_its_file_even_after_a_new_version(admin, service, data_dir):
+    """經過阿舍雲上傳新版本（換了檔案編號）之後才刪掉：救回的就是那個檔案，分享照樣問、照樣恢復。"""
+    store = service.require_storage()
+    (data_dir / "報告.txt").write_bytes(b"v1")
+    share = service.shares.create(("報告.txt",), "bob@example.com", "viewer", actor="test")
+    _upload(store, ("報告.txt",), b"version 2")
+    deleted = store.delete(("報告.txt",), "owner")["trash_id"]
+    asked = admin("POST", f"/admin/v1/trash/{deleted}/restore", json={})
+    assert asked.status_code == 409 and asked.json["shares"] == 1
+    assert admin("POST", f"/admin/v1/trash/{deleted}/restore", json={"restore_access": True}).status_code == 200
+    assert service.shares.get(share.id).active
+
+
+def test_an_explorer_copy_does_not_ask_about_shares_it_cannot_bring_back(admin, service, data_dir, tmp_path):
+    """在檔案總管刪掉、阿舍雲留的是一份複本（新的編號）：救回複本不會讓分享恢復，所以也不問「會一起恢復」。"""
+    import shutil
+
+    (data_dir / "家").mkdir()
+    (data_dir / "家" / "a.txt").write_bytes(b"x")
+    share = service.shares.create(("家",), "bob@example.com", "viewer", actor="test")
+    service.require_storage().delete(("家",), "owner")
+    first = admin("GET", "/admin/v1/trash").json["items"][0]["id"]
+    admin("DELETE", f"/admin/v1/trash/{first}")
+    recycle = tmp_path / "recycle"
+    recycle.mkdir()
+    (recycle / "家").mkdir()
+    (recycle / "家" / "a.txt").write_bytes(b"x")
+    copy = service.require_storage().keep_copy(
+        ("家",), str(recycle / "家"), deleted_at=service.clock(), actor="explorer", reason="explorer"
+    )
+    restored = admin("POST", f"/admin/v1/trash/{copy}/restore", json={})
+    assert restored.status_code == 200, "複本是新的編號，分享不會恢復，不用問"
+    assert not service.shares.get(share.id).active

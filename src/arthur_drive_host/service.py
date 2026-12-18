@@ -409,6 +409,7 @@ class Service:
                 power = WindowsPower(manage_power=self._manage_power) if os.name == "nt" else ThreadPower()
             self.root, self.storage, self.shares, self.links = root, storage, shares, links
             self.items = Items(self.db, root, self.events, clock=self.clock)
+            storage.listeners.append(self.items)  # 經過阿舍雲刪掉的檔案，舊網址不打開同一個位置上後來的檔案
             self.folder_quotas = folder_quotas
             self.resumable = resumable
             self.deleted = DeletedItems(storage)

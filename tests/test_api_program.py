@@ -40,6 +40,15 @@ def upload(client, auth, path: str, data: bytes, digest: str | None = None):
 # ---------------------------------------------------------------- 身分
 
 
+def test_wrong_keys_on_the_private_entrance_are_logged_with_a_cap(service):
+    """一直送錯的金鑰：每分鐘最多記幾筆，其餘只計數、併進下一筆，不會讓這台一直寫磁碟（tells_check 2026-12-18）。"""
+    client = create_program_app(service, rejections_per_minute=3).test_client()
+    for _ in range(8):
+        assert client.get("/api/v1/hello", headers={"Authorization": "Bearer ad_wrong"}).status_code == 401
+    rejected = [event for event in service.events.recent(50) if event["action"] == "rejected"]
+    assert len(rejected) == 3
+
+
 def test_requests_without_key_are_rejected(client, service):
     response = client.get("/api/v1/hello", headers={"User-Agent": "arthur-drive-host-doctor/0.1.0"})
     assert response.status_code == 401 and response.json["error"] == "unauthorized"

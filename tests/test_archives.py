@@ -138,6 +138,20 @@ def test_unclaimed_archive_expires_and_tmp_cleanup_keeps_active_ones(web, sync, 
     assert web.post(f"/web/v1/archives/{archive_id}/ticket", headers=headers).status_code == 409
 
 
+def test_a_person_keeps_at_most_two_unclaimed_archives(web, sync, folder):
+    """一個接一個打包、都不拿：只留最新的兩個，更舊的刪掉、還回預留的空間（tells_check 2026-12-18）。"""
+    headers = login(web, OWNER)
+    ids = [start(web, headers, "旅行", ["日本"]).json["id"] for _ in range(5)]
+    owner = f"user:{OWNER}"
+    states = [sync.archives.get(archive_id, owner).state for archive_id in ids]
+    assert states == ["expired", "expired", "expired", "ready", "ready"]
+    zips = [name for name in os.listdir(sync.archives.directory) if name.endswith(".zip")]
+    assert len(zips) == archives_module.READY_PER_OWNER, "硬碟上只留兩個"
+    assert sync.storage._scratch == 2 * sync.archives.get(ids[-1], owner).total, "刪掉的還回預留的空間"
+    assert web.post(f"/web/v1/archives/{ids[0]}/ticket", headers=headers).status_code == 409, "被刪掉的拿不到"
+    assert web.post(f"/web/v1/archives/{ids[-1]}/ticket", headers=headers).status_code == 200
+
+
 def test_zip64_for_big_entries(tmp_path):
     """超過 4 GB 的檔案要用 ZIP64：用稀疏檔測寫出來的 zip 讀得回來（不真的寫 4 GB）。"""
     pytest.importorskip("zipfile")

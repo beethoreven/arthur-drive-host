@@ -502,10 +502,11 @@ def create_web_app(
             raise BadRequest("要帶連結的隨機碼")
         service.links.opened(link)
         # 不公開的連結每次被打開都記下是誰（actor 帶信箱）：阿舍雲管理的「誰打開過」讀這裡。
+        # 同一個人一直打開：10 分鐘內併成一筆，記次數（見 Events.record_repeat）。
         if principal.email:
-            service.events.record(principal.actor, "link_open", link.path, email=principal.email)
+            service.events.record_repeat(principal.actor, "link_open", link.path, email=principal.email)
         else:
-            service.events.record(principal.actor, "link_open", link.path)
+            service.events.record_repeat(principal.actor, "link_open", link.path)
         effective = access.authorize(principal, LINK_SPACE, (), READ).role
         return {
             "space": LINK_SPACE,
@@ -630,7 +631,7 @@ def create_web_app(
         if target.size > rules.PREVIEW_LIMITS[kind[0]]:
             raise TooLarge("檔案太大，不能在網頁上預覽，請下載")
         handle = storage.open_read(target)
-        service.events.record(principal.actor, "preview", target.display, size=target.size)
+        service.events.record_repeat(principal.actor, "preview", target.display, size=target.size)
         return send_file(service, handle, name, mimetype=kind[1], attachment=False)
 
     @app.get("/web/v1/spaces/<space>/thumbnail/<path:subpath>")

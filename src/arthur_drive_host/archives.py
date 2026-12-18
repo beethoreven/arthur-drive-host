@@ -3,7 +3,9 @@
 - 開始之前先算壓縮前的總大小，超過「網頁打包下載的上限」就拒絕（什麼都不做）。
 - 暫存放在雲端資料夾的 .arthur-drive\\tmp\\archives（用量掃描不算暫存區；硬碟的空間要先留好，
   不夠就跟上傳一樣回 disk_full）。下載完、失敗、或做好 READY_TTL 沒人拿就刪掉。
-- 同一個人同時只能有一個在打包。
+- 同一個人同時只能有一個在打包；打好還沒拿的最多留 READY_PER_OWNER 個，再開新的就先刪最舊的。
+  不然一個人（例如公開連結的訪客）一個接一個打包，每個都留一小時，就能把硬碟佔到只剩最低保留量
+  （tells_check 2026-12-18；使用者同意這個行為改變）。
 - zip 裡的路徑相對於所在的資料夾，檔名用 UTF-8（zipfile 遇到非 ASCII 的名稱會自己設 UTF-8 旗標），
   大檔用 ZIP64。已經壓縮過的格式（相片、影片、壓縮檔）直接存（STORED），其他的壓縮（DEFLATED）。
 - 不跟隨連結（symlink、junction）。
@@ -29,6 +31,8 @@ log = logging.getLogger(__name__)
 
 READY_TTL = 3600.0
 """做好之後多久沒人拿就刪掉（秒）。"""
+READY_PER_OWNER = 2
+"""同一個人打好、還沒拿的最多留幾個（網頁打好就會開始下載，通常一個也不會留）。"""
 FINISHED_KEEP = 600.0
 """失敗、已經拿走的，狀態留多久讓網頁讀得到（秒）。"""
 MAX_NAMES = 10_000
@@ -131,6 +135,14 @@ class Archives:
         with self._lock:
             if any(item.owner == owner and item.state == "building" for item in self._archives.values()):
                 raise ArchiveBusy("你已經有一個在打包了，等它好了再試")
+            ready = sorted(
+                (item for item in self._archives.values() if item.owner == owner and item.state == "ready"),
+                key=lambda item: item.finished_at or 0.0,
+            )
+            evicted = ready[: max(0, len(ready) - READY_PER_OWNER + 1)]
+            for item in evicted:
+                item.state = "expired"
+                item.finished_at = self._monotonic()
             # 先留硬碟空間（壓縮後不會比壓縮前大太多；不夠就跟上傳一樣回 disk_full）。
             self.storage.reserve_scratch(total)
             archive_id = secrets.token_urlsafe(16)
@@ -139,6 +151,8 @@ class Archives:
             self.storage.claim_tmp(path)
             archive = Archive(archive_id, owner, actor, zip_name, total, len(names), path, place=place)
             self._archives[archive_id] = archive
+        for item in evicted:
+            self._drop_file(item)
         if self._start_thread:
             threading.Thread(target=self._build, args=(archive, files), name="archive", daemon=True).start()
         else:

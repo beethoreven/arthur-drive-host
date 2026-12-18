@@ -27,7 +27,7 @@ from arthur_drive_host.api_program import receive_upload
 from arthur_drive_host.authz import DEFAULT_APPS_DIR, parse_root
 from arthur_drive_host.awake import awake_report, clear_manual, keep_awake_until, sleep_now
 from arthur_drive_host.core import rules
-from arthur_drive_host.core.paths import join_path, path_key, split_path
+from arthur_drive_host.core.paths import PathError, join_path, path_key, split_path
 from arthur_drive_host.limits import RejectionLog
 from arthur_drive_host.storage import SHA256_PATTERN, BadRequest, NotFound, StorageError
 from arthur_drive_host.timeutil import from_iso, to_iso
@@ -855,7 +855,9 @@ def create_admin_app(service: Service) -> Flask:
                     str(email),
                     {"email": email, "name": names.get(str(email), str(email)), "first_at": event["at"], "last_at": event["at"], "count": 0},
                 )
-                entry["count"] = int(entry["count"]) + 1
+                # 同一個人一直打開會併成一筆（detail 的 count、last_at，見 Events.record_repeat）。
+                entry["count"] = int(entry["count"]) + int(event["detail"].get("count") or 1)
+                entry["last_at"] = max(str(entry["last_at"]), str(event["detail"].get("last_at") or event["at"]))
                 entry["first_at"] = event["at"]  # 由新到舊，最後看到的是最早的
             if len(batch) < 1000:
                 break
@@ -881,7 +883,7 @@ def create_admin_app(service: Service) -> Flask:
         }
 
     def access_gate(
-        trash_key: str, data: dict, target: tuple[str, ...] | None = None
+        trash_key: str, data: dict, target: tuple[str, ...] | None = None, *, rename: bool = False
     ) -> Callable[[tuple[str, ...]], object] | None:
         """救回會讓分享或連結跟著恢復時，先問擁有者（用刪除來收回權限的話，救回時權限會悄悄回來）。
 
@@ -889,12 +891,21 @@ def create_admin_app(service: Service) -> Flask:
         true：照舊一起恢復。false：回傳一個要在真的救回之後呼叫的函式（交給 on_restored），
         把那些分享與連結維持停用（改成手動停用）；救回失敗就不會改，下次救回照樣會問。
         target：指定救回到別的位置時的那個位置（跟著恢復的是救回位置底下的，筆數照它算）。
+        rename：原位置被占了就改名救回（見 DeletedItems.restore）：那時救回的是別的位置，什麼都不會恢復，不用問。
+        筆數只算真的會恢復的：垃圾桶裡的那一份就是它們記下的項目（跟 restored 同一個判斷）。
         """
-        row = storage()._trash_row(trash_key)
+        store = storage()
+        row = store._trash_row(trash_key)
         if row is None:
             return None  # 讓救回本身回「已經清掉」
         segments = target or split_path(row["original_path"])
-        shares, links = service.shares.would_restore(segments), service.links.would_restore(segments)
+        if rename and target is None:
+            with contextlib.suppress(PathError):
+                if store.root.resolve(segments).exists:
+                    return None
+        source = store.trash_source(trash_key)
+        shares = service.shares.would_restore(segments, source)
+        links = service.links.would_restore(segments, source)
         if not (shares or links):
             return None
         choice = data.get("restore_access")
@@ -963,7 +974,7 @@ def create_admin_app(service: Service) -> Flask:
         if not isinstance(item_id, str) or not item_id:
             raise BadRequest("要給 id（從 GET /admin/v1/deleted 來）")
         key = trash_key_of(item_id)
-        on_restored = access_gate(key, data) if key is not None else None
+        on_restored = access_gate(key, data, rename=rename_flag(data)) if key is not None else None
         return service.require_deleted().restore(item_id, rename=rename_flag(data), actor=ACTOR, on_restored=on_restored)
 
     @app.post("/admin/v1/events/<int:event_id>/restore")
@@ -974,7 +985,7 @@ def create_admin_app(service: Service) -> Flask:
             raise NotFound("活動紀錄裡沒有這一筆（可能超過 90 天被清掉了）")
         deleted = service.require_deleted()
         key = trash_key_of(deleted.find_for_event(event))
-        on_restored = access_gate(key, data) if key is not None else None
+        on_restored = access_gate(key, data, rename=rename_flag(data)) if key is not None else None
         return deleted.restore_event(event, rename=rename_flag(data), actor=ACTOR, on_restored=on_restored)
 
     @app.post("/admin/v1/usage/rescan")

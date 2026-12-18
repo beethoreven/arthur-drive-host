@@ -76,9 +76,9 @@ def create_program_app(
             )
             return unauthorized()
         if principal is None:
-            service.events.record(
+            # 一直送錯的金鑰：跟公開入口一樣每分鐘最多記幾筆，其餘只計數、併進下一筆（tells_check 2026-12-18）。
+            rejections.record(
                 "anonymous",
-                "rejected",
                 request.path[:300],
                 reason="bad_key",
                 client=request.headers.get("User-Agent", "")[:200] or None,

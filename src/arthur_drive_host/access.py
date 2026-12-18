@@ -30,11 +30,13 @@ import datetime as dt
 import secrets
 import sqlite3
 import logging
+import os
+import stat
 import threading
 from collections.abc import Callable, Iterator, Sequence
 
 from arthur_drive_host.core import rules
-from arthur_drive_host.core.paths import DataRoot, PathError, Resolved, join_path, path_key, split_path
+from arthur_drive_host.core.paths import DataRoot, PathError, Resolved, is_link, join_path, path_key, split_path
 from arthur_drive_host.db import Database, Events, link_code_hash, next_counter
 from arthur_drive_host.identity import locate
 from arthur_drive_host.protect import protect, unprotect
@@ -53,6 +55,10 @@ LINK_SPACE = "link"
 SHARE_SPACE_PREFIX = "s"
 
 MISSING, REPLACED, DELETED, MANUAL = "missing", "replaced", "deleted", "manual"
+GONE_PREFIX = "deleted:"
+"""網址代號（items）指的檔案經過阿舍雲刪掉時，item_id 前面加這個（後面留著原本的編號）：之後同一個位置上
+放了另一份同名檔案，舊網址不會打開它；從垃圾桶救回的是原本那一份（編號對得上）時拿掉，舊網址又能用。
+檔案平常是照位置認的（存檔軟體多半換成新的檔案、編號會變），只有刪除這件事要記下來（tells_check 2026-12-18）。"""
 REASON_NAMES = {MISSING: "項目不見了", REPLACED: "換成了另一個項目", DELETED: "經過阿舍雲刪除"}
 
 
@@ -96,11 +102,26 @@ def check_item(root: DataRoot, segments: Sequence[str], kind: str, recorded_id: 
     return None if target.is_file else REPLACED
 
 
+def same_item_at(path: str, kind: str, recorded_id: str) -> bool:
+    """磁碟上 path 那個東西是不是記下的那一個（種類＋編號都要對）。救回時用：救回只會把原本那一份搬回來，
+    同一個位置上後來放的另一份同名檔案不算（tells_check 2026-12-18：舊的單檔分享會套到另一份內容上）。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if is_link(st):
+        return False
+    is_kind = stat.S_ISDIR(st.st_mode) if kind == "dir" else stat.S_ISREG(st.st_mode)
+    return is_kind and f"{st.st_dev:x}-{st.st_ino:x}" == recorded_id
+
+
 def follow(
     root: DataRoot, segments: Sequence[str], kind: str, recorded_id: str
 ) -> tuple[tuple[str, ...] | None, str | None, str | None]:
     """這一筆記的項目現在在哪裡。回傳 (位置, 現在的身分, None)，找不到回 (None, None, 原因)。"""
     segments = tuple(segments)
+    if recorded_id.startswith(GONE_PREFIX):
+        return None, None, MISSING  # 經過阿舍雲刪掉了（見 GONE_PREFIX）
     try:
         target: Resolved | None = root.resolve(segments)
     except PathError:
@@ -140,7 +161,9 @@ def _write(db: Database) -> Iterator[sqlite3.Connection]:
 
 
 def _still_there(root: DataRoot, segments: Sequence[str], kind: str, recorded_id: str) -> bool:
-    """這一筆記的項目還在記下的位置上（資料夾要編號一樣；檔案只要還是一個檔案）。"""
+    """這一筆記的項目還在記下的位置上（資料夾要編號一樣；檔案只要還是一個檔案，經過阿舍雲刪掉的不算）。"""
+    if recorded_id.startswith(GONE_PREFIX):
+        return False
     try:
         target = root.resolve(segments)
     except PathError:
@@ -253,8 +276,8 @@ def refresh_file_ids(db: Database, root: DataRoot, segments: tuple[str, ...]) ->
     if not target.exists or not target.is_file:
         return
     db.connection().execute(
-        "UPDATE items SET item_id = ? WHERE path_key = ? AND kind = 'file' AND item_id != ?",
-        (item_id(target), path_key(segments), item_id(target)),
+        "UPDATE items SET item_id = ? WHERE path_key = ? AND kind = 'file' AND item_id != ? AND item_id NOT LIKE ?",
+        (item_id(target), path_key(segments), item_id(target), GONE_PREFIX + "%"),
     )
 
 
@@ -469,10 +492,36 @@ class _Items(Listener):
                     (now, DELETED, row["id"]),
                 )
 
-    def would_restore(self, segments: Sequence[str]) -> int:
-        """從垃圾桶把 segments 救回原位時，會跟著恢復幾筆（因為「經過阿舍雲刪除」而停用、在它底下的）。"""
+    def uploaded(self, segments: tuple[str, ...], size: int) -> None:
+        """經過阿舍雲上傳了新的版本：覆蓋的檔案換了編號，使用中的檔案分享、連結記下新的編號。
+        不更新的話，之後經過阿舍雲刪掉再救回，記的還是舊編號，就對不上而不恢復。"""
+        try:
+            target = self.root.resolve(segments)
+        except PathError:
+            return
+        if not target.is_file:
+            return
+        self.db.connection().execute(
+            f"UPDATE {self.table} SET item_id = ? WHERE path_key = ? AND kind = 'file' AND disabled_at IS NULL AND item_id != ?",
+            (item_id(target), path_key(segments), item_id(target)),
+        )
+
+    def would_restore(self, segments: Sequence[str], source: str | None = None) -> int:
+        """把垃圾桶裡的 source（磁碟上的位置）救回到 segments 時，會跟著恢復幾筆：因為「經過阿舍雲刪除」而停用、
+        在 segments 底下、而且 source 裡對應的那一個就是它記下的項目（跟 restored 的判斷一樣，詢問的筆數才會對）。
+        source 是 None 時只看位置（舊的呼叫方式）。"""
         segments = tuple(segments)
-        return sum(1 for row in self._rows("WHERE disabled_reason = ?", (DELETED,)) if _under(split_path(row["path"]), segments))
+        count = 0
+        for row in self._rows("WHERE disabled_reason = ?", (DELETED,)):
+            item = split_path(row["path"])
+            if not _under(item, segments):
+                continue
+            if source is not None and not same_item_at(
+                os.path.join(source, *item[len(segments):]), row["kind"], row["item_id"]
+            ):
+                continue
+            count += 1
+        return count
 
     def keep_closed(self, segments: Sequence[str], *, actor: str) -> int:
         """救回時不要恢復：把 segments 底下「刪除而停用」的改成手動停用（之後要用再到阿舍雲管理重新啟用）。"""
@@ -488,10 +537,17 @@ class _Items(Listener):
         return changed
 
     def restored(self, segments: tuple[str, ...]) -> None:
-        """從垃圾桶救回原本的位置：因為「經過阿舍雲刪除」而停用的，身分對得上就恢復。"""
+        """從垃圾桶救回原本的位置：因為「經過阿舍雲刪除」而停用的，身分對得上就恢復（檔案也要編號一樣：
+        刪掉之後在同一個位置放了另一份同名檔案、再刪掉救回的，是另一份內容，不恢復）。"""
         for row in self._rows("WHERE disabled_reason = ?", (DELETED,)):
             item = split_path(row["path"])
-            if _under(item, segments) and check_item(self.root, item, row["kind"], row["item_id"]) is None:
+            if not _under(item, segments):
+                continue
+            try:
+                resolved = self.root.resolve(item)
+            except PathError:
+                continue
+            if same_item_at(resolved.path, row["kind"], row["item_id"]):
                 self.db.connection().execute(
                     f"UPDATE {self.table} SET disabled_at = NULL, disabled_reason = NULL WHERE id = ?", (row["id"],)
                 )
@@ -819,8 +875,10 @@ class Links(_Items):
             raise BadRequest("到期時間要在現在之後")
         with self.db.transaction() as conn:
             if changing:
+                # 擁有者自己改過權限（不論改成什麼）：升級時降級的提示已經看過、處理過了，標記清掉，
+                # 連結頁不再一直提示（tells_check 2026-12-18）。
                 conn.execute(
-                    "UPDATE links SET role = ?, quota_bytes = ?, access = ? WHERE id = ?",
+                    "UPDATE links SET role = ?, quota_bytes = ?, access = ?, downgraded_at = NULL WHERE id = ?",
                     (role, quota_bytes, access, link_id),
                 )
             if expiry is not None:
@@ -882,7 +940,7 @@ def looks_like_item_code(code: object) -> bool:
     return len(text) == ITEM_CODE_LENGTH and all(c.isascii() and (c.isalnum() or c in "-_") for c in text)
 
 
-class Items:
+class Items(Listener):
     """網址代號：每個資料夾或檔案一個，網址是 #item=<代號>，誰複製都一樣；打開時照每個人自己的權限算。
 
     代號不是秘密（還要登入、而且有權限才打得開），明文存、不重用。不記「誰」，也不停用：每次用到時照 follow
@@ -922,6 +980,40 @@ class Items:
                  to_iso(self._clock())),
             )
             return code
+
+    # ------------------------------------------------------------ 經過阿舍雲的上傳、刪除、救回（改名、搬移由 _relocate 一起改）
+
+    def _under_rows(self, segments: tuple[str, ...]) -> list[sqlite3.Row]:
+        key = path_key(segments)
+        return self.db.connection().execute(
+            "SELECT * FROM items WHERE kind = 'file' AND (path_key = ? OR substr(path_key, 1, ?) = ?)",
+            (key, len(key) + 1, key + "/"),
+        ).fetchall()
+
+    def uploaded(self, segments: tuple[str, ...], size: int) -> None:
+        """上傳了新版本：檔案換了編號，記下新的（之後刪掉再救回才對得上）。"""
+        refresh_file_ids(self.db, self.root, segments)
+
+    def deleted(self, segments: tuple[str, ...]) -> None:
+        """經過阿舍雲刪掉：底下的檔案代號記成「刪掉了」（見 GONE_PREFIX）。資料夾本來就比對編號，不用記。"""
+        for row in self._under_rows(segments):
+            if not row["item_id"].startswith(GONE_PREFIX):
+                self.db.connection().execute(
+                    "UPDATE items SET item_id = ? WHERE code = ?", (GONE_PREFIX + row["item_id"], row["code"])
+                )
+
+    def restored(self, segments: tuple[str, ...]) -> None:
+        """從垃圾桶救回：救回來的就是當初那一份（編號對得上）的檔案代號，恢復能用。"""
+        for row in self._under_rows(segments):
+            if not row["item_id"].startswith(GONE_PREFIX):
+                continue
+            original = row["item_id"][len(GONE_PREFIX):]
+            try:
+                resolved = self.root.resolve(split_path(row["path"]))
+            except PathError:
+                continue
+            if same_item_at(resolved.path, "file", original):
+                self.db.connection().execute("UPDATE items SET item_id = ? WHERE code = ?", (original, row["code"]))
 
     def find(self, code: str) -> tuple[tuple[str, ...], str] | None:
         """代號指的項目現在在哪裡：(位置, 種類)。代號格式不對、沒有這個代號、項目不見了，都回 None。"""

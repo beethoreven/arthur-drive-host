@@ -366,3 +366,38 @@ def test_watching_follows_renames_right_away(svc, data_dir, monkeypatch):
     rows = svc.db.connection().execute("SELECT path FROM shares").fetchall()
     assert [row["path"] for row in rows] == ["Z/B"], "監看到就改，不用等有人用到"
     assert svc.items.find(code) == (("Z", "a.txt"), "file"), "編號舊了的代號也照前綴跟上"
+
+
+# ---------------------------------------------------------------- 經過阿舍雲刪掉的檔案（tells_check 2026-12-18）
+
+
+def test_old_item_link_does_not_open_a_new_file_put_in_the_same_place(svc, web, data_dir):
+    """檔案經過阿舍雲刪掉，之後同一個位置放了另一份同名檔案：舊網址回「找不到」，新檔案拿到新的代號。"""
+    store = svc.require_storage()
+    owner = login(web, OWNER)
+    old_code = svc.items.code_for(("A", "a.txt"))
+    store.delete(("A", "a.txt"), "owner")
+    (data_dir / "A" / "a.txt").write_bytes(b"another file")
+    assert web.get(f"/web/v1/items/{old_code}", headers=owner).status_code == 404
+    new_code = svc.items.code_for(("A", "a.txt"))
+    assert new_code != old_code
+    assert web.get(f"/web/v1/items/{new_code}", headers=owner).json["path"] == "A/a.txt"
+
+
+def test_item_link_works_again_when_its_own_file_is_restored(svc, web, data_dir):
+    """刪掉再從垃圾桶救回原本那一份（包括刪之前上傳過新版本）：舊網址又能用；救回的是資料夾時，裡面的檔案也一樣。"""
+    store = svc.require_storage()
+    owner = login(web, OWNER)
+    code = svc.items.code_for(("A", "a.txt"))
+    with store.begin_upload(("A", "a.txt"), 9, None, "owner", overwrite=True) as job:
+        job.write(b"version 2")
+        job.commit()
+    trash_id = store.delete(("A", "a.txt"), "owner")["trash_id"]
+    assert web.get(f"/web/v1/items/{code}", headers=owner).status_code == 404, "在垃圾桶裡：找不到"
+    store.trash_restore(trash_id, actor="owner")
+    assert web.get(f"/web/v1/items/{code}", headers=owner).json["path"] == "A/a.txt"
+
+    folder_trash = store.delete(("A",), "owner")["trash_id"]
+    assert web.get(f"/web/v1/items/{code}", headers=owner).status_code == 404
+    store.trash_restore(folder_trash, actor="owner")
+    assert web.get(f"/web/v1/items/{code}", headers=owner).json["path"] == "A/a.txt"
