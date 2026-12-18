@@ -207,9 +207,11 @@ def create_admin_app(service: Service) -> Flask:
             restored = service.restore(name)
         except FileNotFoundError as exc:
             raise NotFound(str(exc)) from None
-        service.events.record(ACTOR, "restore_backup", None, backup=name, data_root=settings.data_root, **restored)
+        counts = {key: len(value) if isinstance(value, list) else value for key, value in restored.items()}
+        service.events.record(ACTOR, "restore_backup", None, backup=name, data_root=settings.data_root, **counts)
         # sessions_cleared：所有人都要重新登入；active_shares／active_links：請擁有者到分享、連結頁確認
-        # （備份之後才收回的，在備份裡還是開著的）。
+        # （備份之後才收回的，在備份裡還是開著的）；active_people／active_apps：還能用的人員與程式的名稱，
+        # 從較舊的備份還原時，之後才停用的人、停用或換掉的金鑰會回到備份時的樣子，請擁有者看一眼。
         return {
             "state": service.state, "data_root": settings.data_root, "ports": service.ports(),
             "sessions_cleared": True, **restored,

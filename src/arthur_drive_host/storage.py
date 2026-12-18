@@ -317,6 +317,8 @@ class Upload:
         self.make_parents = make_parents
         self.overwrite = overwrite
         self.received = 0
+        # 確定內容會變動（不是 unchanged）、存進正式位置之前呼叫，丟例外就不存（見 Storage._commit）。
+        self.before_store: Callable[[], object] | None = None
         self._hasher = hashlib.sha256()
         self._file = open(tmp_path, "xb")
         self._done = False
@@ -380,6 +382,7 @@ class _Prepared:
     overwrite: bool
     release: Callable[[], None]
     _released: bool = False
+    before_store: Callable[[], object] | None = None
 
     def _release(self) -> None:
         if not self._released:
@@ -912,7 +915,12 @@ class Storage:
                 elif not self.root.resolve(upload.segments[:-1]).is_dir:
                     raise NotFound("要放的資料夾不存在了")
                 self.own_writes.claim(upload.segments)
-                if target.is_file and target.size == upload.size and self._hash_or_none(target) == digest:
+                unchanged = target.is_file and target.size == upload.size and self._hash_or_none(target) == digest
+                if not unchanged and upload.before_store is not None:
+                    # 拿著這個位置的鎖：例如上傳開始時內容相同、沒有預留資料夾的上限，
+                    # 上傳期間原檔被刪掉或換掉，這次存進去就會增加用量，要在這裡照上限再檢查一次。
+                    upload.before_store()
+                if unchanged:
                     _remove_quietly(upload.tmp_path)
                     state = "unchanged"
                 elif target.is_file:

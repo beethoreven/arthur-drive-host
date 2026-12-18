@@ -1244,7 +1244,8 @@ class Access:
             roots.append(tuple(principal.link.segments))
         if principal.email and not self.people.disabled(principal.email):
             roots.extend(tuple(share.segments) for share in self.shares.active_for(principal.email))
-        if segments in roots:
+        # NTFS 不分大小寫：換個大小寫寫同一個起點也要擋（tells_check 2026-12-18）。
+        if path_key(segments) in {path_key(root) for root in roots}:
             raise ShareRoot(message)
 
     def _space(self, principal: Principal, space: str) -> tuple[tuple[str, ...], str, str | None]:

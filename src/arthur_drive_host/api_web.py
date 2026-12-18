@@ -130,6 +130,7 @@ def create_web_app(
     anonymous_per_ip: int = rules.ANONYMOUS_PER_IP_PER_MINUTE,
     link_per_minute: int = rules.LINK_PER_MINUTE,
     login_per_minute: int = rules.LOGIN_PER_MINUTE,
+    login_per_ip: int = rules.LOGIN_PER_IP_PER_MINUTE,
     login_per_account: int = rules.LOGIN_PER_ACCOUNT_PER_MINUTE,
     account_per_minute: int = rules.ACCOUNT_PER_MINUTE,
     rejections_per_minute: int = rules.REJECTION_EVENTS_PER_MINUTE,
@@ -144,6 +145,7 @@ def create_web_app(
     link_limits: dict[int, RateLimit] = {}
     link_limits_lock = threading.Lock()
     logins = RateLimit(login_per_minute)
+    login_ips = KeyedRateLimit(login_per_ip)
     login_accounts = KeyedRateLimit(login_per_account)
     accounts = KeyedRateLimit(account_per_minute)
     forwarding_reported = threading.Event()
@@ -404,6 +406,10 @@ def create_web_app(
 
     @app.post("/web/v1/auth/login")
     def login():
+        # 先算位址自己的：被它擋下的不用掉全域的額度。
+        visitor = visitor_address()
+        if not login_ips.allow(visitor):
+            raise RateLimited("登入的次數太多，稍後再試", retry_after=login_ips.bucket(visitor).retry_after())
         if not logins.allow():
             raise RateLimited("登入的次數太多，稍後再試", retry_after=logins.retry_after())
         body = read_json(rules.LOGIN_BODY_LIMIT)
@@ -842,8 +848,11 @@ def create_web_app(
             raise BadRequest("X-Arthur-Sha256 要是 64 個十六進位字元")
         # 經由連結或有設上限的分享才受資料夾的上限限制。內容跟位置上的檔案完全一樣（帶了檢查碼）時存了也不會變動，不擋。
         limits = upload_limits(principal, space, grant)
+        # 上傳期間原檔被刪掉或換掉，存進去時就不再是「不會變動」：before_store 在提交的鎖裡照上限再檢查一次，
+        # 不然先送一個內容相同的慢上傳、中途刪掉原檔，就能整份放進去而不經過上限。
         limited = bool(limits) and not (digest and storage.is_identical(grant.segments, size, digest))
         reservation = folder_quotas.reservation(grant.segments, size, limits) if limited else contextlib.nullcontext()
+        recheck_limit = None if limited or not limits else (lambda: folder_quotas.check(grant.segments, size, limits))
         with reservation, in_batch(request_batch(grant)):
             result = receive_upload(
                 service,
@@ -854,6 +863,7 @@ def create_web_app(
                 make_parents=True,
                 overwrite=request.headers.get("X-Arthur-Overwrite") == "1",
                 before_commit=lambda: recheck_write(principal, space, grant),
+                before_store=recheck_limit,
             )
         status = 201 if result["state"] == "created" else 200
         return {

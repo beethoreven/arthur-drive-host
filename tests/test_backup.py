@@ -114,6 +114,9 @@ def test_a_wiped_database_offers_the_backup_and_restores_it(tmp_path, data_dir, 
         (data_dir / "相片").mkdir()
         first.shares.create(("相片",), "friend@gmail.com", "viewer", actor="test")
         first.sessions.create("friend@gmail.com", "test")
+        first.people.logged_in("friend@gmail.com", "Friend")
+        first.people.logged_in("gone@gmail.com", "Gone")
+        first.people.set_disabled("gone@gmail.com", True)
         first.save_backup()
     finally:
         first.stop()
@@ -137,6 +140,8 @@ def test_a_wiped_database_offers_the_backup_and_restores_it(tmp_path, data_dir, 
         reply = call("POST", "/admin/v1/restore", json={"name": newest["name"]})
         assert reply.status_code == 200 and reply.json["state"] == "running", reply.json
         assert reply.json["sessions_cleared"] is True and reply.json["active_shares"] == 1
+        assert reply.json["active_apps"] == ["diary"], "還能用的程式金鑰列出來給擁有者確認"
+        assert reply.json["active_people"] == ["friend@gmail.com"], "停用的人不列"
         assert second.sessions.list() == [], "備份裡的登入憑證可能早就收回了：還原後大家都要重新登入"
         assert [app.name for app in second.apps.list()] == ["diary"], "程式與金鑰一起回來"
         assert second.db.connection().execute("PRAGMA journal_mode").fetchone()[0] == "wal"

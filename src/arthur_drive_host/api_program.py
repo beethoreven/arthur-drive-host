@@ -217,18 +217,21 @@ def receive_upload(
     make_parents: bool = True,
     overwrite: bool = True,
     before_commit: Callable[[], object] | None = None,
+    before_store: Callable[[], object] | None = None,
 ) -> dict[str, object]:
     """收下請求內容、核對、存進正式位置（三個入口的上傳都走這裡）。
 
     begin_upload 在讀任何內容之前就檢查位置與空間；被拒絕時請求內容還沒讀，回應會帶 Connection: close。
     before_commit：內容收完、存進去之前呼叫（丟例外就不存）。慢的上傳可能傳了很久，
     這段期間分享被收回、人被停用、登出，都要在存進去之前擋下來。
+    before_store：確定內容會變動、存進去之前，在這個位置的鎖裡呼叫（丟例外就不存）。
     """
     storage = service.require_storage()
     stream = request.stream
     with service.activity.transfer(), storage.begin_upload(
         segments, size, digest, actor, make_parents=make_parents, overwrite=overwrite
     ) as job:
+        job.before_store = before_store
         remaining = size
         try:
             while remaining > 0:

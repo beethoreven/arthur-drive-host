@@ -338,11 +338,13 @@ class Service:
         """存一份資料庫的備份（見 backup.py）。日期用這台電腦的本地日期。"""
         self.backups.save(self.clock().astimezone().date())
 
-    def restore(self, name: str) -> dict[str, int]:
+    def restore(self, name: str) -> dict[str, object]:
         """資料庫被清空（還沒有雲端資料夾）時，從備份還原，接著照還原出來的設定開始服務。
 
-        所有登入憑證都會作廢（大家要重新登入）。回傳還原後還在使用中的分享與連結數，
-        讓擁有者確認：備份之後才收回的分享與連結，在這份備份裡還是開著的。"""
+        所有登入憑證都會作廢（大家要重新登入）。回傳還原後還在使用中的分享與連結數，以及還能用的
+        人員與程式（名稱），讓擁有者確認：備份之後才收回的分享與連結、才停用的人、才停用或換掉的
+        程式金鑰，在這份備份裡還是原本的樣子（從 latest.db 還原時已經是最新的，挑較舊的每日備份才會倒退）。
+        使用者 2026-12-18 決定只列出來提醒，不自動停用。"""
         failure: OSError | None = None
         with self._storage_lock:
             if self.storage is not None or self.settings.data_root:
@@ -361,7 +363,13 @@ class Service:
             raise SetupRequired(self.setup_problem) from failure
         connection = self.db.connection()
         count = lambda table: int(connection.execute(f"SELECT COUNT(*) FROM {table} WHERE disabled_at IS NULL").fetchone()[0])  # noqa: E731
-        return {"active_shares": count("shares"), "active_links": count("links")}
+        names = lambda sql: [row[0] for row in connection.execute(sql)]  # noqa: E731
+        return {
+            "active_shares": count("shares"),
+            "active_links": count("links"),
+            "active_people": names("SELECT email FROM people WHERE disabled_at IS NULL ORDER BY email COLLATE NOCASE"),
+            "active_apps": names("SELECT name FROM apps WHERE disabled_at IS NULL ORDER BY name COLLATE NOCASE"),
+        }
 
     def _notify_state(self) -> None:
         for listener in list(self.state_listeners):

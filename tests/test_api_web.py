@@ -222,6 +222,17 @@ def test_logins_have_their_own_rate_limit(configured):
     assert reply.status_code == 429 and reply.json["error"] == "rate_limited"
 
 
+def test_garbage_logins_from_one_address_do_not_lock_everyone_out(configured):
+    """一個位址一直送亂填的登入：用完的是它自己的額度，全域的額度還在，別的位址照樣登入（tells_check 2026-12-18）。"""
+    web = create_web_app(configured, login_per_minute=5, login_per_ip=3).test_client()
+    attacker = {"X-Forwarded-For": "203.0.113.9"}
+    replies = [web.post("/web/v1/auth/login", json={"credential": "garbage"}, headers=attacker) for _ in range(20)]
+    assert [r.status_code for r in replies[:3]] == [401, 401, 401]
+    assert all(r.status_code == 429 for r in replies[3:])
+    owner = web.post("/web/v1/auth/login", json={"credential": f"good:{OWNER}"}, headers={"X-Forwarded-For": "198.51.100.7"})
+    assert owner.status_code == 200, "別的位址還登入得了"
+
+
 def test_rejections_written_to_the_log_are_capped(configured):
     web = create_web_app(configured, rejections_per_minute=3).test_client()
     for _ in range(8):
@@ -472,6 +483,21 @@ def test_overlapping_share_root_cannot_be_deleted_renamed_or_moved(web, configur
     assert web.delete(f"/web/v1/spaces/{space}/entries/2026/b.jpg", headers=headers).status_code == 200, "起點底下的照常能刪"
     owner = login(web, OWNER)
     assert web.post("/web/v1/spaces/drive/rename", json={"path": "相片/2026", "name": "2027"}, headers=owner).status_code == 200
+
+
+def test_share_root_is_protected_whatever_the_letter_case(web, configured, photos):
+    """NTFS 不分大小寫：用不同的大小寫寫另一筆分享的起點，也不能刪（tells_check 2026-12-18 找到的繞過）。"""
+    (photos / "Albums").mkdir()
+    (photos / "Albums" / "a.jpg").write_bytes(b"a")
+    if not (photos / "albums").exists():
+        pytest.skip("這個檔案系統分大小寫（NTFS 與 macOS 預設的 APFS 都不分）")
+    space = share(configured, "相片", role="editor")
+    share(configured, "相片/Albums", role="viewer")
+    headers = login(web, FRIEND)
+    for spelling in ("Albums", "albums", "ALBUMS"):
+        deleted = web.delete(f"/web/v1/spaces/{space}/entries/{spelling}", headers=headers)
+        assert deleted.status_code == 403 and deleted.json["error"] == "share_root", spelling
+    assert (photos / "Albums" / "a.jpg").exists()
 
 
 def test_folder_stats_stop_after_the_time_budget(configured, photos):

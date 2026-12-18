@@ -283,6 +283,38 @@ def test_identical_reupload_near_the_quota_is_allowed_with_a_checksum(web, confi
     assert response.status_code == 200 and response.json["state"] == "unchanged"
 
 
+def test_identical_upload_that_becomes_a_new_file_is_still_held_to_the_quota(web, configured, inbox, monkeypatch):
+    """「內容相同」是開始時的判斷：慢的上傳期間原檔被刪掉（或換掉），存進去時就會增加用量，要照上限擋下。
+
+    tells_check（2026-12-18）：先送內容相同的上傳（不預留上限），收內容期間另一個請求刪掉原檔，
+    提交時變成新建、整份算進用量，重複幾次就超過上限（上限 10 MB 用到 35 MB）。
+    """
+    import hashlib
+
+    limit = rules.LINK_QUOTA_MIN_BYTES
+    _, headers = editable(configured, quota=limit)
+    data = b"z" * (limit // 2)
+    with_digest = {**headers, "X-Arthur-Sha256": hashlib.sha256(data).hexdigest()}
+    assert put(web, "a.bin", data, headers).status_code == 201
+    store = configured.require_storage()
+    other = create_web_app(configured).test_client()
+    commit = store._commit
+
+    def delete_first(upload, digest):
+        # 內容已經收完、還沒存進去：這時原檔被刪掉（進垃圾桶，仍算在上限裡）。
+        assert other.delete("/web/v1/spaces/link/entries/a.bin", headers=headers).status_code == 200
+        return commit(upload, digest)
+
+    monkeypatch.setattr(store, "_commit", delete_first)
+    response = put(web, "a.bin", data, with_digest, overwrite=True)
+    assert response.status_code == 507
+    monkeypatch.setattr(store, "_commit", commit)
+    configured.require_folder_quotas().invalidate()
+    used = web.get("/web/v1/link", headers=headers).json["quota"]["used"]
+    assert used <= limit
+    assert not os.path.exists(os.path.join(inbox, "a.bin")), "被擋下的上傳沒有存進去"
+
+
 def test_folder_usage_is_remembered_and_follows_changes(configured, inbox, data_dir):
     """用量算一次之後記下來；經過阿舍雲的上傳即時加上去，清垃圾桶後重算，直接放進去的過期後才算進來。"""
     quotas = configured.require_folder_quotas()
