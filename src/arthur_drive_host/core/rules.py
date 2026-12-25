@@ -197,24 +197,42 @@ BLOCKED_FOR_OTHERS_EXTENSIONS = frozenset(
     """
     url lnk library-ms searchconnector-ms scf website appref-ms settingcontent-ms theme themepack
     desktopthemepackfile diagcab appinstaller application
-    exe com bat cmd scr pif cpl msi msp mst msc hta js jse vbs vbe wsf wsh ps1 psm1 reg inf jar dll sys gadget xll
-    ws wsc sct chm msix msixbundle appx appxbundle cab
+    exe com bat cmd scr pif cpl msi msp mst msu msc hta js jse vbs vbe wsf wsh ps1 psm1 ps1xml reg inf jar dll sys
+    gadget xll ws wsc sct chm msix msixbundle appx appxbundle cab xbap
+    py pyw pyz pyzw pyc
+    jnlp rdp
+    docm dotm xlsm xltm xlam xla pptm potm ppsm ppam ppa sldm slk iqy ade adp mde accde
+    apk apks apkm xapk
     iso img vhd vhdx
     """.split()
 )
-"""被分享的人與拿連結的人不能上傳的檔案類型。前兩行是 Windows 檔案總管打開資料夾時就會自己去讀的
-（捷徑、網際網路捷徑、程式庫、搜尋連接器這類可以把圖示指到別人的電腦，不用點就會把這台電腦的
-登入雜湊送出去），中間兩行是打開就會執行或安裝的。最後一行是磁碟映像：雙擊就掛載成一個磁碟，
-裡面的檔案不帶「從網路來的」標記，Windows 打開裡面的程式時不會跳警告。擁有者與程式不受限制。"""
+"""被分享的人與拿連結的人不能上傳的檔案類型：
+- 前兩行是 Windows 檔案總管打開資料夾時就會自己去讀的（捷徑、網際網路捷徑、程式庫、搜尋連接器這類可以把圖示指到
+  別人的電腦，不用點就會把這台電腦的登入雜湊送出去）。
+- 接著兩行是打開就會執行或安裝的；再來是 Python（裝過 Python 的電腦雙擊就執行，也不看「從網路來的」標記）、
+  從別的地方下載程式或連到別人電腦的、帶巨集或會去外面讀資料的 Office 檔、Android 的安裝檔（手機上打開就是安裝畫面）。
+- 最後一行是磁碟映像：雙擊就掛載成一個磁碟，裡面的檔案不帶「從網路來的」標記，Windows 打開裡面的程式時不會跳警告。
+擁有者與程式不受限制。別人放的其他檔案另外有標記擋著（見 Storage.begin_upload 的 from_internet）。
+阿舍雲管理不另外寫一份：它按「開啟」時問服務（risky_to_open）。"""
 BLOCKED_FOR_OTHERS_NAMES = frozenset({"desktop.ini", "autorun.inf", "folder.htt"})
+SCRIPTED_DOCUMENT_EXTENSIONS = frozenset("html htm xhtml mht mhtml svg".split())
+"""帶得了腳本的文件：在瀏覽器裡打開，腳本碰不到電腦上的檔案，所以別人可以放；但不從阿舍雲管理直接打開
+（網頁可以做得跟登入畫面一模一樣）。"""
+
+
+def _extension(name: str) -> str:
+    """副檔名（小寫、不含點）；沒有就是空的。"""
+    _, dot, extension = name.lower().rpartition(".")
+    return extension if dot else ""
 
 
 def blocked_for_others(name: str) -> bool:
-    lowered = name.lower()
-    if lowered in BLOCKED_FOR_OTHERS_NAMES:
-        return True
-    _, dot, extension = lowered.rpartition(".")
-    return bool(dot) and extension in BLOCKED_FOR_OTHERS_EXTENSIONS
+    return name.lower() in BLOCKED_FOR_OTHERS_NAMES or _extension(name) in BLOCKED_FOR_OTHERS_EXTENSIONS
+
+
+def risky_to_open(name: str) -> bool:
+    """在放雲端資料夾的電腦上，這種檔案不要一按就打開：可能是別人放的，打開就會執行或看起來像別的東西。"""
+    return blocked_for_others(name) or _extension(name) in SCRIPTED_DOCUMENT_EXTENSIONS
 
 
 def validate_link_quota(value: object) -> int:

@@ -530,3 +530,12 @@ def test_an_explorer_copy_does_not_ask_about_shares_it_cannot_bring_back(admin, 
     restored = admin("POST", f"/admin/v1/trash/{copy}/restore", json={})
     assert restored.status_code == 200, "複本是新的編號，分享不會恢復，不用問"
     assert not service.shares.get(share.id).active
+
+
+def test_file_list_says_which_files_should_not_be_opened_directly(admin, data_dir):
+    """阿舍雲管理照這個欄位決定按「開啟」要不要直接打開，自己不另外寫一份清單。"""
+    for name in ("相片.jpg", "工具.exe", "網頁.html"):
+        (data_dir / name).write_bytes(b"x")
+    (data_dir / "資料夾.exe").mkdir()
+    entries = {entry["name"]: entry["risky"] for entry in admin("GET", "/admin/v1/files").json["entries"]}
+    assert entries == {"相片.jpg": False, "工具.exe": True, "網頁.html": True, "資料夾.exe": False}

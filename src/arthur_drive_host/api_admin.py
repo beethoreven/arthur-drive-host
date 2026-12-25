@@ -515,6 +515,8 @@ def create_admin_app(service: Service) -> Flask:
         entries = store.list_dir(target)
         for entry in entries:
             entry.update(sharing(path_key(segments + (str(entry["name"]),))))
+            # 阿舍雲管理按「開啟」時照這個決定：可能是別人放的、打開就會執行的，改成在檔案總管裡顯示。
+            entry["risky"] = entry["type"] == "file" and rules.risky_to_open(str(entry["name"]))
         return {"type": "dir", **here, "entries": entries}
 
     @app.post("/admin/v1/files/<action>")

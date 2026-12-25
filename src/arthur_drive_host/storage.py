@@ -63,6 +63,7 @@ SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 RECONCILE_GRACE = dt.timedelta(minutes=10)
 
 if os.name == "nt":
+    from arthur_drive_host.winapi import mark_from_internet as _mark_from_internet
     from arthur_drive_host.winapi import open_shared_read as _open_shared
     from arthur_drive_host.winapi import replace_posix as _replace_posix
     from arthur_drive_host.winapi import set_hidden as _set_hidden
@@ -75,6 +76,9 @@ else:  # 測試用；正式的服務只跑在 Windows 上
         os.replace(source, destination)
 
     def _set_hidden(path: str) -> None:
+        return None
+
+    def _mark_from_internet(path: str) -> None:
         return None
 
 
@@ -330,6 +334,7 @@ class Upload:
         make_parents: bool = True,
         overwrite: bool = True,
         cost: int = 0,
+        from_internet: bool = False,
     ) -> None:
         self.storage = storage
         self.segments = segments
@@ -340,6 +345,7 @@ class Upload:
         self.tmp_path = tmp_path
         self.make_parents = make_parents
         self.overwrite = overwrite
+        self.from_internet = from_internet
         self.received = 0
         # 確定內容會變動（不是 unchanged）、存進正式位置之前呼叫，丟例外就不存（見 Storage._commit）。
         self.before_store: Callable[[], object] | None = None
@@ -405,6 +411,7 @@ class _Prepared:
     make_parents: bool
     overwrite: bool
     release: Callable[[], None]
+    from_internet: bool = False
     _released: bool = False
     before_store: Callable[[], object] | None = None
 
@@ -444,6 +451,7 @@ class Storage:
         self._active_tmp: set[str] = set()
         self._locks = PathLocks()
         self.listeners: list[Listener] = []
+        self._mark_problem_logged = False
         self.own_writes = OwnWrites()
         """動手改雲端資料夾之前先登記：監看檔案總管的改動時，服務自己做的不重複記（見 explorer.py）。"""
 
@@ -745,11 +753,13 @@ class Storage:
         *,
         make_parents: bool = True,
         overwrite: bool = True,
+        from_internet: bool = False,
     ) -> Upload:
         """開始一次上傳（還沒讀任何內容）。位置、空間不對的話在這裡就拒絕。
 
         make_parents=False：上層資料夾要本來就在（給不該順便建資料夾的呼叫端用）。
         overwrite=False：位置上已經有檔案就拒絕（Exists），讓網頁先問過要不要覆蓋。
+        from_internet=True：經由網際網路、不是擁有者放的，存好的檔案帶「從網路來的」標記。
         """
         self._check_destination(segments, size, make_parents=make_parents, overwrite=overwrite)
         cost = self.cost(segments, size)
@@ -761,7 +771,7 @@ class Storage:
         try:
             return Upload(
                 self, tuple(segments), size, sha256, actor, tmp_path, make_parents=make_parents, overwrite=overwrite,
-                cost=cost,
+                cost=cost, from_internet=from_internet,
             )
         except BaseException:
             with self._space_lock:
@@ -822,12 +832,13 @@ class Storage:
         make_parents: bool,
         overwrite: bool,
         release: Callable[[], None],
+        from_internet: bool = False,
     ) -> dict[str, object]:
         """把已經收齊、核對過的檔案（續傳的上傳）存進正式位置，跟一般上傳走同一段提交。
 
         path 要在雲端資料夾的同一顆磁碟上（改名搬過去）。不管成功或失敗都會呼叫 release 一次（放掉預留）。
         """
-        prepared = _Prepared(tuple(segments), size, actor, path, make_parents, overwrite, release)
+        prepared = _Prepared(tuple(segments), size, actor, path, make_parents, overwrite, release, from_internet)
         return self._commit(prepared, digest)  # type: ignore[arg-type]
 
     def delete(self, segments: Sequence[str], actor: str) -> dict[str, object]:
@@ -970,6 +981,8 @@ class Storage:
                     # 拿著這個位置的鎖：例如上傳開始時內容相同、沒有預留資料夾的上限，
                     # 上傳期間原檔被刪掉或換掉，這次存進去就會增加用量，要在這裡照上限再檢查一次。
                     upload.before_store()
+                if not unchanged and upload.from_internet:
+                    self._mark(upload.tmp_path)  # 換到正式位置之前就標好：看得到檔案時標記一定已經在了
                 if unchanged:
                     _remove_quietly(upload.tmp_path)
                     state = "unchanged"
@@ -1007,6 +1020,15 @@ class Storage:
             "state": state,
             "trash_id": trash_id,
         }
+
+    def _mark(self, path: str) -> None:
+        """加上「從網路來的」標記。加不上去（例如雲端資料夾在 exFAT 的磁碟上）不影響存檔，記一次紀錄就好。"""
+        try:
+            _mark_from_internet(path)
+        except OSError as exc:
+            if not self._mark_problem_logged:
+                self._mark_problem_logged = True
+                log.warning("沒辦法替別人放的檔案加上「從網路來的」標記（之後不再重複記）：%s", exc)
 
     def _release(self, upload: Upload) -> None:
         with self._space_lock:

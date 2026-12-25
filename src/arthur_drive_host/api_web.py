@@ -790,7 +790,10 @@ def create_web_app(
 
     def check_type(principal: Principal, segments: tuple[str, ...]) -> None:
         if not principal.is_owner and segments and rules.blocked_for_others(segments[-1]):
-            raise BlockedType(f"不能上傳這種檔案：{segments[-1]}（捷徑、程式、指令檔這類檔案只有擁有者能放）")
+            raise BlockedType(
+                f"不能上傳這種檔案：{segments[-1]}（捷徑、程式、指令檔、含巨集的 Office 檔這類，打開就可能執行的"
+                "檔案只有擁有者能放）"
+            )
 
     @app.post("/web/v1/spaces/<space>/uploads")
     def upload_check(space: str):
@@ -859,6 +862,7 @@ def create_web_app(
                 overwrite=request.headers.get("X-Arthur-Overwrite") == "1",
                 before_commit=lambda: recheck_write(principal, space, grant),
                 before_store=recheck_limit,
+                from_internet=not principal.is_owner,
             )
         status = 201 if result["state"] == "created" else 200
         return {
@@ -961,7 +965,7 @@ def create_web_app(
                 batch = resumable_batches.get(pending.id)
             try:
                 with in_batch(batch):
-                    result = resumable.finish(pending, grant.segments)
+                    result = resumable.finish(pending, grant.segments, from_internet=not principal.is_owner)
             finally:
                 # 存進去或失敗（失敗時這個上傳就結束了，用戶端會重新開一個）都不再需要。
                 with resumable_batches_lock:

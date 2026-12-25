@@ -298,3 +298,25 @@ def test_preview_types_come_from_the_table():
     assert rules.preview_type("a.txt")[1] == "text/plain; charset=utf-8"
     for name in ("page.html", "logo.svg", "run.exe", "noext"):
         assert rules.preview_type(name) is None, "可以帶腳本或不認得的類型不預覽"
+
+
+# ---------------------------------------------------------------- 別人不能放的檔案類型
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["setup.exe", "Invoice.PDF.lnk", "share.url", "x.library-ms", "run.Bat", "desktop.ini", "tool.PY", "a.pyw", "b.pyz",
+     "remote.rdp", "app.jnlp", "報表.xlsm", "合約.docm", "簡報.pptm", "app.apk", "disk.iso"],
+)
+def test_files_that_run_when_opened_are_only_for_the_owner(name):
+    assert rules.blocked_for_others(name) and rules.risky_to_open(name)
+
+
+@pytest.mark.parametrize("name", ["saved page.html", "logo.SVG", "archive.mhtml"])
+def test_documents_with_scripts_may_be_uploaded_but_are_not_opened_directly(name):
+    assert not rules.blocked_for_others(name) and rules.risky_to_open(name)
+
+
+@pytest.mark.parametrize("name", ["photo.jpg", "報告.docx", "表格.xlsx", "report.pdf", "notes", "exe", "html", "a.exe.zip"])
+def test_ordinary_files_are_neither(name):
+    assert not rules.blocked_for_others(name) and not rules.risky_to_open(name)

@@ -6,6 +6,7 @@
 - 事件：設定改了、或有傳輸開始／結束時，叫醒清醒管理的執行緒重新判斷，不用輪詢。
 - 具名 mutex：同一個設定資料夾只能有一個服務在跑。
 - 共用讀取：開檔時允許別人同時改名或刪除，下載中的檔案不會擋住覆蓋與刪除。
+- 「從網路來的」標記：跟瀏覽器下載的檔案一樣，打開時 Windows 與 Office 會先提醒。
 """
 
 from __future__ import annotations
@@ -271,6 +272,15 @@ def set_hidden(path: str) -> None:
     if not attributes & FILE_ATTRIBUTE_HIDDEN:
         if not kernel32.SetFileAttributesW(path, attributes | FILE_ATTRIBUTE_HIDDEN):
             raise _error()
+
+
+def mark_from_internet(path: str) -> None:
+    """替檔案加上「從網路來的」標記（NTFS 的 Zone.Identifier 資料流，3 是網際網路，跟瀏覽器下載的一樣）。
+
+    有這個標記，SmartScreen 會檢查執行檔、Office 會用「受保護的檢視」打開而且不執行巨集。標記跟著檔案，改名、
+    在同一顆磁碟上搬移都還在。磁碟不支援資料流（例如 exFAT）時丟 OSError。"""
+    with open(path + ":Zone.Identifier", "w", encoding="ascii", newline="\r\n") as stream:
+        stream.write("[ZoneTransfer]\nZoneId=3\n")
 
 
 # ---------------------------------------------------------------- 檔案的類型名稱

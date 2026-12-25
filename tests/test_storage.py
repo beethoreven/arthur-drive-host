@@ -769,3 +769,41 @@ def test_deleted_folder_is_counted_in_trash_before_it_leaves(storage, data_dir, 
     result = storage.delete(("box",), "test")
     assert seen and seen[0] == [120], seen
     assert result["size"] == 120
+
+
+# ---------------------------------------------------------------- 「從網路來的」標記
+
+
+@pytest.mark.windows
+def test_files_from_the_internet_carry_the_windows_mark(storage, data_dir):
+    """跟瀏覽器下載的檔案一樣的標記；改名、搬移之後還在，擁有者放的沒有。"""
+
+    def mark(path):
+        with open(f"{path}:Zone.Identifier", encoding="ascii") as stream:
+            return stream.read().split()
+
+    with storage.begin_upload(("報告.docx",), 5, None, "web:friend@gmail.com", from_internet=True) as upload:
+        upload.write(b"hello")
+        upload.commit()
+    assert (data_dir / "報告.docx").read_bytes() == b"hello"
+    assert mark(data_dir / "報告.docx") == ["[ZoneTransfer]", "ZoneId=3"]
+    storage.mkdir(("資料夾",), "test")
+    storage.rename(("報告.docx",), "改名.docx", "test")
+    storage.move(("改名.docx",), ("資料夾",), "test")
+    assert mark(data_dir / "資料夾" / "改名.docx") == ["[ZoneTransfer]", "ZoneId=3"]
+    put(storage, "自己的.docx", b"hello")
+    with pytest.raises(FileNotFoundError):
+        mark(data_dir / "自己的.docx")
+
+
+def test_a_disk_without_marks_still_stores_the_file(storage, data_dir, monkeypatch, caplog):
+    def unsupported(_path):
+        raise OSError("這個磁碟不支援資料流")
+
+    monkeypatch.setattr("arthur_drive_host.storage._mark_from_internet", unsupported)
+    with caplog.at_level(logging.WARNING, logger="arthur_drive_host.storage"):
+        for name in ("a.txt", "b.txt"):
+            with storage.begin_upload((name,), 1, None, "test", from_internet=True) as upload:
+                upload.write(b"x")
+                assert upload.commit()["state"] == "created"
+    assert caplog.text.count("標記") == 1, "只記一次"

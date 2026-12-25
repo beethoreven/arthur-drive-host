@@ -202,7 +202,9 @@ def create_program_app(
         limited = bool(limits) and not storage.is_identical(segments, size, digest)
         recheck = None if limited or not limits else (lambda: folder_quotas.check(segments, cost, limits))
         with folder_quotas.reservation(segments, cost, limits) if limited else contextlib.nullcontext():
-            result = receive_upload(service, segments, size, digest, g.app.actor, before_store=recheck)
+            result = receive_upload(
+                service, segments, size, digest, g.app.actor, before_store=recheck, from_internet=public
+            )
         status = 201 if result["state"] == "created" else 200
         return {
             "path": relative_to(g.app, segments),
@@ -238,6 +240,7 @@ def receive_upload(
     overwrite: bool = True,
     before_commit: Callable[[], object] | None = None,
     before_store: Callable[[], object] | None = None,
+    from_internet: bool = False,
 ) -> dict[str, object]:
     """收下請求內容、核對、存進正式位置（三個入口的上傳都走這裡）。
 
@@ -245,11 +248,12 @@ def receive_upload(
     before_commit：內容收完、存進去之前呼叫（丟例外就不存）。慢的上傳可能傳了很久，
     這段期間分享被收回、人被停用、登出，都要在存進去之前擋下來。
     before_store：確定內容會變動、存進去之前，在這個位置的鎖裡呼叫（丟例外就不存）。
+    from_internet：經由網際網路、不是擁有者放的，見 Storage.begin_upload。
     """
     storage = service.require_storage()
     stream = request.stream
     with service.activity.transfer(), storage.begin_upload(
-        segments, size, digest, actor, make_parents=make_parents, overwrite=overwrite
+        segments, size, digest, actor, make_parents=make_parents, overwrite=overwrite, from_internet=from_internet
     ) as job:
         job.before_store = before_store
         remaining = size

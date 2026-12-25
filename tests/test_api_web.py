@@ -852,3 +852,52 @@ def test_refused_requests_with_an_identity_do_not_flood_the_log(configured, phot
         reply = web.delete(f"/web/v1/spaces/link/entries/{index}.jpg", headers={"X-Arthur-Link": link.code})
         assert reply.status_code == 403
     assert len(events(configured, "rejected", actor=f"link:{link.id}")) == 5
+
+
+def test_only_files_other_people_send_over_the_internet_are_marked(web, configured, photos, data_dir, monkeypatch):
+    """被分享的人、拿連結的人、從公開入口來的程式放的檔案都帶「從網路來的」標記；擁有者與私人入口的程式放的沒有。"""
+    import hashlib
+
+    from arthur_drive_host.api_program import create_program_app
+
+    marked: list[bytes] = []
+
+    def record(path):
+        with open(path, "rb") as handle:  # 還沒換到正式位置時就標好，內容已經收齊
+            marked.append(handle.read())
+
+    monkeypatch.setattr("arthur_drive_host.storage._mark_from_internet", record)
+
+    def send(headers, space, name, data):
+        assert web.put(f"/web/v1/spaces/{space}/content/{name}", data=data, headers=headers).status_code == 201
+
+    def send_resumable(headers, space, name, data):
+        opened = web.post(f"/web/v1/spaces/{space}/resumable", headers=headers,
+                          json={"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+        done = web.patch(f"/web/v1/resumable/{opened.json['id']}", data=data,
+                         headers={**headers, "Upload-Offset": "0", "Content-Type": "application/offset+octet-stream"})
+        assert done.status_code == 200 and done.json["done"] is True
+
+    space = share(configured, "相片", role="editor")
+    friend, owner = login(web, FRIEND), login(web, OWNER)
+    link = configured.links.create(("相片",), expires_at=None, actor="test", role="editor", access="signed_in",
+                                   quota_bytes=rules.LINK_QUOTA_MIN_BYTES)
+    visitor = {**login(web, FRIEND), "X-Arthur-Link": link.code}
+    _, key = configured.apps.create("diary")
+    configured.apps.set_public("diary", True, quota_bytes=rules.LINK_QUOTA_MIN_BYTES)
+
+    def send_program(public, name, data):
+        client = create_program_app(configured, public=public).test_client()
+        headers = {"Authorization": f"Bearer {key}", "X-Arthur-Sha256": hashlib.sha256(data).hexdigest()}
+        assert client.put(f"/api/v1/content/{name}", data=data, headers=headers).status_code == 201
+
+    send(friend, space, "1.txt", b"friend")
+    send_resumable(friend, space, "2.txt", b"friend resumable")
+    send(visitor, "link", "3.txt", b"visitor")
+    send_program(True, "4.txt", b"program on the internet")
+    assert marked == [b"friend", b"friend resumable", b"visitor", b"program on the internet"]
+    marked.clear()
+    send(owner, "drive", "5.txt", b"owner")
+    send_resumable(owner, "drive", "6.txt", b"owner resumable")
+    send_program(False, "7.txt", b"program at home")
+    assert marked == []

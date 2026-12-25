@@ -350,8 +350,11 @@ class ResumableUploads:
                 raise Incomplete(f"上傳中斷：已經收到 {pending.offset} bytes，可以從那裡接著送", offset=pending.offset)
             return pending.offset
 
-    def finish(self, pending: Pending, segments: tuple[str, ...]) -> dict[str, object]:
-        """全部收到之後：核對檢查碼、存進正式位置。segments 是送最後一段時照權限重新算的位置。"""
+    def finish(
+        self, pending: Pending, segments: tuple[str, ...], *, from_internet: bool = False
+    ) -> dict[str, object]:
+        """全部收到之後：核對檢查碼、存進正式位置。segments 是送最後一段時照權限重新算的位置。
+        from_internet：見 Storage.begin_upload。"""
         with self._hold(pending):
             if pending.offset != pending.size:
                 raise Incomplete(f"還沒傳完：收到 {pending.offset} / {pending.size} bytes", offset=pending.offset)
@@ -389,6 +392,7 @@ class ResumableUploads:
                 make_parents=pending.make_parents,
                 overwrite=pending.overwrite,
                 release=release,
+                from_internet=from_internet,
             )
 
     # ------------------------------------------------------------ 內部
