@@ -15,7 +15,7 @@ from werkzeug.exceptions import HTTPException, RequestedRangeNotSatisfiable
 from werkzeug.wsgi import ClosingIterator, wrap_file
 
 from arthur_drive_host.core.paths import PathError
-from arthur_drive_host.storage import BadRequest, StorageError, iso_from_ns
+from arthur_drive_host.storage import BadRequest, LengthRequired, StorageError, iso_from_ns
 from arthur_drive_host.timeutil import from_timestamp_ns
 
 if TYPE_CHECKING:
@@ -65,17 +65,20 @@ def disposition_options(name: str) -> dict[str, str]:
 
 
 def request_has_body() -> bool:
-    return (request.content_length or 0) > 0 or "chunked" in request.headers.get("Transfer-Encoding", "").lower()
+    return (request.content_length or 0) > 0 or "Transfer-Encoding" in request.headers
 
 
 def read_json(limit: int = JSON_BODY_LIMIT) -> dict:
-    """讀請求內容裡的 JSON 物件。太大、不是 JSON 物件都丟 BadRequest。"""
+    """讀請求內容裡的 JSON 物件。太大、不是 JSON 物件都丟 BadRequest。
+
+    大小在讀之前就看 Content-Length 決定；沒有事先說長度的一律不讀（讀了才知道多大就來不及了）。
+    """
+    if "Transfer-Encoding" in request.headers:
+        raise LengthRequired("請求要帶 Content-Length")
     if (request.content_length or 0) > limit:
         raise BadRequest("請求內容太大")
-    try:
-        body = request.get_json(force=True, silent=True)
-    finally:
-        g.body_consumed = True
+    body = request.get_json(force=True, silent=True)
+    g.body_consumed = True
     if not isinstance(body, dict):
         raise BadRequest("請求內容要是 JSON 物件")
     return body
@@ -94,7 +97,7 @@ def log_if_slow(response: Response) -> None:
     elapsed = time.monotonic() - started
     if elapsed < SLOW_REQUEST_SECONDS:
         return
-    if (request.content_length or 0) > JSON_BODY_LIMIT or "chunked" in request.headers.get("Transfer-Encoding", "").lower():
+    if (request.content_length or 0) > JSON_BODY_LIMIT or "Transfer-Encoding" in request.headers:
         return
     rule = request.url_rule.rule if request.url_rule is not None else "（沒有對應的 API）"
     log.warning("慢請求：%s %s 花了 %.1f 秒才回應（狀態 %d）", request.method, rule, elapsed, response.status_code)

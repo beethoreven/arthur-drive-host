@@ -110,6 +110,12 @@ class BadRequest(StorageError):
     status, code = 400, "bad_request"
 
 
+class LengthRequired(StorageError):
+    """請求的內容沒有事先說長度（Transfer-Encoding: chunked）。"""
+
+    status, code = 411, "length_required"
+
+
 class Incomplete(StorageError):
     status, code = 400, "incomplete"
 
