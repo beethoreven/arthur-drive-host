@@ -178,3 +178,33 @@ def test_refused_range_still_frees_the_archive(web, sync, folder):
     reply = web.get(ticket["url"], headers={"Range": "bytes=999999999-"})
     assert reply.status_code == 416
     assert os.listdir(sync.archives.directory) == [] and sync.storage._scratch == 0
+
+
+def test_only_a_few_archives_are_built_at_once_for_other_people(web, configured, folder, monkeypatch):
+    """打包很吃這台電腦：擁有者以外的人加起來同時只有幾個；擁有者不受影響。"""
+    configured.archives._start_thread = False
+    monkeypatch.setattr(configured.archives, "_build", lambda archive, files: None)  # 一直停在打包中
+    people = [f"friend{n}@gmail.com" for n in range(archives_module.MAX_BUILDING + 1)]
+    space = [share(configured, "旅行", email=email) for email in people][0]  # 同一個項目的分享是同一個空間
+    replies = [start(web, login(web, email), "", ["日本"], space=space) for email in people]
+    assert [reply.status_code for reply in replies] == [202] * archives_module.MAX_BUILDING + [503]
+    assert replies[-1].json["error"] == "busy" and replies[-1].headers["Retry-After"]
+    assert start(web, login(web, OWNER), "旅行", ["日本"]).status_code == 202
+
+
+def test_too_many_files_are_refused_and_the_next_try_works(web, sync, folder, monkeypatch):
+    headers = login(web, OWNER)
+    monkeypatch.setattr(archives_module, "MAX_FILES", 1)
+    reply = start(web, headers, "旅行", ["日本", "相片.jpg"])
+    assert reply.status_code == 413 and reply.json["error"] == "archive_too_large" and "太多" in reply.json["message"]
+    assert sync.storage._scratch == 0
+    monkeypatch.undo()
+    assert start(web, headers, "旅行", ["日本", "相片.jpg"]).status_code == 202, "沒開成的不會一直算在「正在打包」"
+
+
+def test_walking_the_folders_has_a_time_limit(web, sync, folder, monkeypatch):
+    headers = login(web, OWNER)
+    clock = iter(range(0, 10_000, 10))
+    monkeypatch.setattr(sync.archives, "_monotonic", lambda: float(next(clock)))
+    reply = start(web, headers, "旅行", ["日本", "相片.jpg"])
+    assert reply.status_code == 413 and "太多" in reply.json["message"]

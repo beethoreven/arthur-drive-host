@@ -8,6 +8,8 @@
 - 沒帶有效登入憑證或連結的請求，全部加起來有每分鐘的上限；被拒絕的寫進活動紀錄也有上限（有身分的每個身分各算）。
   預檢（OPTIONS）與拿著有效下載票的請求不算在內：它們不碰資料庫，算進去的話，一次上傳幾百個檔案
   （每個網址各一次預檢）、或有人一直亂送請求用光額度，已經登入的人每個動作都會卡住。
+- 擁有者以外的請求同時處理中的也有上限，很花時間的（縮圖、搜尋、下載、上傳等）每個人、每條連結另外有上限；
+  滿了立刻回 503 busy（見 rules.OTHERS_CONCURRENT 一帶）。名額占到回應整個送完為止。
 - 上傳在讀任何內容之前就驗身分、驗權限、查空間，被拒絕時關掉連線，不先把整包收下來。
 - 只接受設定好的網頁來源（CORS）；不用 cookie；不信任任何轉送來的身分標頭。
 - 檔案回應一律 nosniff 與 Content-Security-Policy: sandbox。下載強制存檔；預覽只給
@@ -44,7 +46,7 @@ from arthur_drive_host.access import (
     NoAccess,
     Principal,
 )
-from arthur_drive_host.api_common import error, etag_for, install_common, read_json, send_file
+from arthur_drive_host.api_common import error, etag_for, hold, install_common, read_json, send_file
 from arthur_drive_host.api_program import receive_upload
 from arthur_drive_host.auth_google import LoginRejected, LoginUnavailable
 from arthur_drive_host.awake import schedule_report
@@ -82,6 +84,8 @@ BATCH_ID = re.compile(r"^[0-9A-Za-z-]{8,64}$")
 BATCH_ROOT_MAX = 2000
 LOCAL_ADDRESSES = ("127.0.0.1", "::1")
 ARCHIVE_ROOT_NAME = "阿舍雲"
+QUICK_ENDPOINTS = ("ping", "me", "link_info", "logout", "archive_status")
+"""不算在「同時最多幾個」裡：很快就回，而且網頁打開時、打包等進度時都靠它們，剛好滿的時候不該整個不能用。"""
 
 
 class Unauthorized(StorageError):
@@ -155,6 +159,7 @@ def create_web_app(
     resumable = service.require_resumable()
     thumbnails = service.require_thumbnails()
     archives = service.require_archives()
+    slots = service.public_slots
 
     # ------------------------------------------------------------ 每個請求的前後
 
@@ -258,6 +263,37 @@ def create_web_app(
         if not anonymous.allow():
             return error(429, "rate_limited", "請求太多，稍後再試", retry_after=anonymous.retry_after())
         return None
+
+    @app.before_request
+    def take_turn() -> None:
+        """擁有者以外的請求占一個名額，直到回應送完。下載在知道是誰之後才算（見 download）：只憑一次性的票，
+        這裡看不出是不是擁有者。"""
+        if request.endpoint == "download" or request.endpoint in QUICK_ENDPOINTS:
+            return
+        if g.principal is None:
+            hold(slots, ("others", rules.OTHERS_CONCURRENT), ("anonymous", rules.ANONYMOUS_CONCURRENT))
+        elif not g.principal.is_owner:
+            hold(slots, ("others", rules.OTHERS_CONCURRENT))
+
+    def heavy_slots(principal: Principal, kind: str) -> list[tuple[object, int]]:
+        """很花時間的請求要占的名額：全部加起來、同一條連結或帳號、同一個人的這一種。
+        公開連結沒有登入，照訪客位址分：好幾個人一起打開同一本相簿時，各有各的份。"""
+        group = f"link:{principal.link.id}" if principal.link is not None else principal.actor
+        person = principal.actor if principal.email else (principal.actor, visitor_address())
+        return [
+            ("heavy", rules.HEAVY_CONCURRENT),
+            (("group", group), rules.HEAVY_PER_GROUP),
+            ((kind, person), rules.HEAVY_KINDS[kind]),
+        ]
+
+    def heavy(principal: Principal, kind: str) -> None:
+        if not principal.is_owner:
+            hold(slots, *heavy_slots(principal, kind))
+
+    def check_download_room(principal: Principal) -> None:
+        """換下載票時先看還有沒有名額：這時回忙碌，網頁顯示得出原因；等到真的下載才拒絕，票已經用掉了。"""
+        if not principal.is_owner and not slots.room(*heavy_slots(principal, "download")):
+            raise Busy("同時下載的太多了，請等前面的下載完再試", retry_after=rules.BUSY_RETRY_SECONDS)
 
     @app.teardown_request
     def forget_event_context(_exc: BaseException | None) -> None:
@@ -570,8 +606,9 @@ def create_web_app(
             raise
         return place
 
-    stats_slots = threading.BoundedSemaphore(2)
-    search_slots = threading.BoundedSemaphore(4)
+    # 同時只讓幾個在掃磁碟。擁有者與其他人分開算：其他人用完時，擁有者照樣能用。
+    stats_slots = {is_owner: threading.BoundedSemaphore(2) for is_owner in (True, False)}
+    search_slots = {is_owner: threading.BoundedSemaphore(4) for is_owner in (True, False)}
 
     @app.get("/web/v1/spaces/<space>/stats", defaults={"subpath": ""})
     @app.get("/web/v1/spaces/<space>/stats/<path:subpath>")
@@ -579,13 +616,15 @@ def create_web_app(
         """資料夾資訊：總大小、所有層的資料夾數與檔案數。大的資料夾要掃一陣子，所以不放在清單裡。"""
         principal = require_principal()
         grant = authorize(principal, space, split_path(subpath), READ)
+        heavy(principal, "stats")
         # 大資料夾要掃到一分鐘，同時只讓兩個在跑，免得一直按把磁碟拖慢；排不到就請對方稍後再試。
-        if not stats_slots.acquire(timeout=10):
+        turn = stats_slots[principal.is_owner]
+        if not turn.acquire(timeout=10):
             raise Busy("正在計算別的資料夾，請稍後再試")
         try:
             result = storage.stats(storage.resolve(grant.segments))
         finally:
-            stats_slots.release()
+            turn.release()
         return {"path": join_path(grant.relative), **result}
 
     @app.get("/web/v1/spaces/<space>/search", defaults={"subpath": ""})
@@ -597,13 +636,15 @@ def create_web_app(
         if len(query) > 200:
             raise BadRequest("搜尋的文字太長了")
         grant = authorize(principal, space, split_path(subpath), READ)
-        # 一次最多找 10 秒、服務只有十幾條執行緒：同時只讓幾個在找，免得一直按把其他請求卡住。
-        if not search_slots.acquire(timeout=10):
+        heavy(principal, "search")
+        # 一次最多找 10 秒：同時只讓幾個在找，免得一直按把磁碟拖慢。
+        turn = search_slots[principal.is_owner]
+        if not turn.acquire(timeout=10):
             raise Busy("正在找別的東西，請稍後再試")
         try:
             found = storage.search(storage.resolve(grant.segments), query)
         finally:
-            search_slots.release()
+            turn.release()
         for item in found["results"]:
             item["path"] = join_path([*grant.relative, str(item["path"])])
             item["preview"] = _preview_kind(str(item["name"])) if item["type"] == "file" else None
@@ -623,6 +664,7 @@ def create_web_app(
             raise Conflict("這是資料夾，不是檔案")
         if target.size > rules.PREVIEW_LIMITS[kind[0]]:
             raise TooLarge("檔案太大，不能在網頁上預覽，請下載")
+        heavy(principal, "preview")
         handle = storage.open_read(target)
         service.events.record_repeat(principal.actor, "preview", target.display, size=target.size)
         return send_file(service, handle, name, mimetype=kind[1], attachment=False)
@@ -644,7 +686,10 @@ def create_web_app(
         if etag in [tag.strip().strip('"').removeprefix("W/").strip('"') for tag in request.headers.get("If-None-Match", "").split(",")]:
             return Response(status=304, headers=headers)
         try:
-            data = thumbnails.get(grant.segments, target.path, st.st_size, st.st_mtime_ns)
+            data = thumbnails.cached(grant.segments, st.st_size, st.st_mtime_ns)
+            if data is None:  # 做過的直接給，不占名額
+                heavy(principal, "thumbnail")
+                data = thumbnails.get(grant.segments, target.path, st.st_size, st.st_mtime_ns)
         except NoThumbnail:
             raise ThumbnailUnavailable("這個檔案沒有縮圖") from None
         response = Response(data, mimetype="image/webp", headers=headers)
@@ -672,6 +717,7 @@ def create_web_app(
         grant = authorize(principal, space, split_path(base), READ)
         if not storage.resolve(grant.segments).is_dir:
             raise Conflict("base 要是資料夾")
+        heavy(principal, "archive")
         archive = archives.start(
             owner=upload_owner(principal),
             actor=principal.actor,
@@ -679,6 +725,7 @@ def create_web_app(
             names=body.get("names"),
             zip_name=zip_name(principal, space, grant),
             place=(space, grant.relative),
+            by_owner=principal.is_owner,
         )
         return {"id": archive.id}, 202
 
@@ -691,6 +738,7 @@ def create_web_app(
     def archive_ticket(archive_id: str):
         principal = require_principal()
         archive = archives.require_ready(archive_id, upload_owner(principal))
+        check_download_room(principal)
         space, relative = archive.place
         try:
             code = tickets.issue(
@@ -716,6 +764,7 @@ def create_web_app(
         grant = authorize(principal, space, split_path(path), READ)
         if not storage.resolve(grant.segments).is_file:
             raise Conflict("只能下載檔案")
+        check_download_room(principal)
         try:
             code = tickets.issue(
                 principal_kind=principal.kind,
@@ -761,6 +810,8 @@ def create_web_app(
                 raise NoAccess("你的帳號已被停用")
             principal = access.user_principal(email)
         grant = authorize(principal, ticket_info.space, ticket_info.relative, READ)
+        if not principal.is_owner:
+            hold(slots, ("others", rules.OTHERS_CONCURRENT), *heavy_slots(principal, "download"))
         if ticket_info.archive is not None:
             # 打包下載：打包之後權限可能被收回，上面照樣驗過那個資料夾；只有發起的人拿得到。
             archive, handle = archives.open(ticket_info.archive)
@@ -843,6 +894,7 @@ def create_web_app(
         digest = request.headers.get("X-Arthur-Sha256", "").strip().lower() or None
         if digest is not None and not SHA256_PATTERN.match(digest):
             raise BadRequest("X-Arthur-Sha256 要是 64 個十六進位字元")
+        heavy(principal, "upload")
         # 經由連結或有設上限的分享才受資料夾的上限限制。內容跟位置上的檔案完全一樣（帶了檢查碼）時存了也不會變動，不擋。
         limits = upload_limits(principal, space, grant)
         # 上傳期間原檔被刪掉或換掉，存進去時就不再是「不會變動」：before_store 在提交的鎖裡照上限再檢查一次，
@@ -953,6 +1005,7 @@ def create_web_app(
             offset = int(request.headers.get("Upload-Offset", ""))
         except ValueError:
             raise BadRequest("要帶 Upload-Offset（從哪個位置接著送）") from None
+        heavy(principal, "upload")
         new_offset = resumable.append(pending, offset, request.content_length, request.stream)
         g.body_consumed = True
         result = None

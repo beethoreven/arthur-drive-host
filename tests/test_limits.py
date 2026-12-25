@@ -123,3 +123,20 @@ def test_only_the_newest_events_are_kept(events):
     assert events.purge_excess(10) == 0
     assert events.purge_excess(4) == 6
     assert [event["path"] for event in events.query()] == ["9", "8", "7", "6"]
+
+
+def test_slots_are_taken_together_and_returned_once():
+    from arthur_drive_host.limits import Slots
+
+    slots = Slots()
+    first = slots.take(("all", 3), ("search", 1))
+    assert first is not None and slots.active() == {"all": 1, "search": 1}
+    assert slots.take(("all", 3), ("search", 1)) is None, "其中一個滿了就全部不拿"
+    assert slots.active() == {"all": 1, "search": 1}
+    second = slots.take(("all", 3), ("download", 1))
+    assert not slots.room(("search", 1)) and slots.room(("all", 3)) and not slots.room(("all", 2))
+    first()
+    first()  # 重複放也只放一次
+    assert slots.active() == {"all": 1, "download": 1}
+    second()
+    assert slots.active() == {}, "沒在用的名稱不留著"

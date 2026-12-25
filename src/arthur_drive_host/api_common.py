@@ -14,8 +14,10 @@ from flask import Flask, Response, g, jsonify, request
 from werkzeug.exceptions import HTTPException, RequestedRangeNotSatisfiable
 from werkzeug.wsgi import ClosingIterator, wrap_file
 
+from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import PathError
-from arthur_drive_host.storage import BadRequest, LengthRequired, StorageError, iso_from_ns
+from arthur_drive_host.limits import Slots
+from arthur_drive_host.storage import BadRequest, Busy, LengthRequired, StorageError, iso_from_ns
 from arthur_drive_host.timeutil import from_timestamp_ns
 
 if TYPE_CHECKING:
@@ -38,6 +40,74 @@ HTTP_ERROR_CODES = {
     413: ("too_large", "請求內容太大"),
     416: ("range_not_satisfiable", "要求的範圍超出檔案大小"),
 }
+
+
+HELD = "arthur_drive.held"
+"""WSGI environ 裡放這個請求占著的名額（放掉它們的函式）的地方。"""
+
+
+class _Sending:
+    """回應的內容。內容拿完了、伺服器呼叫 close()、或整個被丟掉時收尾，只收尾一次。
+
+    不能只靠 close()：沒有內容的回應（304、HEAD），cheroot 先補送標頭才呼叫 close()，補送時剛好斷線的話 close()
+    就不會被呼叫，占著的名額永遠不會放掉。"""
+
+    def __init__(self, body, held: list[Callable[[], None]]) -> None:
+        self._body = body
+        self._iterator = iter(body)
+        self._held = held
+
+    def __iter__(self) -> _Sending:
+        return self
+
+    def __next__(self) -> bytes:
+        try:
+            return next(self._iterator)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        body, self._body = self._body, None
+        try:
+            if hasattr(body, "close"):
+                body.close()
+        finally:
+            _let_go(self._held)
+
+    __del__ = close
+
+
+def _let_go(held: list[Callable[[], None]]) -> None:
+    while held:
+        held.pop()()
+
+
+class HoldUntilSent:
+    """WSGI 的外層：請求占著的名額（見 hold）等回應整個送完、斷線或出錯才放掉。
+
+    處理完就放的話不夠：下載與很大的清單是在程式回傳之後才一段一段送出去的，對方收得慢，執行緒就一直占著。"""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    def __call__(self, environ, start_response):
+        held: list[Callable[[], None]] = []
+        environ[HELD] = held
+        try:
+            body = self.app(environ, start_response)
+        except BaseException:
+            _let_go(held)
+            raise
+        return _Sending(body, held)
+
+
+def hold(slots: Slots, *wanted: tuple[object, int]) -> None:
+    """這個請求占住這些名額，直到回應送完。有一個滿了就回 503 busy。"""
+    release = slots.take(*wanted)
+    if release is None:
+        raise Busy("阿舍雲現在很忙，請過幾秒再試", retry_after=rules.BUSY_RETRY_SECONDS)
+    request.environ[HELD].append(release)
 
 
 def error(
@@ -109,6 +179,7 @@ def install_common(app: Flask) -> None:
     app.url_map.merge_slashes = False
     app.json.ensure_ascii = False
     app.json.sort_keys = False
+    app.wsgi_app = HoldUntilSent(app.wsgi_app)
 
     @app.before_request
     def start_clock() -> None:

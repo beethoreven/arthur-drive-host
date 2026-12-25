@@ -22,12 +22,14 @@ from arthur_drive_host.archives import Archives
 from arthur_drive_host.authz import Apps
 from arthur_drive_host.awake import Activity, AwakeManager, PowerBackend, ThreadPower, WindowsPower
 from arthur_drive_host.backup import Backups
+from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import DataRoot
 from arthur_drive_host.db import Database, Events
 from arthur_drive_host.explorer import ExplorerWatcher
 from arthur_drive_host.folder_backup import FolderBackup
 from arthur_drive_host.folder_quota import FolderQuotas
 from arthur_drive_host.home import Home
+from arthur_drive_host.limits import Slots
 from arthur_drive_host.recycle import DeletedItems, RecycleKeeper
 from arthur_drive_host.resumable import ResumableUploads
 from arthur_drive_host.server import HttpServer, PortUnavailable
@@ -185,6 +187,8 @@ class Service:
             google_verifier = GoogleVerifier()
         self.google_verifier = google_verifier
         self.admin_token = admin_token or secrets.token_hex(32)
+        self.public_slots = Slots()
+        """公開入口同時處理中的請求（網頁與程式共用：它們用的是同一批執行緒）。"""
         self.stop_requested = threading.Event()
         """有人要服務停下來（管理入口的 shutdown、Ctrl+C、Ctrl+Break）。serve 指令等的就是它。"""
         self.started_at: dt.datetime | None = None
@@ -474,6 +478,7 @@ class Service:
                     PRIVATE_HOST,
                     self.settings.public_port if public_port is None else public_port,
                     name="public",
+                    threads=rules.PUBLIC_THREADS,
                 )
                 self.public_port = self.public_server.start()
             except BaseException:

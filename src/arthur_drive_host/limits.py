@@ -102,6 +102,46 @@ class KeyedRateLimit:
             self._buckets.clear()
 
 
+class Slots:
+    """同時處理中的數量上限（見 rules.OTHERS_CONCURRENT 一帶）。滿了立刻拒絕，不排隊：排隊的也占著執行緒。"""
+
+    def __init__(self) -> None:
+        self._active: dict[object, int] = {}
+        # 可重入：放掉名額的函式可能在回收記憶體時才被呼叫（見 api_common._Sending），那時同一條執行緒可能正拿著鎖。
+        self._lock = threading.RLock()
+
+    def take(self, *wanted: tuple[object, int]) -> Callable[[], None] | None:
+        """一次拿好幾個名額，每個是（名稱, 這個名稱同時最多幾個）。有一個滿了就全部不拿，回 None；拿到時回傳
+        放掉的函式（重複呼叫只放一次）。"""
+        with self._lock:
+            if not self.room(*wanted):
+                return None
+            for name, _limit in wanted:
+                self._active[name] = self._active.get(name, 0) + 1
+        held = [name for name, _limit in wanted]
+
+        def release() -> None:
+            with self._lock:
+                while held:
+                    name = held.pop()
+                    left = self._active[name] - 1
+                    if left:
+                        self._active[name] = left
+                    else:
+                        del self._active[name]
+
+        return release
+
+    def room(self, *wanted: tuple[object, int]) -> bool:
+        """現在拿不拿得到（只看，不拿）。"""
+        with self._lock:
+            return all(self._active.get(name, 0) < limit for name, limit in wanted)
+
+    def active(self) -> dict[object, int]:
+        with self._lock:
+            return dict(self._active)
+
+
 class RejectionLog:
     """被拒絕的請求寫進活動紀錄，每分鐘最多 per_minute 筆；超過的只計數，寫進下一筆的 suppressed。"""
 

@@ -24,7 +24,7 @@ from flask import Flask, g, request
 from werkzeug.exceptions import ClientDisconnected
 
 from arthur_drive_host import PROTOCOL_VERSION, __version__
-from arthur_drive_host.api_common import error, install_common, read_json, send_file
+from arthur_drive_host.api_common import error, hold, install_common, read_json, send_file
 from arthur_drive_host.authz import relative_to, scope
 from arthur_drive_host.awake import schedule_report
 from arthur_drive_host.core import rules
@@ -105,7 +105,19 @@ def create_program_app(
             )
         g.app = principal
         service.apps.touch(principal, request.headers.get("User-Agent"))
+        if public and request.endpoint != "hello":
+            hold(service.public_slots, ("others", rules.OTHERS_CONCURRENT))
         return None
+
+    def heavy(kind: str) -> None:
+        """很花時間的請求：公開入口上占一個名額到回應送完（跟網頁共用，見 rules.HEAVY_KINDS）。"""
+        if public:
+            hold(
+                service.public_slots,
+                ("heavy", rules.HEAVY_CONCURRENT),
+                (("group", g.app.actor), rules.HEAVY_PER_GROUP),
+                ((kind, g.app.actor), rules.HEAVY_KINDS[kind]),
+            )
 
     def public_gate():
         if request.headers.get("Origin") is not None:
@@ -157,6 +169,7 @@ def create_program_app(
         entry = storage.describe(target)
         entry["path"] = join_path(relative)
         if request.args.get("sha256") == "1" and target.is_file:
+            heavy("hash")
             entry["sha256"] = storage.file_hash(target)
         return entry
 
@@ -195,6 +208,7 @@ def create_program_app(
         digest = request.headers.get("X-Arthur-Sha256", "").strip().lower()
         if not SHA256_PATTERN.match(digest):
             raise BadRequest("上傳要帶 X-Arthur-Sha256（內容的 SHA-256，64 個十六進位字元）")
+        heavy("upload")
         segments, size = scope(g.app, relative), request.content_length
         # 跟網頁的上傳一樣：讀內容之前先預留；內容跟位置上的一樣時不會多用空間、不擋，但提交時再看一次
         # （收內容的期間，位置上的檔案可能被刪掉或換掉，這次存進去就會多用空間）。
@@ -218,6 +232,7 @@ def create_program_app(
     def download(subpath: str):
         relative = split_path(subpath)
         target = storage.resolve(scope(g.app, relative))
+        heavy("download")
         handle = storage.open_read(target)
         response = send_file(service, handle, relative[-1])
         # 只記真的送出內容的下載。HEAD、304（內容沒變）、416 沒有送內容，不記；

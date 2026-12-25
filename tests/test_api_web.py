@@ -226,9 +226,10 @@ def test_garbage_logins_from_one_address_do_not_lock_everyone_out(configured):
     """一個位址一直送亂填的登入：用完的是它自己的額度，全域的額度還在，別的位址照樣登入（tells_check 2026-12-18）。"""
     web = create_web_app(configured, login_per_minute=5, login_per_ip=3).test_client()
     attacker = {"X-Forwarded-For": "203.0.113.9"}
-    replies = [web.post("/web/v1/auth/login", json={"credential": "garbage"}, headers=attacker) for _ in range(20)]
-    assert [r.status_code for r in replies[:3]] == [401, 401, 401]
-    assert all(r.status_code == 429 for r in replies[3:])
+    codes = [
+        web.post("/web/v1/auth/login", json={"credential": "garbage"}, headers=attacker).status_code for _ in range(20)
+    ]
+    assert codes == [401] * 3 + [429] * 17
     owner = web.post("/web/v1/auth/login", json={"credential": f"good:{OWNER}"}, headers={"X-Forwarded-For": "198.51.100.7"})
     assert owner.status_code == 200, "別的位址還登入得了"
 

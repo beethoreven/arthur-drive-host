@@ -5,7 +5,7 @@
 - 快取的檔名是「位置＋大小＋修改時間」的雜湊：原圖換過，名稱就不同，舊的縮圖不會被拿出來用。
 - 只用 rules.IMAGE_DECODERS 列的解碼器：內容是別種格式、只有副檔名像圖片的檔案一律不做。
 - 解壓縮炸彈：先只讀檔頭看尺寸，像素超過 MAX_PIXELS 就不做（Pillow 本身超過兩倍也會拒絕）。
-- 同時最多 WORKERS 張在做（解碼大圖很吃 CPU 與記憶體），其他的排隊。
+- 同時最多 WORKERS 張在做（解碼大圖很吃 CPU 與記憶體），其他的排隊，最多等 WAIT_SECONDS（之後回 busy，下次再要）。
 - 硬碟剩下的空間低於「硬碟至少要留的空間」時，只做出來回傳、不寫快取。
 - 維護時清掉 MAX_IDLE 沒被用過的，總量超過 MAX_TOTAL 時從最久沒用的開始清。
 """
@@ -27,6 +27,7 @@ from collections.abc import Callable
 
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import path_key
+from arthur_drive_host.storage import Busy
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +37,7 @@ QUALITY = 80
 MAX_PIXELS = 100_000_000
 """原圖的像素上限（一億，約 10000×10000）。"""
 WORKERS = 2
-WAIT_SECONDS = 60
+WAIT_SECONDS = 20
 MAX_IDLE = dt.timedelta(days=30)
 MAX_TOTAL = 500 * rules.MB
 
@@ -94,24 +95,31 @@ class Thumbnails:
         key = hashlib.sha256(f"{path_key(segments)}\0{size}\0{mtime_ns}".encode()).hexdigest()
         return os.path.join(self.directory, key[:2], key + ".webp")
 
-    def get(self, segments: tuple[str, ...], path: str, size: int, mtime_ns: int) -> bytes:
-        """這張圖的縮圖（WebP 的內容）。做不出來丟 NoThumbnail。"""
+    def cached(self, segments: tuple[str, ...], size: int, mtime_ns: int) -> bytes | None:
+        """已經做好的縮圖；還沒做過回 None。不是能做縮圖的檔案丟 NoThumbnail。"""
         if not segments or not self.eligible(segments[-1], size):
             raise NoThumbnail(segments[-1] if segments else "")
-        cached = self._cache_path(segments, size, mtime_ns)
+        path = self._cache_path(segments, size, mtime_ns)
         with contextlib.suppress(OSError):
-            with open(cached, "rb") as handle:
+            with open(path, "rb") as handle:
                 data = handle.read()
             now = self._now()
-            os.utime(cached, (now, now))  # 記下最後被用的時間（清快取時從最久沒用的開始）
+            os.utime(path, (now, now))  # 記下最後被用的時間（清快取時從最久沒用的開始）
+            return data
+        return None
+
+    def get(self, segments: tuple[str, ...], path: str, size: int, mtime_ns: int) -> bytes:
+        """這張圖的縮圖（WebP 的內容）。做不出來丟 NoThumbnail。"""
+        data = self.cached(segments, size, mtime_ns)
+        if data is not None:
             return data
         future = self._pool.submit(_render, path)
         try:
             data = future.result(timeout=WAIT_SECONDS)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            raise NoThumbnail("做縮圖太久了") from None
-        self._store(cached, data)
+            raise Busy("正在做別的縮圖，請稍後再試", retry_after=rules.BUSY_RETRY_SECONDS) from None
+        self._store(self._cache_path(segments, size, mtime_ns), data)
         return data
 
     def _store(self, cached: str, data: bytes) -> None:
