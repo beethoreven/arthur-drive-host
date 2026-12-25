@@ -597,12 +597,12 @@ def test_share_quota_limits_editors_and_can_be_removed(web, configured, photos):
     assert web.get(f"/web/v1/spaces/{space}/entries", headers=headers).json.get("quota") is None, "預設不設上限"
     configured.shares.set_quota(group, limit, actor="test")
     listing = web.get(f"/web/v1/spaces/{space}/entries", headers=headers).json
-    assert listing["quota"] == {"limit": limit, "used": 10}, "網頁顯示上限與用量（相片裡原本有 10 bytes）"
+    assert listing["quota"] == {"limit": limit, "used": rules.item_cost()}, "網頁顯示上限與用量（原本有一張很小的圖）"
 
     check = web.post(f"/web/v1/spaces/{space}/uploads", json={"path": "big.bin", "size": limit}, headers=headers)
     assert check.status_code == 507 and check.json["error"] == "folder_full"
     assert web.put(f"/web/v1/spaces/{space}/content/big.bin", data=b"b" * (limit - 9), headers=headers).status_code == 507
-    data = b"r" * (limit - 10)
+    data = b"r" * (limit - rules.item_cost())
     first = web.post(
         f"/web/v1/spaces/{space}/resumable",
         json={"path": "r1.bin", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}, headers=headers,

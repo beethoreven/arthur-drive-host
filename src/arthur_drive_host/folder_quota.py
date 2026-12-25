@@ -1,6 +1,8 @@
 """資料夾上限（可以編輯的連結、有設上限的分享）：用量、正在傳的預留、上傳前的檢查。
 
-用量＝資料夾現在的總大小＋原本在那個資料夾裡、現在在垃圾桶的項目（擋「一直上傳再刪除」）。
+用量＝資料夾裡現在的東西＋原本在那個資料夾裡、現在在垃圾桶的項目（擋「一直上傳再刪除」）。
+每個檔案與資料夾至少算 rules.ITEM_MIN_BYTES，跟整個雲端硬碟的用量同一個算法，所以上限也限制住個數。
+這裡收到的數字（要放多少、預留多少）都是 Storage.cost 算好的，不是檔案的大小。
 算一次要整個走過資料夾，所以照資料夾記下來（`rules.FOLDER_USAGE_TTL` 內直接用），
 經過阿舍雲的上傳即時加上去；移動、救回、清垃圾桶之後整份重算。直接用檔案總管放進去的，
 最晚 `FOLDER_USAGE_TTL` 之後算進來。
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import os
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -23,7 +26,7 @@ from arthur_drive_host.access import Links, Shares, _under
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import DataRoot, path_key, split_path
 from arthur_drive_host.db import Database
-from arthur_drive_host.storage import FolderFull, Listener, tree_size
+from arthur_drive_host.storage import FolderFull, Listener, trash_cost, tree_contents_cost
 
 
 @dataclasses.dataclass(frozen=True)
@@ -97,10 +100,11 @@ class FolderQuotas(Listener):
 
     def _measure(self, segments: tuple[str, ...]) -> int:
         target = self.root.resolve(segments)
-        used = tree_size(target.path) if target.is_dir else 0
-        for row in self.db.connection().execute("SELECT original_path, size FROM trash"):
+        internal = frozenset({os.path.normcase(self.root.internal)})  # 只有 segments 是整個雲端硬碟時才碰得到
+        used = tree_contents_cost(target.path, skip=internal)
+        for row in self.db.connection().execute("SELECT original_path, size, cost FROM trash"):
             if _under(split_path(row["original_path"]), segments):
-                used += int(row["size"])
+                used += trash_cost(row)
         return used
 
     def invalidate(self) -> None:
@@ -155,43 +159,43 @@ class FolderQuotas(Listener):
                 best = {"limit": limit.quota_bytes, "used": used}
         return best
 
-    def check(self, segments: Sequence[str], size: int, limits: Sequence[FolderLimit]) -> None:
-        """要在 segments 放 size 位元組：每一個上限都還放得下，否則 FolderFull。"""
-        self._check(tuple(segments), size, limits, reserve=False)
+    def check(self, segments: Sequence[str], cost: int, limits: Sequence[FolderLimit]) -> None:
+        """要在 segments 放東西、用量會多 cost：每一個上限都還放得下，否則 FolderFull。"""
+        self._check(tuple(segments), cost, limits, reserve=False)
 
     @contextlib.contextmanager
-    def reservation(self, segments: Sequence[str], size: int, limits: Sequence[FolderLimit]) -> Iterator[None]:
-        """檢查並預留，離開時放掉。上傳存好時（`uploaded`）用量已經加上去，之後才放掉預留，不會有空檔。"""
-        keys = self.reserve(segments, size, limits)
+    def reservation(self, segments: Sequence[str], cost: int, limits: Sequence[FolderLimit]) -> Iterator[None]:
+        """檢查並預留，離開時放掉。上傳存好時（`grew`）用量已經加上去，之後才放掉預留，不會有空檔。"""
+        keys = self.reserve(segments, cost, limits)
         try:
             yield
         finally:
-            self.release(keys, size)
+            self.release(keys, cost)
 
     def reserve(
-        self, segments: Sequence[str], size: int, limits: Sequence[FolderLimit], *, check: bool = True
+        self, segments: Sequence[str], cost: int, limits: Sequence[FolderLimit], *, check: bool = True
     ) -> list[str]:
         """檢查並預留（續傳的上傳要從開始一直留到傳完或取消，所以不能用 reservation）。
         回傳預留在哪些資料夾，放掉時交給 release。check=False：服務重新啟動時讀回還沒傳完的上傳，照樣留著。"""
         if check:
-            return self._check(tuple(segments), size, limits, reserve=True)
+            return self._check(tuple(segments), cost, limits, reserve=True)
         keys = list(dict.fromkeys(path_key(limit.segments) for limit in limits))
         with self._lock:
             for key in keys:
-                self._reserved[key] = self._reserved.get(key, 0) + size
+                self._reserved[key] = self._reserved.get(key, 0) + cost
         return keys
 
-    def release(self, keys: Sequence[str], size: int) -> None:
+    def release(self, keys: Sequence[str], cost: int) -> None:
         with self._lock:
             for key in keys:
-                left = self._reserved.get(key, 0) - size
+                left = self._reserved.get(key, 0) - cost
                 if left > 0:
                     self._reserved[key] = left
                 else:
                     self._reserved.pop(key, None)
 
     def _check(
-        self, segments: tuple[str, ...], size: int, limits: Sequence[FolderLimit], *, reserve: bool
+        self, segments: tuple[str, ...], cost: int, limits: Sequence[FolderLimit], *, reserve: bool
     ) -> list[str]:
         measured = {path_key(limit.segments): self.usage(limit.segments) for limit in limits}
         with self._lock:
@@ -199,23 +203,24 @@ class FolderQuotas(Listener):
                 key = path_key(limit.segments)
                 hit = self._cache.get(key)
                 used = (hit[1] if hit is not None else measured[key]) + self._reserved.get(key, 0)
-                if used + size > limit.quota_bytes:
+                if used + cost > limit.quota_bytes:
                     raise _full(limit.quota_bytes, used)
             if reserve:
                 for key in measured:
-                    self._reserved[key] = self._reserved.get(key, 0) + size
+                    self._reserved[key] = self._reserved.get(key, 0) + cost
         return list(measured)
 
     # ------------------------------------------------------------ 存放的通知
 
-    def uploaded(self, segments: tuple[str, ...], size: int) -> None:
+    def grew(self, segments: tuple[str, ...], cost: int) -> None:
+        # 一起建好幾層資料夾時只通知一次、位置是最裡面那一層：記著的資料夾本來就在，新的全部在它裡面或都不在。
         with self._lock:
             for key, (base, value, at) in list(self._cache.items()):
                 if _under(segments, base):
-                    self._cache[key] = (base, value + size, at)
+                    self._cache[key] = (base, value + cost, at)
             for key in self._measuring:
                 if self._covers(key, segments):
-                    self._measuring[key] += size
+                    self._measuring[key] += cost
 
     def _covers(self, key: str, segments: tuple[str, ...]) -> bool:
         return any(path_key(segments[:n]) == key for n in range(len(segments) + 1))

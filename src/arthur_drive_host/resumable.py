@@ -84,6 +84,8 @@ class Pending:
     """經由分享（或分享給的權限比連結高時經由連結）開的：這個人每一組涵蓋這個位置、設了上限的分享都預留。"""
     folder_keys: tuple[str, ...] = ()
     """預留在哪些資料夾（只在記憶體，不存檔；啟動時重新算）。"""
+    cost: int = 0
+    """預留了多少（只在記憶體，不存檔；見 Storage.cost）。放掉時要一樣多。"""
     released: bool = False
     """預留已經放掉了（只在記憶體，不存檔）。取消、提交、清掉可能同時發生，預留只能放一次。"""
 
@@ -135,8 +137,8 @@ class ResumableUploads:
             try:
                 with open(os.path.join(self.directory, name), encoding="utf-8") as handle:
                     data = json.load(handle)
-                data.pop("folder_keys", None)
-                data.pop("released", None)
+                for name_in_memory in ("folder_keys", "cost", "released"):
+                    data.pop(name_in_memory, None)
                 pending = Pending(**{**data, "segments": tuple(data["segments"])})
                 pending.offset = os.path.getsize(self._part(stem))
             except (OSError, ValueError, TypeError, KeyError):
@@ -147,13 +149,14 @@ class ResumableUploads:
                 self._remove_files(stem)
                 continue
             try:
-                self.storage.reserve(pending.size, check=False)
+                pending.cost = self.storage.cost(pending.segments, pending.size)
+                self.storage.reserve(pending.cost, check=False)
             except StorageError:
                 self._remove_files(stem)
                 continue
             limits = self._limits(pending.segments, pending.folder_limited, pending.share_group, pending.share_email)
             if limits:
-                pending.folder_keys = tuple(self.folder_quotas.reserve(pending.segments, pending.size, limits, check=False))
+                pending.folder_keys = tuple(self.folder_quotas.reserve(pending.segments, pending.cost, limits, check=False))
             self._pending[stem] = pending
             loaded += 1
         # 只有 .part 沒有 .json 的（寫到一半當機）：沒有用了。
@@ -244,16 +247,17 @@ class ResumableUploads:
         share_email: str | None = None,
     ) -> Pending:
         self.storage.check_destination(segments, size, make_parents=make_parents, overwrite=overwrite)
+        cost = self.storage.cost(segments, size)
         folder_keys: tuple[str, ...] = ()
         limits = self._limits(segments, folder_limited, share_group, share_email)
         if limits:
             # 資料夾上限在開的時候就預留（不是傳完才查）：不然同時開很多個再一起傳完，每個都會看到「還放得下」。
-            folder_keys = tuple(self.folder_quotas.reserve(segments, size, limits))
+            folder_keys = tuple(self.folder_quotas.reserve(segments, cost, limits))
         try:
-            self.storage.reserve(size)
+            self.storage.reserve(cost)
         except BaseException:
             if folder_keys:
-                self.folder_quotas.release(folder_keys, size)
+                self.folder_quotas.release(folder_keys, cost)
             raise
         now = to_iso(self._clock()) or ""
         pending = Pending(
@@ -273,6 +277,7 @@ class ResumableUploads:
             share_group=share_group,
             share_email=share_email,
             folder_keys=folder_keys,
+            cost=cost,
         )
         try:
             open(self._part(pending.id), "xb").close()
@@ -425,16 +430,15 @@ class ResumableUploads:
             if pending.released:
                 return
             pending.released = True
-        self.storage.release(pending.size)
+        self.storage.release(pending.cost)
         if pending.folder_keys and self.folder_quotas is not None:
-            self.folder_quotas.release(pending.folder_keys, pending.size)
+            self.folder_quotas.release(pending.folder_keys, pending.cost)
             pending.folder_keys = ()
 
     def _save(self, pending: Pending) -> None:
         data = dataclasses.asdict(pending)
-        data.pop("offset")
-        data.pop("folder_keys")
-        data.pop("released")
+        for name in ("offset", "folder_keys", "cost", "released"):
+            data.pop(name)
         data["segments"] = list(pending.segments)
         tmp = self._meta(pending.id) + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as handle:

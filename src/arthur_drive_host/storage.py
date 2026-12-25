@@ -9,8 +9,9 @@
 - 覆蓋與刪除先進垃圾桶（.arthur-drive\\trash\\<編號>\\<原本的名稱>），預設不自動清
   （可以在阿舍雲管理裡設保留天數）。直接用檔案總管刪的走 Windows 的資源回收筒；
   服務從那裡複製一份進垃圾桶（keep_copy，見 recycle.py），救回一律從垃圾桶。
-- 空間上限在讀取上傳內容之前就檢查。用量包含垃圾桶；直接用檔案總管放
-  進來的檔案不擋（也擋不住），超過上限只會讓之後經過阿舍雲的上傳被拒絕。
+- 空間上限在讀取上傳內容之前就檢查。用量包含垃圾桶，每個檔案與資料夾至少算
+  rules.ITEM_MIN_BYTES（所以個數也受上限限制）；直接用檔案總管放進來的檔案不擋
+  （也擋不住），超過上限只會讓之後經過阿舍雲的上傳被拒絕。
 
 經過阿舍雲的改名、移動、刪除、救回會通知 listeners（分享與連結跟著
 移動、停用或恢復）；直接用檔案總管做的，分享下次被用到時才發現對不上而停用。
@@ -187,6 +188,10 @@ class Listener:
         """經過阿舍雲的上傳存好了（內容跟原本一樣、沒有變動的不算）。"""
         return None
 
+    def grew(self, segments: tuple[str, ...], cost: int) -> None:
+        """經過阿舍雲放了東西在這個位置（檔案，或一起建的好幾層資料夾），用量多了 cost（見 rules.item_cost）。"""
+        return None
+
     def created(self, segments: tuple[str, ...]) -> None:
         """經過阿舍雲建了一個新資料夾（本來就有的不算）。"""
         return None
@@ -211,22 +216,21 @@ def hash_file(path: str) -> str:
     return digest.hexdigest()
 
 
-def tree_size(path: str, *, skip: frozenset[str] = frozenset()) -> int:
-    """資料夾（或單一檔案）的總大小。不跟隨連結；skip 是要略過的資料夾（normcase 後的完整路徑）。"""
-    return tree_stats(path, skip=skip)[0]
+def tree_stats(path: str, *, skip: frozenset[str] = frozenset()) -> tuple[int, int, int]:
+    """資料夾（或單一檔案）的（總大小、檔案數、算進用量多少）。不跟隨連結；skip 是要略過的資料夾
+    （normcase 後的完整路徑）。
 
-
-def tree_stats(path: str, *, skip: frozenset[str] = frozenset()) -> tuple[int, int]:
-    """資料夾（或單一檔案）的（總大小、檔案數）。規則同 tree_size。"""
+    算進用量的是每個項目各自的 rules.item_cost 加起來，包括 path 本身與裡面的每一個資料夾。"""
     try:
         st = os.lstat(path)
     except OSError:
-        return 0, 0
+        return 0, 0, 0
     if is_link(st):
-        return 0, 0
+        return 0, 0, 0
     if not stat.S_ISDIR(st.st_mode):
-        return st.st_size, 1
+        return st.st_size, 1, rules.item_cost(st.st_size)
     total = files = 0
+    cost = rules.item_cost()
     stack = [path]
     while stack:
         current = stack.pop()
@@ -241,13 +245,25 @@ def tree_stats(path: str, *, skip: frozenset[str] = frozenset()) -> tuple[int, i
                         continue
                     if stat.S_ISDIR(entry_stat.st_mode):
                         if os.path.normcase(entry.path) not in skip:
+                            cost += rules.item_cost()
                             stack.append(entry.path)
                     else:
                         total += entry_stat.st_size
                         files += 1
+                        cost += rules.item_cost(entry_stat.st_size)
         except OSError as exc:
             log.warning("計算用量時讀不到 %s：%s", current, exc)
-    return total, files
+    return total, files, cost
+
+
+def tree_contents_cost(path: str, *, skip: frozenset[str] = frozenset()) -> int:
+    """資料夾裡的東西算進用量多少（不含這個資料夾本身）；不是資料夾就是 0。"""
+    return max(0, tree_stats(path, skip=skip)[2] - rules.item_cost()) if os.path.isdir(path) else 0
+
+
+def trash_cost(row) -> int:
+    """垃圾桶的一筆紀錄算進用量多少。舊版寫的沒有記，照大小算（維護時重新掃描會校正）。"""
+    return int(row["cost"]) if row["cost"] is not None else rules.item_cost(int(row["size"]))
 
 
 def _remove_quietly(path: str) -> None:
@@ -313,10 +329,12 @@ class Upload:
         *,
         make_parents: bool = True,
         overwrite: bool = True,
+        cost: int = 0,
     ) -> None:
         self.storage = storage
         self.segments = segments
         self.size = size
+        self.cost = cost  # 開始時預留了多少（見 Storage.cost），結束時照樣放掉
         self.sha256 = sha256
         self.actor = actor
         self.tmp_path = tmp_path
@@ -684,9 +702,24 @@ class Storage:
         target = self._check_destination(segments, size, make_parents=make_parents, overwrite=True)
         if target.is_file and sha256 and target.size == size and self._hash_or_none(target) == sha256:
             return "identical"
+        cost = self.cost(segments, size)
         with self._space_lock:
-            self._check_space_locked(size)
+            self._check_space_locked(cost)
         return "upload"
+
+    def cost(self, segments: Sequence[str], size: int | None) -> int:
+        """在這個位置放一個 size 大小的檔案（None 是建資料夾），用量會多多少：它本身，加上還不存在、要順便建的
+        上層資料夾。已經在的資料夾不用建，是 0。位置要先檢查過（resolve）。"""
+        segments = tuple(segments)
+        current, existing = self.root.path, 0
+        for segment in segments:
+            current = os.path.join(current, segment)
+            if not os.path.lexists(current):
+                break
+            existing += 1
+        if size is None:
+            return (len(segments) - existing) * rules.item_cost()
+        return max(0, len(segments) - 1 - existing) * rules.item_cost() + rules.item_cost(size)
 
     def _check_destination(
         self, segments: Sequence[str], size: int, *, make_parents: bool, overwrite: bool
@@ -719,18 +752,20 @@ class Storage:
         overwrite=False：位置上已經有檔案就拒絕（Exists），讓網頁先問過要不要覆蓋。
         """
         self._check_destination(segments, size, make_parents=make_parents, overwrite=overwrite)
+        cost = self.cost(segments, size)
         tmp_path = os.path.join(self.root.tmp_dir, secrets.token_hex(8) + ".part")
         with self._space_lock:
-            self._check_space_locked(size)
-            self._reserved += size
+            self._check_space_locked(cost)
+            self._reserved += cost
             self._active_tmp.add(tmp_path)
         try:
             return Upload(
-                self, tuple(segments), size, sha256, actor, tmp_path, make_parents=make_parents, overwrite=overwrite
+                self, tuple(segments), size, sha256, actor, tmp_path, make_parents=make_parents, overwrite=overwrite,
+                cost=cost,
             )
         except BaseException:
             with self._space_lock:
-                self._reserved -= size
+                self._reserved -= cost
                 self._active_tmp.discard(tmp_path)
             raise
 
@@ -740,16 +775,17 @@ class Storage:
         """上傳前檢查位置（不收內容、不預留空間）：續傳的上傳開始時用。"""
         return self._check_destination(segments, size, make_parents=make_parents, overwrite=overwrite)
 
-    def reserve(self, size: int, *, check: bool = True) -> None:
-        """預留空間（續傳的上傳從開始到傳完一直佔著）。check=False：服務重新啟動時讀回來的，照樣預留不再檢查。"""
+    def reserve(self, cost: int, *, check: bool = True) -> None:
+        """預留空間（續傳的上傳從開始到傳完一直佔著），cost 是 self.cost 算出來的。check=False：服務重新啟動時
+        讀回來的，照樣預留不再檢查。"""
         with self._space_lock:
             if check:
-                self._check_space_locked(size)
-            self._reserved += size
+                self._check_space_locked(cost)
+            self._reserved += cost
 
-    def release(self, size: int) -> None:
+    def release(self, cost: int) -> None:
         with self._space_lock:
-            self._reserved -= size
+            self._reserved -= cost
 
     def reserve_scratch(self, size: int) -> None:
         """服務自己的暫存要用 size 位元組的硬碟（不算進空間上限）。硬碟會低於「至少要留的空間」就丟 DiskFull。"""
@@ -805,10 +841,10 @@ class Storage:
             kind = "dir" if target.is_dir else "file"
             # 資料夾的大小在寫紀錄之前先算好：搬進垃圾桶的那一刻，資料夾的上限看到的是「垃圾桶裡多了這麼多」，
             # 不會有一段時間資料夾裡的東西不見了、垃圾桶卻記 0（那段時間可以多放一份進來）。
-            size = tree_size(target.path) if kind == "dir" else target.size
+            size, _files, cost = tree_stats(target.path)
             trash_id, slot = self._new_trash_slot()
             destination = os.path.join(slot, segments[-1])
-            self._insert_trash_row(trash_id, segments, kind, size, actor, "delete")
+            self._insert_trash_row(trash_id, segments, kind, size, cost, actor, "delete")
             try:
                 os.mkdir(slot)
                 self.own_writes.claim(segments, subtree=True)
@@ -820,17 +856,21 @@ class Storage:
                     raise NotFound(f"找不到：{target.display}") from None
                 raise Busy("有檔案正在被其他程式使用，稍後再試") from exc
             if kind == "dir":
-                moved = tree_size(destination)
-                if moved != size:  # 算完到搬走之間，資料夾裡又有變動
-                    size = moved
-                    self.db.connection().execute("UPDATE trash SET size = ? WHERE id = ?", (size, trash_id))
+                moved_size, _files, moved_cost = tree_stats(destination)
+                if (moved_size, moved_cost) != (size, cost):  # 算完到搬走之間，資料夾裡又有變動
+                    size, cost = moved_size, moved_cost
+                    self.db.connection().execute(
+                        "UPDATE trash SET size = ?, cost = ? WHERE id = ?", (size, cost, trash_id)
+                    )
             self._forget_hashes(segments)
         self.events.record(actor, "delete", target.display, kind=kind, size=size, trash_id=trash_id)
         self._notify("deleted", segments)
         return {"path": target.display, "kind": kind, "size": size, "trash_id": trash_id}
 
-    def mkdir(self, segments: Sequence[str], actor: str) -> dict[str, object]:
-        """建一個資料夾（上層不存在就一起建）。已經有同名的資料夾不算錯。"""
+    def mkdir(self, segments: Sequence[str], actor: str, *, check_space: bool = False) -> dict[str, object]:
+        """建一個資料夾（上層不存在就一起建）。已經有同名的資料夾不算錯。
+
+        check_space：跟上傳一樣先看空間上限與硬碟剩下的空間。擁有者不檢查：空間滿了還要能建資料夾來整理。"""
         segments = tuple(segments)
         if not segments:
             raise BadRequest("要指定資料夾的位置")
@@ -840,6 +880,10 @@ class Storage:
                 return {"path": target.display, "created": False}
             if target.exists:
                 raise Conflict("這個位置已經有同名的檔案")
+            if check_space:
+                cost = self.cost(segments, None)
+                with self._space_lock:
+                    self._check_space_locked(cost)
             self._ensure_dirs(segments)
         self.events.record(actor, "mkdir", target.display)
         self._notify("created", segments)
@@ -948,8 +992,8 @@ class Storage:
                 st = os.stat(target.path)
                 self._remember_hash(upload.segments, st, digest)
                 if state != "unchanged":
-                    self._add_usage(upload.size)
                     # 還拿著這個位置的鎖、上傳的預留還沒放掉：資料夾的上限看到的用量沒有空檔。
+                    self._grow(upload.segments, rules.item_cost(upload.size))
                     self._notify("uploaded", upload.segments, upload.size)
         finally:
             upload._release()
@@ -966,14 +1010,16 @@ class Storage:
 
     def _release(self, upload: Upload) -> None:
         with self._space_lock:
-            self._reserved -= upload.size
+            self._reserved -= upload.cost
             self._active_tmp.discard(upload.tmp_path)
 
     def _replace_into_trash(self, target: Resolved, tmp_path: str, actor: str) -> str:
         """用新檔覆蓋舊檔，舊檔進垃圾桶。正式位置在任何時刻都有一個完整的檔案。"""
         trash_id, slot = self._new_trash_slot()
         destination = os.path.join(slot, target.segments[-1])
-        self._insert_trash_row(trash_id, target.segments, "file", target.size, actor, "overwrite")
+        self._insert_trash_row(
+            trash_id, target.segments, "file", target.size, rules.item_cost(target.size), actor, "overwrite"
+        )
         try:
             os.mkdir(slot)
         except OSError as exc:
@@ -1019,23 +1065,29 @@ class Storage:
         self._ensure_dirs(tuple(segments)[:-1])
 
     def _ensure_dirs(self, segments: Sequence[str]) -> None:
-        """一段一段建好 segments 的每一層資料夾。路上遇到檔案或連結就拒絕。"""
+        """一段一段建好 segments 的每一層資料夾，新建的算進用量。路上遇到檔案或連結就拒絕。"""
         current = self.root.path
-        for depth, segment in enumerate(segments, start=1):
-            current = os.path.join(current, segment)
-            self.own_writes.claim(tuple(segments)[:depth])
-            try:
-                os.mkdir(current)
-            except FileExistsError:
-                st = os.lstat(current)
-                if is_link(st):
-                    raise Forbidden("阿舍雲不跟隨連結（符號連結、junction）") from None
-                if not stat.S_ISDIR(st.st_mode):
+        created = 0
+        try:
+            for depth, segment in enumerate(segments, start=1):
+                current = os.path.join(current, segment)
+                self.own_writes.claim(tuple(segments)[:depth])
+                try:
+                    os.mkdir(current)
+                    created += 1
+                except FileExistsError:
+                    st = os.lstat(current)
+                    if is_link(st):
+                        raise Forbidden("阿舍雲不跟隨連結（符號連結、junction）") from None
+                    if not stat.S_ISDIR(st.st_mode):
+                        raise Conflict("路徑中有一段是檔案，不是資料夾") from None
+                except (NotADirectoryError, FileNotFoundError):
                     raise Conflict("路徑中有一段是檔案，不是資料夾") from None
-            except (NotADirectoryError, FileNotFoundError):
-                raise Conflict("路徑中有一段是檔案，不是資料夾") from None
-            except PermissionError:
-                raise Forbidden("沒有權限在這個位置建立資料夾") from None
+                except PermissionError:
+                    raise Forbidden("沒有權限在這個位置建立資料夾") from None
+        finally:
+            if created:  # 建到一半失敗時，已經建好的那幾層也算
+                self._grow(tuple(segments), created * rules.item_cost())
 
     def _check_space_locked(self, incoming: int) -> None:
         verdict = rules.check_space(
@@ -1110,12 +1162,14 @@ class Storage:
                 return trash_id, slot
 
     def _insert_trash_row(
-        self, trash_id: str, segments: Sequence[str], kind: str, size: int, actor: str, reason: str
+        self, trash_id: str, segments: Sequence[str], kind: str, size: int, cost: int, actor: str, reason: str,
+        *, deleted_at: dt.datetime | None = None,
     ) -> None:
+        """size 是內容的大小（給人看）；cost 是算進用量多少（見 rules.item_cost），清掉時照它扣。"""
         self.db.connection().execute(
-            "INSERT INTO trash(id, original_path, kind, size, deleted_at, deleted_by, reason) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?)",
-            (trash_id, join_path(segments), kind, size, to_iso(self._clock()), actor, reason),
+            "INSERT INTO trash(id, original_path, kind, size, cost, deleted_at, deleted_by, reason) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (trash_id, join_path(segments), kind, size, cost, to_iso(deleted_at or self._clock()), actor, reason),
         )
 
     def _delete_trash_row(self, trash_id: str) -> bool:
@@ -1188,7 +1242,8 @@ class Storage:
             return None
         try:
             kind = "dir" if os.path.isdir(source) else "file"
-            size = tree_size(extended(source)) if kind == "dir" else os.path.getsize(source)
+            os.stat(source)  # 讀不到的在這裡就放棄（tree_stats 會當成空的）
+            size, _files, cost = tree_stats(extended(source))
         except OSError as exc:
             log.info("讀不到要留複本的 %s：%s", join_path(segments), exc)
             return None
@@ -1215,10 +1270,7 @@ class Storage:
         finally:
             with self._space_lock:
                 self._active_tmp.discard(staging)
-        self.db.connection().execute(
-            "INSERT INTO trash(id, original_path, kind, size, deleted_at, deleted_by, reason) VALUES(?, ?, ?, ?, ?, ?, ?)",
-            (trash_id, join_path(segments), kind, size, to_iso(deleted_at), actor, reason),
-        )
+        self._insert_trash_row(trash_id, segments, kind, size, cost, actor, reason, deleted_at=deleted_at)
         self._notify("deleted", segments)
         return trash_id
 
@@ -1288,7 +1340,7 @@ class Storage:
                 return False
             if not self._delete_trash_row(trash_id):
                 return False
-            self._add_usage(-int(row["size"]))
+            self._add_usage(-trash_cost(row))
             return True
 
     def reconcile_trash(self, *, grace: dt.timedelta = RECONCILE_GRACE) -> None:
@@ -1349,17 +1401,21 @@ class Storage:
         掃描已經算到的那幾筆會多算一次（寧可多算），下一次掃描校正。
         掃了幾個檔案、花了多久寫進服務紀錄：資料夾很大時，實際要掃多久看紀錄就知道。
         """
-        # 正在上傳的（暫存區與還沒傳完的續傳）不算：它們的大小已經預留了，傳完才加進用量。
-        skip = frozenset(
-            os.path.normcase(extended(path))
-            for path in (self.root.tmp_dir, os.path.join(self.root.internal, "uploads"))
-        )
+        # 阿舍雲自己的資料夾裡只算垃圾桶的內容（每一項外面包的那層資料夾不算，跟刪除時記的一樣）。
+        # 正在上傳的（暫存區與還沒傳完的續傳）不算：它們已經預留了，傳完才加進用量。
+        internal = frozenset({os.path.normcase(extended(self.root.internal))})
         with self._scan_lock:  # 維護工作與「重新計算」同時按下時，一次只掃一份
             started = time.monotonic()
             with self._space_lock:
                 self._scan_delta = 0
             try:
-                total, files = tree_stats(extended(self.root.path), skip=skip)
+                _size, files, cost = tree_stats(extended(self.root.path), skip=internal)
+                total = max(0, cost - rules.item_cost())  # 雲端資料夾本身不算
+                with contextlib.suppress(FileNotFoundError), os.scandir(extended(self.root.trash_dir)) as slots:
+                    for slot in slots:
+                        _size, slot_files, slot_cost = tree_stats(slot.path)
+                        files += slot_files
+                        total += max(0, slot_cost - rules.item_cost())
             except BaseException:
                 with self._space_lock:
                     self._scan_delta = None
@@ -1373,6 +1429,11 @@ class Storage:
             "用量掃描完成：%d 個檔案，%s，花了 %.1f 秒", files, rules.format_bytes(total), time.monotonic() - started
         )
         return total
+
+    def _grow(self, segments: tuple[str, ...], cost: int) -> None:
+        """經過阿舍雲放了東西在 segments：用量加上去，也告訴記著資料夾用量的人（folder_quota）。"""
+        self._add_usage(cost)
+        self._notify("grew", segments, cost)
 
     def _add_usage(self, delta: int) -> None:
         with self._space_lock:

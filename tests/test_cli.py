@@ -169,7 +169,7 @@ def test_trash_and_usage(run, running, data_dir):
     assert run("trash", "restore", trash_id)[0] == 0
     assert (data_dir / "keep.txt").exists()
     code, out, _ = run("usage", "--rescan")
-    assert code == 0 and "10 bytes" in out
+    assert code == 0 and "4,096 bytes" in out, "很小的檔案至少算一個叢集"
     code, _, err = run("trash", "empty")
     assert code == 1 and "--yes" in err
 

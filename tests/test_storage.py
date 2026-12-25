@@ -30,6 +30,8 @@ from arthur_drive_host.storage import (
 )
 
 GB = rules.GB
+ITEM = rules.item_cost()
+"""一個很小的檔案或一個資料夾在用量裡算多少。"""
 
 
 def sha(data: bytes) -> str:
@@ -61,7 +63,7 @@ def test_upload_creates_file_and_parent_dirs(storage, data_dir, settings):
     result = put(storage, "a/b/c.txt", b"hello")
     assert result["state"] == "created" and result["sha256"] == sha(b"hello")
     assert (data_dir / "a" / "b" / "c.txt").read_bytes() == b"hello"
-    assert settings.usage_bytes == 5
+    assert settings.usage_bytes == 3 * ITEM, "檔案與順便建的兩層資料夾，每個至少算一個叢集"
     assert_no_leftovers(storage)
 
 
@@ -69,19 +71,20 @@ def test_same_content_is_unchanged(storage, settings):
     put(storage, "x.txt", b"same")
     assert storage.precheck(("x.txt",), 4, sha(b"same")) == "identical", "內容相同，不用再傳"
     assert put(storage, "x.txt", b"same")["state"] == "unchanged"
-    assert settings.usage_bytes == 4
+    assert settings.usage_bytes == ITEM
     assert storage.trash_list() == [], "內容沒變就不進垃圾桶"
 
 
 def test_overwrite_moves_old_version_to_trash(storage, root, data_dir, settings):
-    put(storage, "doc.txt", b"v1")
-    result = put(storage, "doc.txt", b"version2")
+    old, new = b"1" * 5000, b"2" * 8000
+    put(storage, "doc.txt", old)
+    result = put(storage, "doc.txt", new)
     assert result["state"] == "replaced" and result["trash_id"]
-    assert (data_dir / "doc.txt").read_bytes() == b"version2"
+    assert (data_dir / "doc.txt").read_bytes() == new
     (item,) = storage.trash_list()
-    assert item["reason"] == "overwrite" and item["original_path"] == "doc.txt" and item["size"] == 2
-    assert trash_content(root, item) == b"v1"
-    assert settings.usage_bytes == 2 + 8, "舊版在垃圾桶裡，也算在用量裡"
+    assert item["reason"] == "overwrite" and item["original_path"] == "doc.txt" and item["size"] == 5000
+    assert trash_content(root, item) == old
+    assert settings.usage_bytes == 5000 + 8000, "舊版在垃圾桶裡，也算在用量裡"
 
 
 def test_overwrite_falls_back_when_hard_link_fails(storage, root, data_dir, monkeypatch):
@@ -189,7 +192,7 @@ def test_file_appearing_during_rename_goes_to_trash(storage, root, data_dir, mon
 
 
 def test_concurrent_uploads_to_same_path(storage, data_dir, settings):
-    first, second = b"a" * 1000, b"b" * 2000
+    first, second = b"a" * 5000, b"b" * 8000
     errors: list[BaseException] = []
 
     def upload(data):
@@ -264,24 +267,26 @@ def test_delete_while_reader_is_open(storage, data_dir):
 
 def test_quota_rejects_before_reading_content(storage, settings):
     settings.quota_gb = 100
-    settings.add_usage(100 * GB - 10)
+    settings.add_usage(100 * GB - 10_000)
     with pytest.raises(QuotaExceeded) as caught:
-        storage.precheck(("big.bin",), 11, None)
+        storage.precheck(("big.bin",), 10_001, None)
     assert "空間已滿" in caught.value.message
     with pytest.raises(QuotaExceeded):
-        storage.begin_upload(("big.bin",), 11, None, "test")
-    storage.begin_upload(("fits.bin",), 10, None, "test").abort()
+        storage.begin_upload(("big.bin",), 10_001, None, "test")
+    storage.begin_upload(("fits.bin",), 10_000, None, "test").abort()
+    with pytest.raises(QuotaExceeded):
+        storage.begin_upload(("新的", "fits.bin"), 10_000, None, "test")  # 順便要建的資料夾也要放得下
     assert_no_leftovers(storage)
 
 
 def test_quota_counts_uploads_in_progress(storage, settings):
     settings.quota_gb = 100
-    settings.add_usage(100 * GB - 10)
-    first = storage.begin_upload(("one.bin",), 6, None, "test")
+    settings.add_usage(100 * GB - 10_000)
+    first = storage.begin_upload(("one.bin",), 6000, None, "test")
     with pytest.raises(QuotaExceeded):
-        storage.begin_upload(("two.bin",), 6, None, "test")
+        storage.begin_upload(("two.bin",), 6000, None, "test")
     first.abort()
-    storage.begin_upload(("two.bin",), 6, None, "test").abort()
+    storage.begin_upload(("two.bin",), 6000, None, "test").abort()
     assert_no_leftovers(storage)
 
 
@@ -312,21 +317,21 @@ def test_over_quota_is_flagged_and_nothing_is_removed(storage, settings, data_di
 
 
 def test_files_placed_directly_are_visible_and_counted_after_scan(storage, root, data_dir, settings):
-    (data_dir / "direct.bin").write_bytes(b"x" * 1000)
+    (data_dir / "direct.bin").write_bytes(b"x" * 10_000)
     (data_dir / "photos").mkdir()
     (data_dir / "photos" / "p.jpg").write_bytes(b"y" * 500)
     names = [entry["name"] for entry in storage.list_dir(storage.resolve(()))]
     assert names == ["photos", "direct.bin"], "不用任何步驟就列得出來，資料夾排前面"
     with storage.open_read(storage.resolve(("direct.bin",))) as handle:
-        assert handle.read() == b"x" * 1000
+        assert handle.read() == b"x" * 10_000
     assert settings.usage_bytes == 0, "還沒重新計算前，計數器不知道直接放進來的檔案"
 
     with open(os.path.join(root.tmp_dir, "leftover.part"), "wb") as handle:
         handle.write(b"z" * 300)  # 暫存區不算
     put(storage, "via-drive.txt", b"abc")
     storage.delete(("via-drive.txt",), "test")  # 垃圾桶要算
-    assert storage.scan_usage() == 1000 + 500 + 3
-    assert settings.usage_bytes == 1503
+    assert storage.scan_usage() == 10_000 + 3 * ITEM, "photos、p.jpg 與垃圾桶裡的那一個各算一個叢集"
+    assert settings.usage_bytes == 10_000 + 3 * ITEM
     assert storage.usage_report()["scanned_at"] is not None
 
 
@@ -337,7 +342,7 @@ def test_scan_logs_file_count_and_duration(storage, data_dir, caplog):
     (data_dir / "d" / "b.bin").write_bytes(b"y" * 5)
     with caplog.at_level(logging.INFO, logger="arthur_drive_host.storage"):
         storage.scan_usage()
-    assert re.search(r"用量掃描完成：2 個檔案，15 bytes，花了 \d+\.\d 秒", caplog.text), caplog.text
+    assert re.search(r"用量掃描完成：2 個檔案，12\.0 KB，花了 \d+\.\d 秒", caplog.text), caplog.text
 
 
 def test_uploads_during_a_scan_are_not_overwritten_by_its_result(storage, data_dir, settings, monkeypatch):
@@ -354,10 +359,10 @@ def test_uploads_during_a_scan_are_not_overwritten_by_its_result(storage, data_d
 
     monkeypatch.setattr(storage_module, "tree_stats", slow_scan)
     storage.scan_usage()
-    assert settings.usage_bytes == 10 + 5
+    assert settings.usage_bytes == 2 * ITEM
     monkeypatch.setattr(storage_module, "tree_stats", real)
     put(storage, "after.txt", b"123")
-    assert settings.usage_bytes == 18, "掃描結束之後的增減照常加上去"
+    assert settings.usage_bytes == 3 * ITEM, "掃描結束之後的增減照常加上去"
 
 
 # ---------------------------------------------------------------- 刪除與垃圾桶
@@ -370,7 +375,7 @@ def test_delete_file_and_restore(storage, data_dir, settings):
     assert not (data_dir / "x" / "y.txt").exists()
     (item,) = storage.trash_list()
     assert item["reason"] == "delete" and item["deleted_by"] == "test"
-    assert settings.usage_bytes == 7, "刪除只是搬進垃圾桶，用量不變"
+    assert settings.usage_bytes == 2 * ITEM, "刪除只是搬進垃圾桶，用量不變（資料夾 x 還在）"
 
     restored = storage.trash_restore(item["id"], actor="test")
     assert restored["path"] == "x/y.txt"
@@ -414,7 +419,7 @@ def test_trash_is_kept_forever_by_default(storage, settings, clock):
     storage.delete(("f.bin",), "test")
     clock.advance(days=3650)
     assert storage.trash_purge_expired() == 0
-    assert len(storage.trash_list()) == 1 and settings.usage_bytes == 10
+    assert len(storage.trash_list()) == 1 and settings.usage_bytes == ITEM
 
 
 def test_trash_purges_after_retention(storage, root, settings, clock):
@@ -447,7 +452,7 @@ def test_trash_item_removed_by_both_sides_is_subtracted_once(storage, settings):
     stale = storage.db.connection().execute("SELECT id FROM trash").fetchone()["id"]  # 另一邊也列到這一筆
     assert storage.trash_empty(actor="test") == 1
     assert storage._remove_trash_item(stale) is False, "另一邊晚一步：這一筆已經被清掉了"
-    assert settings.usage_bytes == 5, "只扣一次"
+    assert settings.usage_bytes == ITEM, "只扣一次"
 
 
 def test_restore_and_purge_of_the_same_item_do_not_both_happen(storage, data_dir, monkeypatch):
@@ -531,7 +536,7 @@ def test_run_maintenance(storage, root, clock, settings):
     clock.advance(days=31)
     summary = storage.run_maintenance()
     assert summary["tmp_removed"] == 1 and summary["trash_purged"] == 1
-    assert summary["usage_bytes"] == 20 and settings.usage_bytes == 20
+    assert summary["usage_bytes"] == ITEM and settings.usage_bytes == ITEM
 
 
 def test_hash_cache_notices_changes_made_directly(storage, data_dir):

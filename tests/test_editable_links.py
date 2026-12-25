@@ -20,6 +20,10 @@ from test_api_admin import make_caller
 
 ORIGIN = "https://someone.github.io"
 MB = 1024**2
+ITEM = rules.item_cost()
+"""一個很小的檔案或一個資料夾在上限裡算多少。"""
+EXISTING = 2 * ITEM
+"""收件匣裡原本就有的（見 inbox：一個很小的檔案與一個空資料夾）。"""
 
 
 @pytest.fixture
@@ -80,7 +84,7 @@ def test_editable_link_uploads_overwrites_and_deletes(web, configured, inbox):
     link, headers = editable(configured)
     info = web.get("/web/v1/link", headers=headers).json
     assert info["role"] == "editor"
-    assert info["quota"] == {"limit": 10 * MB, "used": 10}
+    assert info["quota"] == {"limit": 10 * MB, "used": EXISTING}
 
     assert put(web, "new.txt", b"hello", headers).status_code == 201
     assert (inbox / "new.txt").read_bytes() == b"hello"
@@ -114,12 +118,12 @@ def test_editable_link_organizes_but_cannot_leave_its_folder(web, configured, in
 def test_folder_quota_counts_the_folder_and_its_trash(web, configured, inbox):
     _, headers = editable(configured, quota=rules.LINK_QUOTA_MIN_BYTES)
     limit = rules.LINK_QUOTA_MIN_BYTES
-    big = b"a" * (limit - 10 - 100)
+    big = b"a" * (limit - EXISTING - ITEM)
     assert put(web, "big.bin", big, headers).status_code == 201
 
-    check = web.post("/web/v1/spaces/link/uploads", json={"path": "more.bin", "size": 200}, headers=headers)
+    check = web.post("/web/v1/spaces/link/uploads", json={"path": "more.bin", "size": 5000}, headers=headers)
     assert check.status_code == 507 and check.json["error"] == "folder_full", "上傳前就先擋，不用等內容送完"
-    assert put(web, "more.bin", b"b" * 200, headers).status_code == 507
+    assert put(web, "more.bin", b"b" * 5000, headers).status_code == 507
     assert put(web, "fits.bin", b"c" * 100, headers).status_code == 201, "剛好到上限還可以"
 
     assert web.delete("/web/v1/spaces/link/entries/big.bin", headers=headers).status_code == 200
@@ -170,7 +174,7 @@ def test_admin_creates_and_changes_editable_links(admin, service, inbox):
     created = admin("POST", "/admin/v1/links", json={"path": "收件匣", "role": "editor", "quota_bytes": 20 * MB, **signed_in})
     assert created.status_code == 201, created.json
     link = created.json["link"]
-    assert link["role"] == "editor" and link["quota_bytes"] == 20 * MB and link["used_bytes"] == 10
+    assert link["role"] == "editor" and link["quota_bytes"] == 20 * MB and link["used_bytes"] == EXISTING
     assert link["access"] == "signed_in"
     assert admin("POST", "/admin/v1/links", json={"path": "收件匣", "role": "editor", **signed_in}).status_code == 400
     assert admin("POST", "/admin/v1/links", json={"path": "收件匣", "role": "owner", "quota_bytes": 20 * MB, **signed_in}).status_code == 400
@@ -245,8 +249,8 @@ def test_a_second_link_to_the_same_folder_shares_its_usage(web, configured, inbo
     limit = rules.LINK_QUOTA_MIN_BYTES
     _, first = editable(configured, quota=limit)
     _, second = editable(configured, quota=limit)
-    assert put(web, "big.bin", b"a" * (limit - 10 - 100), first).status_code == 201
-    assert put(web, "more.bin", b"b" * 200, second).status_code == 507
+    assert put(web, "big.bin", b"a" * (limit - EXISTING - ITEM), first).status_code == 201
+    assert put(web, "more.bin", b"b" * 5000, second).status_code == 507
 
 
 def test_a_link_inside_another_link_is_held_to_both_quotas(web, configured, inbox):
@@ -255,10 +259,10 @@ def test_a_link_inside_another_link_is_held_to_both_quotas(web, configured, inbo
     editable(configured, quota=limit)
     inner = signed_in_editor(configured, ("收件匣", "sub"), quota=limit * 10)
     headers = link_headers(configured, inner)
-    assert put(web, "a.bin", b"a" * (limit - 10 - 100), headers).status_code == 201
-    check = web.post("/web/v1/spaces/link/uploads", json={"path": "b.bin", "size": 200}, headers=headers)
+    assert put(web, "a.bin", b"a" * (limit - EXISTING - ITEM), headers).status_code == 201
+    check = web.post("/web/v1/spaces/link/uploads", json={"path": "b.bin", "size": 5000}, headers=headers)
     assert check.status_code == 507, "外面那條連結的上限也要守住"
-    assert put(web, "b.bin", b"b" * 200, headers).status_code == 507
+    assert put(web, "b.bin", b"b" * 5000, headers).status_code == 507
 
 
 def test_disabled_links_do_not_hold_back_uploads(web, configured, inbox):
@@ -275,7 +279,7 @@ def test_identical_reupload_near_the_quota_is_allowed_with_a_checksum(web, confi
 
     limit = rules.LINK_QUOTA_MIN_BYTES
     _, headers = editable(configured, quota=limit)
-    data = b"a" * (limit - 10 - 100)
+    data = b"a" * (limit - EXISTING - ITEM)
     assert put(web, "big.bin", data, headers).status_code == 201
     assert put(web, "big.bin", data, headers, overwrite=True).status_code == 507
     with_digest = {**headers, "X-Arthur-Sha256": hashlib.sha256(data).hexdigest()}
@@ -320,22 +324,22 @@ def test_folder_usage_is_remembered_and_follows_changes(configured, inbox, data_
     quotas = configured.require_folder_quotas()
     now = [0.0]
     quotas._monotonic = lambda: now[0]
-    assert quotas.usage(("收件匣",)) == 10
+    assert quotas.usage(("收件匣",)) == EXISTING
     (inbox / "direct.bin").write_bytes(b"d" * 7)
-    assert quotas.usage(("收件匣",)) == 10, "記下來的還沒過期"
+    assert quotas.usage(("收件匣",)) == EXISTING, "記下來的還沒過期"
     storage = configured.require_storage()
-    upload = storage.begin_upload(("收件匣", "via.bin"), 3, None, "test")
-    upload.write(b"abc")
+    upload = storage.begin_upload(("收件匣", "via.bin"), 5000, None, "test")
+    upload.write(b"v" * 5000)
     upload.commit()
-    assert quotas.usage(("收件匣",)) == 13, "經過阿舍雲的上傳即時加上去"
+    assert quotas.usage(("收件匣",)) == EXISTING + 5000, "經過阿舍雲的上傳即時加上去"
     storage.delete(("收件匣", "via.bin"), "test")
-    assert quotas.usage(("收件匣",)) == 13, "刪掉的進垃圾桶，照樣算"
+    assert quotas.usage(("收件匣",)) == EXISTING + 5000, "刪掉的進垃圾桶，照樣算"
     [item] = storage.trash_list()
     storage.trash_remove(item["id"], actor="test")
-    assert quotas.usage(("收件匣",)) == 17, "清垃圾桶之後重算（直接放進去的也一起算到）"
+    assert quotas.usage(("收件匣",)) == EXISTING + ITEM, "清垃圾桶之後重算（直接放進去的也一起算到）"
     (inbox / "direct2.bin").write_bytes(b"e" * 5)
     now[0] += rules.FOLDER_USAGE_TTL.total_seconds()
-    assert quotas.usage(("收件匣",)) == 22
+    assert quotas.usage(("收件匣",)) == EXISTING + 2 * ITEM
 
 
 def test_a_rejected_patch_changes_nothing(admin, service, inbox):
@@ -387,7 +391,7 @@ def test_resumable_uploads_reserve_the_folder_quota_when_they_open(web, configur
 
     limit = rules.LINK_QUOTA_MIN_BYTES
     _, headers = editable(configured, quota=limit)
-    piece = (limit - 10) // 3  # 資料夾裡原本有 10 bytes：放得下 3 個
+    piece = (limit - EXISTING) // 3  # 扣掉資料夾裡原本有的，放得下 3 個
     data = b"r" * piece
 
     def start(name):
@@ -445,3 +449,50 @@ def test_resumable_limit_per_person_holds_when_opened_at_once(configured, inbox,
     for thread in threads:
         thread.join(10)
     assert sorted(results) == ["TooManyUploads"] * 6 + ["ok"] * 2, results
+
+
+# ---------------------------------------------------------------- 項目的個數（空的檔案與資料夾）
+
+
+def mkdir(web, path, headers, space="link"):
+    return web.post(f"/web/v1/spaces/{space}/folders", json={"path": path}, headers=headers)
+
+
+def test_empty_files_and_folders_use_up_the_quota(web, configured, inbox):
+    """空的檔案與資料夾也占硬碟、也要掃描與備份：內容是 0 也照樣算，個數就不會沒有上限。"""
+    limit = rules.LINK_QUOTA_MIN_BYTES
+    _, headers = editable(configured, quota=limit)
+    for index in range((limit - EXISTING) // ITEM - 2):
+        (inbox / f"空的 {index}").touch()
+
+    def put_empty(name):
+        # 測試用戶端沒有內容時不會自己帶長度（瀏覽器與 App 會帶 Content-Length: 0）。
+        return web.put(
+            f"/web/v1/spaces/link/content/{name}", headers=headers, environ_overrides={"CONTENT_LENGTH": "0"}
+        )
+
+    assert put_empty("a").status_code == 201 and mkdir(web, "b", headers).status_code == 201, "剛好滿"
+    full = put_empty("c")
+    assert full.status_code == 507 and full.json["error"] == "folder_full"
+    full = mkdir(web, "c", headers)
+    assert full.status_code == 507 and full.json["error"] == "folder_full"
+    assert mkdir(web, "b", headers).status_code == 200, "已經有的資料夾不用建"
+
+
+def test_folders_created_at_once_must_all_fit(web, configured, inbox):
+    limit = rules.LINK_QUOTA_MIN_BYTES
+    _, headers = editable(configured, quota=limit)
+    assert put(web, "big.bin", b"a" * (limit - EXISTING - 3 * ITEM), headers).status_code == 201
+    assert mkdir(web, "1/2/3/4", headers).status_code == 507, "一次要建四層，只放得下三層"
+    assert mkdir(web, "1/2/3", headers).status_code == 201
+    assert not (inbox / "1" / "2" / "3" / "4").exists()
+
+
+def test_folders_are_not_created_when_the_disk_is_low(web, configured, inbox, disk):
+    _, headers = editable(configured)
+    disk.free = rules.MIN_FREE_DISK_BYTES + ITEM - 1
+    low = mkdir(web, "x", headers)
+    assert low.status_code == 507 and low.json["error"] == "disk_full"
+    _, token = configured.sessions.create("me@example.com", "test")
+    owner = {"Authorization": f"Bearer {token}"}
+    assert mkdir(web, "擁有者的", owner, space="drive").status_code == 201, "擁有者要能建資料夾來整理"

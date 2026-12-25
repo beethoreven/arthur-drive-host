@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator
 from arthur_drive_host.protect import protect
 from arthur_drive_host.timeutil import to_iso, utcnow
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 """1：第一階段。2：加上人員、分享、公開連結、登入憑證（只新增資料表，舊的資料庫直接升級）。
 3：程式加上「允許從網際網路連」（apps.public_at，舊的資料庫補欄位，預設不允許）。
 4：公開連結加上權限與資料夾的上限（links.role、links.quota_bytes，舊的連結是檢視、沒有上限）。
@@ -35,7 +35,8 @@ SCHEMA_VERSION = 9
 7：同一個項目、同一個權限的分享合成一筆（shares.group_id，每個人仍是一列，個別收回）；人員可以由擁有者
    設名字（people.display_name）。升級時把同項目、同權限、同項目身分的列合成一組。
 8：可以編輯的分享可以設空間上限（share_quotas，照組記；沒有這一列就是不設上限）。只新增資料表。
-9：網址照項目產生（items：每個資料夾或檔案一個代號，網址是 #item=<代號>）。只新增資料表。"""
+9：網址照項目產生（items：每個資料夾或檔案一個代號，網址是 #item=<代號>）。只新增資料表。
+10：垃圾桶的每一項記下算進用量多少（trash.cost，舊的沒有記、照大小算）。"""
 
 
 def link_code_hash(code: str) -> str:
@@ -78,7 +79,8 @@ CREATE TABLE IF NOT EXISTS trash(
     size INTEGER NOT NULL,
     deleted_at TEXT NOT NULL,
     deleted_by TEXT NOT NULL,
-    reason TEXT NOT NULL
+    reason TEXT NOT NULL,
+    cost INTEGER
 );
 CREATE TABLE IF NOT EXISTS hashes(
     path_key TEXT PRIMARY KEY,
@@ -285,6 +287,8 @@ class Database:
                     _upgrade_to_6(conn)
                 if "group_id" not in {column["name"] for column in conn.execute("PRAGMA table_info(shares)")}:
                     _upgrade_to_7(conn)
+                if "cost" not in {column["name"] for column in conn.execute("PRAGMA table_info(trash)")}:
+                    conn.execute("ALTER TABLE trash ADD COLUMN cost INTEGER")
                 conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),))
 
 

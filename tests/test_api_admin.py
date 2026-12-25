@@ -334,7 +334,7 @@ def test_share_group_quota_set_list_and_clear(admin, service, photos):
     reply = admin("PUT", f"/admin/v1/share-groups/{group}/quota", json={"quota_bytes": limit})
     assert reply.status_code == 200 and reply.json["quota_bytes"] == limit
     [listed] = admin("GET", "/admin/v1/shares").json["groups"]
-    assert listed["quota_bytes"] == limit and listed["used_bytes"] == 1
+    assert listed["quota_bytes"] == limit and listed["used_bytes"] == rules.item_cost(1)
     assert admin("PUT", f"/admin/v1/share-groups/{group}/quota", json={"quota_bytes": 5}).status_code == 400, "太小"
     assert admin("PUT", f"/admin/v1/share-groups/{group}/quota", json={}).status_code == 400
     assert admin("PUT", "/admin/v1/share-groups/999/quota", json={"quota_bytes": None}).status_code == 404

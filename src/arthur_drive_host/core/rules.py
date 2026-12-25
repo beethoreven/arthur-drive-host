@@ -588,6 +588,15 @@ def decide_awake(
 
 # ---------------------------------------------------------------- 空間上限
 
+ITEM_MIN_BYTES = 4096
+"""用量裡每個項目（檔案或資料夾）至少算這麼多，也就是 NTFS 一個叢集。空的資料夾與很小的檔案在硬碟上一樣要占位置，
+掃描、搜尋、備份也都要走過；只算內容的話它們都是 0，個數就沒有任何上限。"""
+
+
+def item_cost(size: int = 0) -> int:
+    """一個項目在用量裡算多少：內容的大小，至少 ITEM_MIN_BYTES（資料夾沒有內容，就是這個數）。"""
+    return max(size, ITEM_MIN_BYTES)
+
 
 @dataclasses.dataclass(frozen=True)
 class SpaceVerdict:
@@ -616,7 +625,7 @@ def check_space(
             False,
             "quota_exceeded",
             f"阿舍雲的空間已滿：已用 {format_bytes(used)}，上限 {format_bytes(quota)}，"
-            f"這個檔案 {format_bytes(incoming)}",
+            f"這次要用 {format_bytes(incoming)}",
         )
     if disk_free - reserved - incoming < min_free:
         return SpaceVerdict(

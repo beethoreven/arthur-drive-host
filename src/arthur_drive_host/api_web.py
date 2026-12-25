@@ -807,7 +807,7 @@ def create_web_app(
         grant = authorize(principal, space, split_path(_text(body, "path", allow_empty=True)), WRITE)
         check_size_limit(principal, size)
         check_type(principal, grant.segments)
-        folder_quotas.check(grant.segments, size, upload_limits(principal, space, grant))
+        folder_quotas.check(grant.segments, storage.cost(grant.segments, size), upload_limits(principal, space, grant))
         storage.precheck(grant.segments, size, None, make_parents=True)
         return {"path": join_path(grant.relative), "exists": storage.resolve(grant.segments).is_file}
 
@@ -845,8 +845,9 @@ def create_web_app(
         # 上傳期間原檔被刪掉或換掉，存進去時就不再是「不會變動」：before_store 在提交的鎖裡照上限再檢查一次，
         # 不然先送一個內容相同的慢上傳、中途刪掉原檔，就能整份放進去而不經過上限。
         limited = bool(limits) and not (digest and storage.is_identical(grant.segments, size, digest))
-        reservation = folder_quotas.reservation(grant.segments, size, limits) if limited else contextlib.nullcontext()
-        recheck_limit = None if limited or not limits else (lambda: folder_quotas.check(grant.segments, size, limits))
+        cost = storage.cost(grant.segments, size)
+        reservation = folder_quotas.reservation(grant.segments, cost, limits) if limited else contextlib.nullcontext()
+        recheck_limit = None if limited or not limits else (lambda: folder_quotas.check(grant.segments, cost, limits))
         with reservation, in_batch(request_batch(grant)):
             result = receive_upload(
                 service,
@@ -991,7 +992,11 @@ def create_web_app(
         body = read_json()
         grant = authorize(principal, space, split_path(_text(body, "path")), MANAGE)
         check_type(principal, grant.segments)
-        result = storage.mkdir(grant.segments, principal.actor)
+        if not storage.resolve(grant.segments).exists:  # 已經有的不用建：上限滿了也照樣回「已經有了」
+            folder_quotas.check(
+                grant.segments, storage.cost(grant.segments, None), upload_limits(principal, space, grant)
+            )
+        result = storage.mkdir(grant.segments, principal.actor, check_space=not principal.is_owner)
         return {"path": join_path(grant.relative), "created": result["created"]}, 201 if result["created"] else 200
 
     def relative_to_space(grant: Grant, path: object) -> str:

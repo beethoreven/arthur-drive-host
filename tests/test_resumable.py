@@ -70,7 +70,7 @@ def test_upload_in_pieces_then_commit(web, configured, data_dir):
     assert last.status_code == 200, last.json
     assert last.json["done"] is True and last.json["result"]["state"] == "created"
     assert (data_dir / "文件" / "大檔.bin").read_bytes() == data
-    assert configured.settings.usage_bytes == used_before + len(data)
+    assert configured.settings.usage_bytes == used_before + len(data) + rules.item_cost(), "新建的資料夾也算"
     assert web.head(f"/web/v1/resumable/{upload_id}", headers=headers).status_code == 404, "傳完就結束"
     assert os.listdir(data_dir / ".arthur-drive" / "uploads") == [], "暫存的內容清掉"
     [event] = events(configured, "upload")
@@ -181,16 +181,16 @@ def test_requires_sha256_and_respects_existing_files(web, configured, data_dir):
 def test_space_is_reserved_from_the_start(web, configured):
     headers = login(web, OWNER)
     configured.settings.quota_gb = 100
-    configured.settings.set_usage(100 * rules.GB - 100, configured.clock())
-    assert start(web, headers, "e1.bin", b"a" * 80).status_code == 201
-    second = start(web, headers, "e2.bin", b"b" * 80)
+    configured.settings.set_usage(100 * rules.GB - 10_000, configured.clock())
+    assert start(web, headers, "e1.bin", b"a" * 8000).status_code == 201
+    second = start(web, headers, "e2.bin", b"b" * 8000)
     assert second.status_code == 507, "第一個還沒傳完，它的大小已經佔著"
 
 
 def test_cancel_releases(web, configured):
     headers = login(web, OWNER)
     upload_id = start(web, headers, "f.bin", b"abc").json["id"]
-    assert configured.storage._reserved == 3
+    assert configured.storage._reserved == rules.item_cost(3)
     assert web.delete(f"/web/v1/resumable/{upload_id}", headers=headers).json == {"ok": True}
     assert configured.storage._reserved == 0
     assert web.delete(f"/web/v1/resumable/{upload_id}", headers=headers).status_code == 404
@@ -361,7 +361,7 @@ def test_uploads_that_never_received_anything_expire_after_a_day(configured, dat
     with pytest.raises(NotFound):
         uploads.get(empty.id, "user:me")
     assert uploads.get(started.id, "user:me").offset == 4, "收到過內容的照 7 天算"
-    assert configured.storage._reserved == len(b"half-sent")
+    assert configured.storage._reserved == rules.item_cost(len(b"half-sent"))
 
 
 def test_opening_a_new_upload_clears_expired_ones_first(configured, clock):  # noqa: F811
@@ -377,7 +377,7 @@ def test_opening_a_new_upload_clears_expired_ones_first(configured, clock):  # n
         sha256=sha(b"01234"), overwrite=False, make_parents=True,
     )
     assert [item.path for item in uploads._pending.values()] == ["new.bin"]
-    assert configured.storage._reserved == 5
+    assert configured.storage._reserved == rules.item_cost(5)
 
 
 def test_survives_restart_and_expires(configured, data_dir, clock):  # noqa: F811
@@ -395,7 +395,7 @@ def test_survives_restart_and_expires(configured, data_dir, clock):  # noqa: F81
     again = ResumableUploads(storage, clock=configured.clock)
     again.load()
     restored = again.get(pending.id, "user:me")
-    assert restored.offset == 4 and storage._reserved == len(data)
+    assert restored.offset == 4 and storage._reserved == rules.item_cost(len(data))
     assert again.purge_expired() == 0
 
     clock.advance(days=rules.RESUMABLE_IDLE.days, minutes=1)

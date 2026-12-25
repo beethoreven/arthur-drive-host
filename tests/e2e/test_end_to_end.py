@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from arthur_drive import HostOffline, KeyRejected, NotFound
-from arthur_drive_host.core.rules import GB
+from arthur_drive_host.core.rules import GB, item_cost
 
 from e2e_harness import APP, STALL_TIMEOUT, clean_env, run_host, run_python, wait_until
 
@@ -262,7 +262,8 @@ def test_files_put_into_the_folder_directly_are_in_the_cloud(cloud, make_drive):
     assert drive.read("掃描/收據.pdf") == content
     out = cloud.host("usage", "--rescan").stdout
     with cloud.settings() as settings:
-        assert settings.usage_bytes == before + len(content), out
+        folders = 3  # apps、這個程式的資料夾、掃描：都是上面一起建的
+        assert settings.usage_bytes == before + len(content) + folders * item_cost(), out
 
 
 def test_files_deleted_from_the_folder_directly_skip_the_trash(cloud, make_drive):
