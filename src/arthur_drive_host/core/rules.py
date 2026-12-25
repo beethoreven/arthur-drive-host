@@ -162,10 +162,11 @@ HEAVY_CONCURRENT = 20
 HEAVY_PER_GROUP = 16
 """同一條連結（好幾個人一起開）、同一個帳號、同一把金鑰，很花時間的同時最多幾個。"""
 HEAVY_KINDS = {
-    "thumbnail": 8, "search": 4, "stats": 2, "archive": 1, "preview": 4, "download": 4, "upload": 4, "hash": 2,
+    "thumbnail": 8, "search": 8, "stats": 4, "archive": 1, "preview": 8, "download": 4, "upload": 4, "hash": 2,
 }
-"""很花時間的請求，同一個人每一種同時最多幾個。要比網頁與 App 平常同時送的多：縮圖一次 4 張、換資料夾時前一個
-資料夾的還在做，所以是 8；最上層搜尋同時 3 個；上傳與下載一次一個檔案。"""
+"""很花時間的請求，同一個人每一種同時最多幾個。要比網頁與 App 平常同時送的多，而且要算進「前一次的還沒收尾」：
+縮圖一次 4 張、最上層搜尋同時 3 個，換資料夾、改了文字重找、快速翻下一張時，前一批在這裡還沒結束。
+上傳與下載一次一個檔案。"""
 BUSY_RETRY_SECONDS = 5
 """因為同時太多而回 503 busy 時，請用戶端幾秒後再試（Retry-After）。"""
 KEY_PER_MINUTE = 1200

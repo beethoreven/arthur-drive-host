@@ -202,6 +202,17 @@ def test_older_database_gets_the_new_column(tmp_path):
         db.close()
 
 
+def test_programs_share_the_public_threads_with_the_web(entrance, key, service, monkeypatch):
+    """公開入口的執行緒是網頁與程式共用的：滿的時候程式也拿到 busy，留在佇列稍後再試；私人入口不受影響。"""
+    service.apps.set_public("diary", True, quota_bytes=QUOTA)
+    monkeypatch.setattr(rules, "OTHERS_CONCURRENT", 0)
+    busy = entrance.get("/api/v1/entries", headers=auth(key))
+    assert busy.status_code == 503 and busy.json["error"] == "busy" and busy.headers["Retry-After"]
+    assert entrance.get("/api/v1/hello", headers=auth(key)).status_code == 200, "問狀態不占名額"
+    private = create_program_app(service).test_client()
+    assert private.get("/api/v1/entries", headers=auth(key)).status_code == 200
+
+
 def test_programs_already_allowed_keep_working_after_the_upgrade(tmp_path):
     """版本 9 的資料庫裡已經允許從網際網路連、沒有上限的程式：升級後照常能用，之後再由擁有者設上限。"""
     path = str(tmp_path / "old.db")
