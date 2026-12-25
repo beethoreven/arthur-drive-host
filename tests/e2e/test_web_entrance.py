@@ -44,7 +44,7 @@ def test_public_entrance_has_web_and_keyed_program_routes_but_no_admin(cloud):
     assert get(port, "/api/v1/hello")[0] == 401, "程式的 API 沒帶金鑰一律先拒絕"
     status, body = get(port, "/api/v1/hello", key)
     assert status == 403 and body["error"] == "public_not_allowed", "程式預設不能從網際網路連"
-    cloud.host("app", "public-on", APP)
+    cloud.host("app", "public-on", APP, "--quota-gb", "1")
     status, body = get(port, "/api/v1/hello", key)
     assert status == 200 and body["entrance"] == "public" and body["app"] == APP
     assert get(cloud.service.port, "/web/v1/ping")[0] == 401, "私人入口沒帶金鑰一律先拒絕"

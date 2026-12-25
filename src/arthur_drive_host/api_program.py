@@ -5,15 +5,17 @@
 - 公開入口：經由 Funnel 對網際網路開放，程式的裝置不必裝 Tailscale。只有在阿舍雲管理裡
   「允許從網際網路連」的程式能用，公開入口的總開關關著時也不能用。
   沒帶有效金鑰的請求全部加起來有每分鐘的上限，也不採用任何轉送來的身分標頭。
+  有效的金鑰每一把也有每分鐘的上限。
   帶 Origin 的請求一律拒絕：程式不會帶，帶的是瀏覽器裡的網頁（網頁有自己的 API）。
 
-每個請求先驗金鑰；程式只碰得到自己的根資料夾。上傳分兩步：先 POST /api/v1/uploads 問「要不要傳、
+每個請求先驗金鑰；程式只碰得到自己的根資料夾，設了空間上限的話最多用那麼多（兩個入口都算）。上傳分兩步：先 POST /api/v1/uploads 問「要不要傳、
 放不放得下」（請求很小，被拒絕也不浪費），再 PUT 內容。PUT 本身也會在讀內容之前
 再檢查一次，被拒絕時回 Connection: close，伺服器不會先把整包收完。
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -27,7 +29,8 @@ from arthur_drive_host.authz import relative_to, scope
 from arthur_drive_host.awake import schedule_report
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import join_path, split_path
-from arthur_drive_host.limits import KeyedRejectionLog, RateLimit, RejectionLog
+from arthur_drive_host.folder_quota import FolderLimit
+from arthur_drive_host.limits import KeyedRateLimit, KeyedRejectionLog, RateLimit, RejectionLog
 from arthur_drive_host.storage import CHUNK, SHA256_PATTERN, BadRequest, Forbidden, Incomplete
 from arthur_drive_host.timeutil import to_iso
 
@@ -44,13 +47,16 @@ def create_program_app(
     *,
     public: bool = False,
     anonymous_per_minute: int = rules.ANONYMOUS_PER_MINUTE,
+    key_per_minute: int = rules.KEY_PER_MINUTE,
     rejections_per_minute: int = rules.REJECTION_EVENTS_PER_MINUTE,
 ) -> Flask:
     """public=True 是公開入口上的那一份（見檔頭的說明）。"""
     app = Flask("arthur_drive_host.program_public" if public else "arthur_drive_host.program")
     install_common(app)
     storage = service.require_storage()
+    folder_quotas = service.require_folder_quotas()
     anonymous = RateLimit(anonymous_per_minute)
+    keys = KeyedRateLimit(key_per_minute)
     rejections = RejectionLog(service.events, rejections_per_minute)
     refusals = KeyedRejectionLog(service.events, rejections_per_minute)
 
@@ -87,6 +93,9 @@ def create_program_app(
                 tailnet_user=request.headers.get("Tailscale-User-Login", "")[:200] or None,
             )
             return unauthorized()
+        if public and not keys.allow(principal.id):
+            bucket = keys.bucket(principal.id)
+            return error(429, "rate_limited", "請求太多，稍後再試", retry_after=bucket.retry_after())
         if public and not principal.public:
             refusals.record(principal.actor, request.path[:300], reason="public_not_allowed", entrance="public")
             return error(
@@ -110,6 +119,10 @@ def create_program_app(
         response = error(401, "unauthorized", "金鑰無效或已停用")
         response.headers["WWW-Authenticate"] = 'Bearer realm="arthur-drive"'
         return response
+
+    def own_limits() -> list[FolderLimit]:
+        """這個程式自己的空間上限（算它的整個根資料夾，加上從那裡刪掉、還在垃圾桶的）；沒設就是空的。"""
+        return [] if g.app.quota_bytes is None else [FolderLimit(g.app.root, g.app.quota_bytes)]
 
     # ------------------------------------------------------------ 路由
 
@@ -165,9 +178,11 @@ def create_program_app(
             raise BadRequest("size 要是 0 以上的整數")
         if not isinstance(digest, str) or not SHA256_PATTERN.match(digest):
             raise BadRequest("sha256 要是 64 個小寫十六進位字元")
-        action = storage.precheck(scope(g.app, split_path(path)), size, digest)
+        segments = scope(g.app, split_path(path))
+        action = storage.precheck(segments, size, digest)
         if action == "identical":
             return {"action": "skip", "reason": "identical"}
+        folder_quotas.check(segments, storage.cost(segments, size), own_limits())
         return {"action": "upload"}
 
     @app.put("/api/v1/content/<path:subpath>")
@@ -180,8 +195,14 @@ def create_program_app(
         digest = request.headers.get("X-Arthur-Sha256", "").strip().lower()
         if not SHA256_PATTERN.match(digest):
             raise BadRequest("上傳要帶 X-Arthur-Sha256（內容的 SHA-256，64 個十六進位字元）")
-        segments = scope(g.app, relative)
-        result = receive_upload(service, segments, request.content_length, digest, g.app.actor)
+        segments, size = scope(g.app, relative), request.content_length
+        # 跟網頁的上傳一樣：讀內容之前先預留；內容跟位置上的一樣時不會多用空間、不擋，但提交時再看一次
+        # （收內容的期間，位置上的檔案可能被刪掉或換掉，這次存進去就會多用空間）。
+        limits, cost = own_limits(), storage.cost(segments, size)
+        limited = bool(limits) and not storage.is_identical(segments, size, digest)
+        recheck = None if limited or not limits else (lambda: folder_quotas.check(segments, cost, limits))
+        with folder_quotas.reservation(segments, cost, limits) if limited else contextlib.nullcontext():
+            result = receive_upload(service, segments, size, digest, g.app.actor, before_store=recheck)
         status = 201 if result["state"] == "created" else 200
         return {
             "path": relative_to(g.app, segments),

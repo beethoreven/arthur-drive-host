@@ -1,6 +1,7 @@
 """誰可以做什麼。
 
-第一階段只有「程式」：每個程式一把金鑰、一個可讀寫的根資料夾（預設 apps/<名稱>）。
+第一階段只有「程式」：每個程式一把金鑰、一個可讀寫的根資料夾（預設 apps/<名稱>），另外可以設它的根資料夾
+最多用多少空間。允許從網際網路連的一定要設：金鑰常常跟著程式放到別的裝置上，被拿走時最多用掉這麼多。
 金鑰只在建立時顯示一次；資料庫只存 SHA-256 與前 7 個字元（讓你認得是哪一把）。
 停用或換掉金鑰後，下一個請求就被拒絕：每個請求都現查資料庫，不靠快取。
 """
@@ -16,6 +17,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Sequence
 
+from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import INTERNAL_DIR_NAME, PathError, join_path, split_path
 from arthur_drive_host.db import Database
 from arthur_drive_host.timeutil import to_iso, utcnow
@@ -43,6 +45,8 @@ class App:
     last_seen_at: str | None
     last_client: str | None
     public_at: str | None = None
+    quota_bytes: int | None = None
+    """根資料夾的空間上限；None 是不設上限（只受整個雲端硬碟的上限限制）。"""
 
     @property
     def actor(self) -> str:
@@ -70,6 +74,7 @@ class App:
             "last_client": self.last_client,
             "public": self.public,
             "public_at": self.public_at,
+            "quota_bytes": self.quota_bytes,
         }
 
 
@@ -159,13 +164,29 @@ class Apps:
         )
         return self.get(name)
 
-    def set_public(self, name: str, public: bool) -> App:
-        """允許或不允許這個程式從網際網路（公開入口）連。私人入口不受影響。"""
+    def set_public(self, name: str, public: bool, *, quota_bytes: object = None) -> App:
+        """允許或不允許這個程式從網際網路（公開入口）連。私人入口不受影響。
+
+        允許時一定要有空間上限：這次一起給（quota_bytes），或之前就設過。"""
         app = self.get(name)
+        quota = app.quota_bytes
+        if public and quota_bytes is not None:
+            quota = _check_quota(quota_bytes)
+        if public and quota is None:
+            raise AppError(f"允許「{name}」從網際網路連之前，要先設它的空間上限")
         self.db.connection().execute(
-            "UPDATE apps SET public_at = ? WHERE id = ?",
-            (to_iso(self._clock()) if public else None, app.id),
+            "UPDATE apps SET public_at = ?, quota_bytes = ? WHERE id = ?",
+            (to_iso(self._clock()) if public else None, quota, app.id),
         )
+        return self.get(name)
+
+    def set_quota(self, name: str, quota_bytes: object) -> App:
+        """設程式根資料夾的空間上限；None 是不設上限（允許從網際網路連的不能不設）。"""
+        app = self.get(name)
+        quota = None if quota_bytes is None else _check_quota(quota_bytes)
+        if quota is None and app.public:
+            raise AppError(f"「{name}」允許從網際網路連，一定要有空間上限")
+        self.db.connection().execute("UPDATE apps SET quota_bytes = ? WHERE id = ?", (quota, app.id))
         return self.get(name)
 
     def rotate_key(self, name: str) -> tuple[App, str]:
@@ -207,6 +228,13 @@ class Apps:
         )
 
 
+def _check_quota(value: object) -> int:
+    try:
+        return rules.validate_link_quota(value)
+    except ValueError as exc:
+        raise AppError(str(exc)) from None
+
+
 def _new_key() -> str:
     return KEY_PREFIX + secrets.token_urlsafe(32)
 
@@ -222,4 +250,5 @@ def _app(row: sqlite3.Row) -> App:
         last_seen_at=row["last_seen_at"],
         last_client=row["last_client"],
         public_at=row["public_at"],
+        quota_bytes=row["quota_bytes"],
     )

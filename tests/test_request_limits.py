@@ -13,6 +13,7 @@ import pytest
 
 from arthur_drive_host.api_program import create_program_app
 from arthur_drive_host.api_web import create_web_app
+from arthur_drive_host.core import rules
 from arthur_drive_host.server import MAX_HEADER_BYTES, HttpServer
 from arthur_drive_host.service import PublicEntrance
 from test_api_web import configured  # noqa: F401  (fixture)
@@ -38,7 +39,7 @@ def entrances(configured):
 @pytest.fixture
 def key(configured):
     _, key = configured.apps.create("diary")
-    configured.apps.set_public("diary", True)
+    configured.apps.set_public("diary", True, quota_bytes=rules.LINK_QUOTA_MIN_BYTES)
     return key
 
 

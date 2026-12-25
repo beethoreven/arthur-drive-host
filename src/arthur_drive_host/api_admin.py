@@ -330,9 +330,17 @@ def create_admin_app(service: Service) -> Flask:
 
     # ------------------------------------------------------------ 程式與金鑰
 
+    def app_dict(app_) -> dict[str, object]:
+        """quota_bytes：空間上限（null 是不設上限）；有設時 used_bytes 是它的根資料夾現在用了多少。"""
+        used = None
+        if app_.quota_bytes is not None and service.folder_quotas is not None:
+            with contextlib.suppress(PathError, OSError):
+                used = service.folder_quotas.usage(app_.root)
+        return {**app_.to_dict(), "used_bytes": used}
+
     @app.get("/admin/v1/apps")
     def list_apps():
-        return {"apps": [app_.to_dict() for app_ in service.apps.list()]}
+        return {"apps": [app_dict(app_) for app_ in service.apps.list()]}
 
     @app.get("/admin/v1/apps/check")
     def check_app_root():
@@ -360,29 +368,51 @@ def create_admin_app(service: Service) -> Flask:
         root = data.get("root")
         created, key = service.apps.create(str(data.get("name", "")), root if isinstance(root, str) else None)
         service.events.record(ACTOR, "app_add", None, app=created.name, root=join_path(created.root))
-        return {"app": created.to_dict(), "key": key}, 201
+        return {"app": app_dict(created), "key": key}, 201
+
+    @app.get("/admin/v1/apps/<name>/quota")
+    def get_app_quota(name: str):
+        """設上限之前先看：現在的上限與根資料夾用了多少（沒設上限的程式，清單裡不算用量）。"""
+        app_ = service.apps.get(name)
+        storage()
+        return {"quota_bytes": app_.quota_bytes, "used_bytes": service.require_folder_quotas().usage(app_.root)}
+
+    @app.put("/admin/v1/apps/<name>/quota")
+    def set_app_quota(name: str):
+        """程式的空間上限。quota_bytes 給 null 是不設上限（允許從網際網路連的不能不設）。"""
+        data = body()
+        if "quota_bytes" not in data:
+            raise BadRequest("要給 quota_bytes（位元組；null 是不設上限）")
+        changed = service.apps.set_quota(name, data["quota_bytes"])
+        service.events.record(ACTOR, "app_quota", None, app=changed.name, quota_bytes=changed.quota_bytes)
+        return {"app": app_dict(changed)}
 
     @app.post("/admin/v1/apps/<name>/<action>")
     def app_action(name: str, action: str):
         if action in ("enable", "disable"):
             changed = service.apps.set_enabled(name, action == "enable")
             service.events.record(ACTOR, f"app_{action}", None, app=changed.name)
-            return {"app": changed.to_dict()}
-        if action in ("public-on", "public-off"):
-            changed = service.apps.set_public(name, action == "public-on")
-            service.events.record(ACTOR, "app_public_on" if changed.public else "app_public_off", None, app=changed.name)
-            return {"app": changed.to_dict()}
+            return {"app": app_dict(changed)}
+        if action == "public-on":
+            # 允許從網際網路連的一定要有空間上限：還沒設過的，要在這裡一起給 quota_bytes。
+            changed = service.apps.set_public(name, True, quota_bytes=body().get("quota_bytes"))
+            service.events.record(ACTOR, "app_public_on", None, app=changed.name, quota_bytes=changed.quota_bytes)
+            return {"app": app_dict(changed)}
+        if action == "public-off":
+            changed = service.apps.set_public(name, False)
+            service.events.record(ACTOR, "app_public_off", None, app=changed.name)
+            return {"app": app_dict(changed)}
         if action == "rotate-key":
             changed, key = service.apps.rotate_key(name)
             service.events.record(ACTOR, "app_rotate_key", None, app=changed.name)
-            return {"app": changed.to_dict(), "key": key}
+            return {"app": app_dict(changed), "key": key}
         raise NotFound("沒有這個動作")
 
     @app.delete("/admin/v1/apps/<name>")
     def remove_app(name: str):
         removed = service.apps.remove(name)
         service.events.record(ACTOR, "app_remove", None, app=removed.name)
-        return {"app": removed.to_dict()}
+        return {"app": {**removed.to_dict(), "used_bytes": None}}
 
     # ------------------------------------------------------------ 清醒時段
 

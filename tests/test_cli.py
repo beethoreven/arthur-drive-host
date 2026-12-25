@@ -161,6 +161,22 @@ def test_schedule_and_awake(run, running):
     assert code == 0 and "不會自動叫醒電腦" in out
 
 
+def test_program_space_limit(run, running):
+    run("app", "add", "diary")
+    code, _, err = run("app", "public-on", "diary")
+    assert code == 1 and "空間上限" in err
+    code, out, _ = run("app", "public-on", "diary", "--quota-gb", "2")
+    assert code == 0 and "2.0 GB" in out
+    code, out, _ = run("app", "quota", "diary", "3")
+    assert code == 0 and "3.0 GB" in out
+    code, _, err = run("app", "quota", "diary", "--none")
+    assert code == 1 and "一定要有空間上限" in err
+    assert run("app", "public-off", "diary")[0] == 0
+    code, out, _ = run("app", "quota", "diary", "--none")
+    assert code == 0 and "不設上限" in out
+    assert "不設上限" in run("app", "list")[1]
+
+
 def test_trash_and_usage(run, running, data_dir):
     (data_dir / "keep.txt").write_bytes(b"x" * 10)
     trash_id = running.storage.delete(("keep.txt",), "test")["trash_id"]

@@ -424,21 +424,30 @@ def cmd_app(ctx: Context, args: argparse.Namespace) -> None:
                 app["key_hint"] + "…",
                 "使用中" if app["enabled"] else "已停用",
                 "允許" if app.get("public") else "不允許",
+                app_space(app),
                 local_text(app["last_seen_at"]),
                 app["last_client"] or "—",
             )
             for app in apps
         ]
-        print_table(["名稱", "資料夾", "金鑰開頭", "狀態", "從網際網路連", "最後上線", "用戶端"], rows)
+        print_table(["名稱", "資料夾", "金鑰開頭", "狀態", "從網際網路連", "空間", "最後上線", "用戶端"], rows)
     elif args.app_command in ("disable", "enable"):
         app = client.call("POST", f"/admin/v1/apps/{quoted(args.name)}/{args.app_command}")["app"]
         print(f"「{app['name']}」{'已啟用' if app['enabled'] else '已停用，它的下一個請求就會被拒絕'}")
-    elif args.app_command in ("public-on", "public-off"):
-        app = client.call("POST", f"/admin/v1/apps/{quoted(args.name)}/{args.app_command}")["app"]
-        if app["public"]:
-            print(f"「{app['name']}」可以從網際網路（公開入口）連了；公開入口本身也要打開才連得到。")
-        else:
-            print(f"「{app['name']}」只能從私人入口連，從公開入口來的下一個請求就會被拒絕。")
+    elif args.app_command == "public-on":
+        body = {} if args.quota_gb is None else {"quota_bytes": int(args.quota_gb * rules.GB)}
+        app = client.call("POST", f"/admin/v1/apps/{quoted(args.name)}/public-on", body)["app"]
+        print(
+            f"「{app['name']}」可以從網際網路（公開入口）連了，最多用 {rules.format_bytes(app['quota_bytes'])}；"
+            "公開入口本身也要打開才連得到。"
+        )
+    elif args.app_command == "public-off":
+        app = client.call("POST", f"/admin/v1/apps/{quoted(args.name)}/public-off")["app"]
+        print(f"「{app['name']}」只能從私人入口連，從公開入口來的下一個請求就會被拒絕。")
+    elif args.app_command == "quota":
+        body = {"quota_bytes": None if args.none else int(args.gigabytes * rules.GB)}
+        app = client.call("PUT", f"/admin/v1/apps/{quoted(args.name)}/quota", body)["app"]
+        print(f"「{app['name']}」的空間：{app_space(app)}")
     elif args.app_command == "rotate-key":
         result = client.call("POST", f"/admin/v1/apps/{quoted(args.name)}/rotate-key")
         print(f"已替「{result['app']['name']}」換了新金鑰，舊的立刻失效。")
@@ -448,6 +457,13 @@ def cmd_app(ctx: Context, args: argparse.Namespace) -> None:
             raise CliError(f"會刪掉「{args.name}」的設定與金鑰（它存過的檔案不動）；確定的話加上 --yes")
         app = client.call("DELETE", f"/admin/v1/apps/{quoted(args.name)}")["app"]
         print(f"已刪除「{app['name']}」。它存過的檔案還在 {app['root'] or '雲端資料夾'}。")
+
+
+def app_space(app: dict) -> str:
+    """程式的空間：用了多少／上限，或不設上限。"""
+    if app.get("quota_bytes") is None:
+        return "不設上限"
+    return f"{rules.format_bytes(app.get('used_bytes') or 0)} / {rules.format_bytes(app['quota_bytes'])}"
 
 
 def cmd_quota(ctx: Context, args: argparse.Namespace) -> None:
@@ -774,10 +790,17 @@ def build_parser() -> argparse.ArgumentParser:
     for action, text in (
         ("disable", "停用"),
         ("enable", "重新啟用"),
-        ("public-on", "允許從網際網路（公開入口）連"),
         ("public-off", "只允許私人入口"),
     ):
         app_commands.add_parser(action, help=text).add_argument("name")
+    public_on = app_commands.add_parser("public-on", help="允許從網際網路（公開入口）連；一定要有空間上限")
+    public_on.add_argument("name")
+    public_on.add_argument("--quota-gb", type=float, help="它的資料夾最多用幾 GB（還沒設過上限時一定要給）")
+    app_quota = app_commands.add_parser("quota", help="設程式的空間上限")
+    app_quota.add_argument("name")
+    app_quota_value = app_quota.add_mutually_exclusive_group(required=True)
+    app_quota_value.add_argument("gigabytes", nargs="?", type=float, help="最多用幾 GB")
+    app_quota_value.add_argument("--none", action="store_true", help="不設上限（允許從網際網路連的不能不設）")
     rotate = app_commands.add_parser("rotate-key", help="換新金鑰（舊的立刻失效）")
     rotate.add_argument("name")
     rotate.add_argument("--key-file", help="把金鑰寫進這個新檔案，不顯示在畫面上")

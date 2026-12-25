@@ -36,7 +36,8 @@ SCHEMA_VERSION = 10
    設名字（people.display_name）。升級時把同項目、同權限、同項目身分的列合成一組。
 8：可以編輯的分享可以設空間上限（share_quotas，照組記；沒有這一列就是不設上限）。只新增資料表。
 9：網址照項目產生（items：每個資料夾或檔案一個代號，網址是 #item=<代號>）。只新增資料表。
-10：垃圾桶的每一項記下算進用量多少（trash.cost，舊的沒有記、照大小算）。"""
+10：垃圾桶的每一項記下算進用量多少（trash.cost，舊的沒有記、照大小算）；程式可以設空間上限
+   （apps.quota_bytes，沒有就是不設上限；舊的程式都沒有設，照常能用）。"""
 
 
 def link_code_hash(code: str) -> str:
@@ -70,7 +71,8 @@ CREATE TABLE IF NOT EXISTS apps(
     disabled_at TEXT,
     last_seen_at TEXT,
     last_client TEXT,
-    public_at TEXT
+    public_at TEXT,
+    quota_bytes INTEGER
 );
 CREATE TABLE IF NOT EXISTS trash(
     id TEXT PRIMARY KEY,
@@ -270,6 +272,8 @@ class Database:
                 columns = {column["name"] for column in conn.execute("PRAGMA table_info(apps)")}
                 if "public_at" not in columns:
                     conn.execute("ALTER TABLE apps ADD COLUMN public_at TEXT")
+                if "quota_bytes" not in columns:
+                    conn.execute("ALTER TABLE apps ADD COLUMN quota_bytes INTEGER")
                 columns = {column["name"] for column in conn.execute("PRAGMA table_info(links)")}
                 if "role" not in columns:
                     conn.execute("ALTER TABLE links ADD COLUMN role TEXT NOT NULL DEFAULT 'viewer'")
