@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import contextlib
-import ipaddress
 import json
 import logging
 import os
@@ -52,7 +51,7 @@ from arthur_drive_host.awake import schedule_report
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import join_path, split_path
 from arthur_drive_host.db import BATCH, EVENT_CONTEXT, Batch
-from arthur_drive_host.limits import KeyedRateLimit, RateLimit, RejectionLog, Tickets
+from arthur_drive_host.limits import KeyedRateLimit, RateLimit, RejectionLog, Tickets, address_key
 from arthur_drive_host.resumable import Pending
 from arthur_drive_host.thumbs import NoThumbnail
 from arthur_drive_host.storage import (
@@ -159,17 +158,13 @@ def create_web_app(
     # ------------------------------------------------------------ 每個請求的前後
 
     def visitor_address() -> str:
-        """訪客的位址（照位址計數用，不拿來決定權限）。見 limits.py 開頭的說明。"""
+        """訪客的位址，IPv6 是網段（照位址計數用，不拿來決定權限）。見 limits.py 開頭的說明。"""
         remote = request.remote_addr or ""
         if remote in LOCAL_ADDRESSES:
             forwarded = [part.strip() for part in request.headers.get("X-Forwarded-For", "").split(",") if part.strip()]
-            if forwarded:
-                candidate = forwarded[-1]
-                try:
-                    return str(ipaddress.ip_address(candidate))
-                except ValueError:
-                    pass
-        return remote
+            if forwarded and (key := address_key(forwarded[-1])) is not None:
+                return key
+        return address_key(remote) or remote
 
     @app.before_request
     def report_forwarding() -> None:

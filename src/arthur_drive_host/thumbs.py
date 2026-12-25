@@ -3,6 +3,7 @@
 - 只做 rules.PREVIEW_TYPES 裡的圖片、而且在預覽的大小上限內；其他（太大、壞檔、看不懂的格式）回 NoThumbnail，
   網頁改顯示檔案類型的圖示。
 - 快取的檔名是「位置＋大小＋修改時間」的雜湊：原圖換過，名稱就不同，舊的縮圖不會被拿出來用。
+- 只用 rules.IMAGE_DECODERS 列的解碼器：內容是別種格式、只有副檔名像圖片的檔案一律不做。
 - 解壓縮炸彈：先只讀檔頭看尺寸，像素超過 MAX_PIXELS 就不做（Pillow 本身超過兩倍也會拒絕）。
 - 同時最多 WORKERS 張在做（解碼大圖很吃 CPU 與記憶體），其他的排隊。
 - 硬碟剩下的空間低於「硬碟至少要留的空間」時，只做出來回傳、不寫快取。
@@ -168,8 +169,11 @@ def _render(path: str) -> bytes:
     from PIL import Image, ImageOps, UnidentifiedImageError
 
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+    Image.init()  # 載入全部的格式；只做一次，之後呼叫什麼都不做
+    # 這份 Pillow 沒有的格式要先拿掉：指名一個沒登記的格式，Image.open 會丟 KeyError。
+    decoders = [name for name in rules.IMAGE_DECODERS if name in Image.OPEN]
     try:
-        with Image.open(path) as image:
+        with Image.open(path, formats=decoders) as image:
             width, height = image.size
             if width <= 0 or height <= 0 or width * height > MAX_PIXELS:
                 raise NoThumbnail("圖片太大")

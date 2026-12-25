@@ -46,3 +46,14 @@ def test_overall_limit_still_protects_the_disk(configured):
     for index in range(3):
         assert get(web, f"1.1.1.{index}").status_code == 401
     assert get(web, "1.1.1.9").status_code == 429
+
+
+def test_ipv6_addresses_share_the_limit_of_their_network(configured):
+    """同一個 /64 裡一直換位址的算同一個人；不同的 /64 各算各的。"""
+    web = create_web_app(configured, anonymous_per_ip=2, anonymous_per_minute=100).test_client()
+    assert get(web, "2001:db8:1:1::1").status_code == 401
+    assert get(web, "2001:db8:1:1:ffff:ffff:ffff:ffff").status_code == 401
+    assert get(web, "2001:db8:1:1::3").status_code == 429
+    assert get(web, "2001:db8:1:2::1").status_code == 401, "另一個網段不受影響"
+    assert get(web, "::ffff:1.1.1.1").status_code == 401 and get(web, "1.1.1.1").status_code == 401
+    assert get(web, "::ffff:1.1.1.1").status_code == 429, "用 IPv6 寫的 IPv4 跟原本的位址是同一個"

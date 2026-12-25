@@ -8,7 +8,8 @@
 訪客位址：Funnel 把請求從本機轉進來（連進來的位址是 127.0.0.1），訪客的位址放在 X-Forwarded-For。
 只有連線來自本機時才採用這個標頭，而且只取最右邊那一個：訪客自己可以在請求裡帶一個假的
 X-Forwarded-For，Funnel 不論是蓋掉還是接在後面，最右邊都是 Funnel 加的。不是從本機連進來的
-（例如同一個區域網路直接連埠號）就用連線本身的位址，不看標頭。
+（例如同一個區域網路直接連埠號）就用連線本身的位址，不看標頭。IPv6 照 /64 網段計數：一條網路線通常分到
+一整個 /64 以上，照完整的位址算的話，同一個人一直換位址就限制不到（見 address_key）。
 能照「驗過的身分」各算的都各算（每個帳號、每條連結）；登入與 ping 不算在沒登入的上限裡
 （不然任何人都能讓所有人登入不了）。
 """
@@ -16,6 +17,7 @@ X-Forwarded-For，Funnel 不論是蓋掉還是接在後面，最右邊都是 Fun
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 import secrets
 import threading
 import time
@@ -54,6 +56,19 @@ class RateLimit:
         """已經補滿（跟沒用過一樣）：可以丟掉。"""
         with self._lock:
             return self._tokens + (self._clock() - self._at) * self.rate >= self.capacity
+
+
+def address_key(text: str) -> str | None:
+    """位址計數用的鍵：IPv4 是位址本身，IPv6 是它的 /64 網段（用 IPv6 寫的 IPv4 先換回 IPv4）。不是位址回 None。"""
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return f"{ipaddress.IPv6Address(int(address) >> 64 << 64)}/64"
+    return str(address)
 
 
 class KeyedRateLimit:

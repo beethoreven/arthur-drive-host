@@ -382,6 +382,9 @@ PREVIEW_TYPES: dict[str, tuple[str, str]] = {
     ".mp4": ("video", "video/mp4"),
     ".webm": ("video", "video/webm"),
 }
+IMAGE_DECODERS = ("PNG", "JPEG", "GIF", "WEBP", "BMP", "AVIF")
+"""做縮圖時准許用的解碼器：就是上面那幾種圖片。沒有限制的話，Pillow 會照檔案的內容（不看副檔名）去試它支援的
+每一種格式，其中有交給外部程式處理的（EPS 會執行 Ghostscript）。"""
 PREVIEW_LIMITS = {"image": 50 * MB, "text": 2 * MB, "pdf": 100 * MB, "audio": 100 * MB, "video": 200 * MB}
 
 

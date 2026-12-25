@@ -109,3 +109,34 @@ def test_cache_is_not_written_when_the_disk_is_low(configured, pictures, disk):
     st = os.stat(target.path)
     assert cache.get(target.segments, target.path, st.st_size, st.st_mtime_ns)[:4] == b"RIFF"
     assert not any(names for _, _, names in os.walk(cache.directory))
+
+
+def test_only_the_listed_decoders_are_used(web, configured, pictures, monkeypatch):
+    """副檔名是圖片、內容是別種格式的不做：不讓 Pillow 照內容去試其他解碼器（EPS 會執行外部程式）。"""
+    headers = login(web, OWNER)
+    tiff = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(tiff, "TIFF")
+    (pictures / "其實是 TIFF.png").write_bytes(tiff.getvalue())
+    eps = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(eps, "EPS")
+    (pictures / "其實是 EPS.jpg").write_bytes(eps.getvalue())
+    for name in ("其實是 TIFF.png", "其實是 EPS.jpg"):
+        reply = thumb(web, headers, f"相片/{name}")
+        assert reply.status_code == 415 and reply.json["error"] == "no_thumbnail", name
+
+
+@pytest.mark.parametrize("name", thumbs.rules.IMAGE_DECODERS)
+def test_every_listed_decoder_still_makes_thumbnails(web, configured, pictures, name):
+    headers = login(web, OWNER)
+    extension = {"JPEG": "jpg"}.get(name, name.lower())
+    out = io.BytesIO()
+    Image.new("RGB", (640, 320), (20, 120, 200)).save(out, name)
+    (pictures / f"一般.{extension}").write_bytes(out.getvalue())
+    reply = thumb(web, headers, f"相片/一般.{extension}")
+    assert reply.status_code == 200 and Image.open(io.BytesIO(reply.data)).size == (320, 160)
+
+
+def test_a_decoder_missing_from_this_build_does_not_break_the_others(web, configured, pictures, monkeypatch):
+    headers = login(web, OWNER)
+    monkeypatch.setattr(thumbs.rules, "IMAGE_DECODERS", ("PNG", "NOT-IN-THIS-BUILD"))
+    assert thumb(web, headers, "相片/大.png").status_code == 200
