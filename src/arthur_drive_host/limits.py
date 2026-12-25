@@ -124,6 +124,38 @@ class RejectionLog:
         self._events.record(actor, "rejected", path, **detail)
         return True
 
+    def idle(self) -> bool:
+        """跟沒用過一樣（額度回滿、沒有還沒寫進去的次數）：可以丟掉。"""
+        with self._lock:
+            return self._suppressed == 0 and self._limit.idle()
+
+
+class KeyedRejectionLog:
+    """有身分的請求（連結、登入的人、程式）被拒絕：每個身分各自每分鐘最多寫 per_minute 筆，其餘只計數。
+
+    不能照位置合併：位置是送的人填的，每次都可以不同。最多記 max_keys 個身分，滿了先丟掉沒在用的。"""
+
+    def __init__(
+        self, events: Events, per_minute: int, *, max_keys: int = 1000, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._events = events
+        self._per_minute = per_minute
+        self._max_keys = max_keys
+        self._clock = clock
+        self._logs: dict[str, RejectionLog] = {}
+        self._lock = threading.Lock()
+
+    def record(self, actor: str, path: str | None, **detail: object) -> bool:
+        with self._lock:
+            log = self._logs.get(actor)
+            if log is None:
+                if len(self._logs) >= self._max_keys:
+                    self._logs = {key: value for key, value in self._logs.items() if not value.idle()}
+                    if len(self._logs) >= self._max_keys:
+                        self._logs.clear()
+                log = self._logs[actor] = RejectionLog(self._events, self._per_minute, clock=self._clock)
+        return log.record(actor, path, **detail)
+
 
 @dataclasses.dataclass(frozen=True)
 class Ticket:

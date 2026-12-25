@@ -355,7 +355,7 @@ BATCH_TTL = dt.timedelta(hours=24)
 """同一批的對應表留多久（只放在記憶體：服務重新啟動後，同一批接下來的檔案會變成新的一筆）。"""
 BATCH_MAX = 10_000
 REPEAT_WINDOW = dt.timedelta(minutes=10)
-"""同一個人對同一個位置重複做同一件事（打開連結、預覽、用錯的金鑰），這段時間內併成一筆（見 Events.record_repeat）。"""
+"""同一個人對同一個位置重複做同一件事（打開連結、預覽、下載），這段時間內併成一筆（見 Events.record_repeat）。"""
 REPEAT_FLUSH = dt.timedelta(seconds=10)
 """併成一筆時，次數超過 REPEAT_EXACT 之後最多每幾秒寫回一次（一直重複的話，不是每次都寫磁碟）。"""
 REPEAT_EXACT = 20
@@ -399,10 +399,12 @@ class Events:
         return self._insert(actor, action, path, detail)
 
     def record_repeat(self, actor: str, action: str, path: str | None = None, **detail: object) -> int:
-        """會一直重複的紀錄（連結被打開、預覽、用錯的金鑰）：同一個 actor、動作、位置、細節，REPEAT_WINDOW 內
+        """會一直重複的紀錄（連結被打開、預覽、下載）：同一個 actor、動作、位置、細節，REPEAT_WINDOW 內
         併成一筆，detail 多 count（次數）與 last_at（最後一次）。次數最多每 REPEAT_FLUSH 寫回一次，所以一直送同樣
-        請求的人只會讓這一筆的數字變大，不會讓紀錄一直變多、磁碟一直寫（tells_check 2026-12-18：公開連結的訪客
-        每分鐘可以寫 600 筆）。服務重新啟動、或還沒寫回就停掉時，最後幾秒的次數可能少算。"""
+        請求的人只會讓這一筆的數字變大，不會讓紀錄一直變多、磁碟一直寫（一條連結每分鐘可以有 600 個請求）。
+        服務重新啟動、或還沒寫回就停掉時，最後幾秒的次數可能少算。在一批裡（BATCH）的照樣併進那一批。"""
+        if BATCH.get() is not None and action in BATCH_ACTIONS:
+            return self.record(actor, action, path, **detail)
         key = (actor, action, path, tuple(sorted((k, repr(v)) for k, v in detail.items())))
         now = self._clock()
         with self._repeat_lock:
@@ -533,3 +535,11 @@ class Events:
     def purge_before(self, cutoff_iso: str) -> int:
         cursor = self.db.connection().execute("DELETE FROM events WHERE at < ?", (cutoff_iso,))
         return cursor.rowcount
+
+    def purge_excess(self, keep: int) -> int:
+        """只留最新的 keep 筆，其餘從最舊的刪。"""
+        conn = self.db.connection()
+        row = conn.execute("SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?", (keep,)).fetchone()
+        if row is None:
+            return 0
+        return conn.execute("DELETE FROM events WHERE id <= ?", (row["id"],)).rowcount

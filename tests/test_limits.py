@@ -90,3 +90,36 @@ def test_keyed_limits_are_separate_and_forget_idle_keys():
     now[0] += 120  # a、b 都補滿了
     assert limits.allow("c"), "滿了先丟掉已經補滿的，不會因為記太多而擋人"
     assert len(limits._buckets) <= 2
+
+
+def test_rejections_of_each_identity_are_capped_separately(events, tick):
+    from arthur_drive_host.limits import KeyedRejectionLog
+
+    log = KeyedRejectionLog(events, 30, clock=tick)
+    for index in range(100):  # 每次的位置都不同：照位置合併擋不住
+        log.record("link:1", f"link:不存在/{index}", reason="no_access")
+    log.record("web:friend@gmail.com", "s1:x", reason="no_access")
+    assert len(events.query(action="rejected", actor="link:1", limit=1000)) == 30
+    assert len(events.query(action="rejected", actor="web:friend@gmail.com")) == 1, "別人的紀錄不受影響"
+    tick.now += 60
+    log.record("link:1", "link:又一次", reason="no_access")
+    [latest] = events.query(action="rejected", actor="link:1", limit=1)
+    assert latest["detail"]["suppressed"] == 70, "沒逐筆寫的次數併進下一筆"
+
+
+def test_rejection_logs_of_idle_identities_are_dropped(events, tick):
+    from arthur_drive_host.limits import KeyedRejectionLog
+
+    log = KeyedRejectionLog(events, 2, max_keys=3, clock=tick)
+    for index in range(10):
+        tick.now += 60
+        log.record(f"link:{index}", None, reason="no_access")
+    assert len(log._logs) <= 3 and len(events.query(action="rejected")) == 10
+
+
+def test_only_the_newest_events_are_kept(events):
+    for index in range(10):
+        events.record("admin", "settings", str(index))
+    assert events.purge_excess(10) == 0
+    assert events.purge_excess(4) == 6
+    assert [event["path"] for event in events.query()] == ["9", "8", "7", "6"]

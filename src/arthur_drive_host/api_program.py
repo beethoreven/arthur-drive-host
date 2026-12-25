@@ -27,7 +27,7 @@ from arthur_drive_host.authz import relative_to, scope
 from arthur_drive_host.awake import schedule_report
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import join_path, split_path
-from arthur_drive_host.limits import RateLimit, RejectionLog
+from arthur_drive_host.limits import KeyedRejectionLog, RateLimit, RejectionLog
 from arthur_drive_host.storage import CHUNK, SHA256_PATTERN, BadRequest, Forbidden, Incomplete
 from arthur_drive_host.timeutil import to_iso
 
@@ -52,6 +52,7 @@ def create_program_app(
     storage = service.require_storage()
     anonymous = RateLimit(anonymous_per_minute)
     rejections = RejectionLog(service.events, rejections_per_minute)
+    refusals = KeyedRejectionLog(service.events, rejections_per_minute)
 
     # ------------------------------------------------------------ 每個請求先驗金鑰
 
@@ -87,9 +88,7 @@ def create_program_app(
             )
             return unauthorized()
         if public and not principal.public:
-            service.events.record(
-                principal.actor, "rejected", request.path[:300], reason="public_not_allowed", entrance="public"
-            )
+            refusals.record(principal.actor, request.path[:300], reason="public_not_allowed", entrance="public")
             return error(
                 403,
                 "public_not_allowed",
@@ -199,9 +198,9 @@ def create_program_app(
         handle = storage.open_read(target)
         response = send_file(service, handle, relative[-1])
         # 只記真的送出內容的下載。HEAD、304（內容沒變）、416 沒有送內容，不記；
-        # 從中斷處續傳（206）是又送了一次內容，照樣記一筆。
+        # 從中斷處續傳（206）是又送了一次內容，照樣算一次。
         if request.method == "GET" and response.status_code in (200, 206):
-            service.events.record(g.app.actor, "download", target.display, size=target.size)
+            service.events.record_repeat(g.app.actor, "download", target.display, size=target.size)
         return response
 
     return app

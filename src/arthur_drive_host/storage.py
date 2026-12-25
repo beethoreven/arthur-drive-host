@@ -444,7 +444,7 @@ class Storage:
         self.reconcile_trash()
         purged = self.trash_purge_expired()
         cutoff = to_iso(self._clock() - rules.EVENT_RETENTION) or ""
-        events_purged = self.events.purge_before(cutoff)
+        events_purged = self.events.purge_before(cutoff) + self.events.purge_excess(rules.EVENT_MAX_ROWS)
         used = self.scan_usage()
         summary = {
             "tmp_removed": removed_tmp,

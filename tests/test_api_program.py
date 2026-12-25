@@ -216,11 +216,9 @@ def test_downloads_that_send_content_are_recorded(client, auth, service):
     client.get("/api/v1/content/f.bin", headers={**auth, "If-None-Match": etag})
     client.head("/api/v1/content/f.bin", headers=auth)
     client.get("/api/v1/content/f.bin", headers={**auth, "Range": "bytes=50-"})
-    downloads = [event for event in service.events.recent(20) if event["action"] == "download"]
-    assert len(downloads) == 2, "完整下載與續傳各記一筆；304、HEAD、416 沒有送內容，不記"
-    assert {(event["actor"], event["path"], event["detail"]["size"]) for event in downloads} == {
-        ("app:diary", "apps/diary/f.bin", 10)
-    }
+    [event] = [event for event in service.events.recent(20) if event["action"] == "download"]
+    assert (event["actor"], event["path"], event["detail"]["size"]) == ("app:diary", "apps/diary/f.bin", 10)
+    assert event["detail"]["count"] == 2, "完整下載與續傳各算一次、併成一筆；304、HEAD、416 沒有送內容，不算"
 
 
 def test_download_range_not_satisfiable(client, auth):

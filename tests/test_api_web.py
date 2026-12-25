@@ -835,3 +835,20 @@ def test_slow_request_is_logged_with_route_pattern_only(web, photos, monkeypatch
     ticket = web.post("/web/v1/spaces/drive/tickets", json={"path": "相片/a.jpg"}, headers=headers).json["url"]
     web.get(ticket)
     assert not any(ticket.rsplit("/", 1)[-1] in r.getMessage() for r in caplog.records), "下載票不寫進紀錄"
+
+
+def test_downloading_the_same_file_again_is_one_event_with_a_count(web, configured, photos):
+    headers = login(web, OWNER)
+    for _ in range(3):
+        assert web.get(download(web, "drive", "相片/a.jpg", headers)).status_code == 200
+    [event] = events(configured, "download")
+    assert event["detail"]["count"] == 3 and event["detail"]["size"] == 10
+
+
+def test_refused_requests_with_an_identity_do_not_flood_the_log(configured, photos):
+    link = configured.links.create(("相片",), expires_at=None, actor="test")
+    web = create_web_app(configured, rejections_per_minute=5).test_client()
+    for index in range(20):
+        reply = web.delete(f"/web/v1/spaces/link/entries/{index}.jpg", headers={"X-Arthur-Link": link.code})
+        assert reply.status_code == 403
+    assert len(events(configured, "rejected", actor=f"link:{link.id}")) == 5

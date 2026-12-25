@@ -5,7 +5,7 @@
 - 不用登入就碰得到的只有 ping、登入、登入狀態，以及拿著公開連結、不公開連結（再要登入）或一次性下載票的請求。
   不公開的連結要同時帶連結的隨機碼與登入憑證；沒有被分享任何東西的帳號，只有拿著不公開連結時才登入得了。
   可以編輯的（不公開）連結能上傳與刪除，受資料夾的上限限制（上傳前與上傳時各查一次，正在傳的先算進去）。
-- 沒帶有效登入憑證或連結的請求，全部加起來有每分鐘的上限；被拒絕的寫進活動紀錄也有上限。
+- 沒帶有效登入憑證或連結的請求，全部加起來有每分鐘的上限；被拒絕的寫進活動紀錄也有上限（有身分的每個身分各算）。
   預檢（OPTIONS）與拿著有效下載票的請求不算在內：它們不碰資料庫，算進去的話，一次上傳幾百個檔案
   （每個網址各一次預檢）、或有人一直亂送請求用光額度，已經登入的人每個動作都會卡住。
 - 上傳在讀任何內容之前就驗身分、驗權限、查空間，被拒絕時關掉連線，不先把整包收下來。
@@ -51,7 +51,7 @@ from arthur_drive_host.awake import schedule_report
 from arthur_drive_host.core import rules
 from arthur_drive_host.core.paths import join_path, split_path
 from arthur_drive_host.db import BATCH, EVENT_CONTEXT, Batch
-from arthur_drive_host.limits import KeyedRateLimit, RateLimit, RejectionLog, Tickets, address_key
+from arthur_drive_host.limits import KeyedRateLimit, KeyedRejectionLog, RateLimit, RejectionLog, Tickets, address_key
 from arthur_drive_host.resumable import Pending
 from arthur_drive_host.thumbs import NoThumbnail
 from arthur_drive_host.storage import (
@@ -149,6 +149,7 @@ def create_web_app(
     accounts = KeyedRateLimit(account_per_minute)
     forwarding_reported = threading.Event()
     rejections = RejectionLog(service.events, rejections_per_minute)
+    refusals = KeyedRejectionLog(service.events, rejections_per_minute)
     tickets = Tickets(rules.TICKET_TTL.total_seconds())
     folder_quotas = service.require_folder_quotas()
     resumable = service.require_resumable()
@@ -294,10 +295,7 @@ def create_web_app(
         try:
             return access.authorize(principal, space, relative, action)
         except (Forbidden, BadRequest) as exc:
-            # 有身分的請求被拒絕：每次都記（數量受限於登入的人與連結）。
-            service.events.record(
-                principal.actor, "rejected", f"{space}:{join_path(relative)}"[:300], reason=exc.code, attempted=action
-            )
+            refusals.record(principal.actor, f"{space}:{join_path(relative)}"[:300], reason=exc.code, attempted=action)
             raise
 
     def schedule() -> dict[str, object]:
@@ -568,7 +566,7 @@ def create_web_app(
         try:
             place = access.open_item(principal, code)
         except ItemNotFound:
-            service.events.record(principal.actor, "rejected", None, reason="item_not_found", attempted=READ)
+            refusals.record(principal.actor, None, reason="item_not_found", attempted=READ)
             raise
         return place
 
@@ -783,7 +781,7 @@ def create_web_app(
         target = storage.resolve(grant.segments)
         handle = storage.open_read(target)
         with in_batch(ticket_info.batch):
-            service.events.record(principal.actor, "download", target.display, size=target.size)
+            service.events.record_repeat(principal.actor, "download", target.display, size=target.size)
         return send_file(service, handle, target.segments[-1])
 
     def check_size_limit(principal: Principal, size: int) -> None:
