@@ -846,6 +846,39 @@ def test_downloading_the_same_file_again_is_one_event_with_a_count(web, configur
     assert event["detail"]["count"] == 3 and event["detail"]["size"] == 10
 
 
+def test_only_previews_and_downloads_that_send_content_are_recorded(web, configured, photos):
+    headers = login(web, OWNER)
+    url = "/web/v1/spaces/drive/content/相片/a.jpg"
+    etag = web.get(url, headers=headers, buffered=True).headers["ETag"]
+    assert web.head(url, headers=headers, buffered=True).status_code == 200
+    assert web.get(url, headers={**headers, "If-None-Match": etag}, buffered=True).status_code == 304
+    assert web.get(url, headers={**headers, "Range": "bytes=999-"}, buffered=True).status_code == 416
+    [event] = events(configured, "preview")
+    assert event["detail"].get("count", 1) == 1, "HEAD、304、416 沒有送內容，不算"
+    ticket = download(web, "drive", "相片/a.jpg", headers)
+    assert web.get(ticket, headers={"Range": "bytes=999-"}, buffered=True).status_code == 416
+    assert events(configured, "download") == []
+
+
+def test_refusals_never_name_the_folders_above_the_start(web, configured, data_dir):
+    """說明裡的位置從對方的起點寫起：分享與連結的上層資料夾叫什麼不能透露。擁有者照樣看得到完整的位置。"""
+    (data_dir / "家" / "文件" / "專案").mkdir(parents=True)
+    for name in ("a.txt", "b.txt"):
+        (data_dir / "家" / "文件" / name).write_text(name)
+    space = share(configured, "家/文件", role="editor")
+    friend = login(web, FRIEND)
+    link = {"X-Arthur-Link": configured.links.create(("家", "文件"), expires_at=None, actor="test").code}
+
+    def message(method, path, headers, **options):
+        return web.open(f"/web/v1/spaces/{path}", method=method, headers=headers, **options).json["message"]
+
+    assert message("GET", f"{space}/entries/專案/沒有.txt", friend) == "找不到：專案/沒有.txt"
+    assert message("DELETE", f"{space}/entries/沒有.txt", friend) == "找不到：沒有.txt"
+    assert message("POST", f"{space}/rename", friend, json={"path": "a.txt", "name": "b.txt"}) == "b.txt 已經有同名的項目"
+    assert message("GET", "link/entries/沒有.txt", link) == "找不到：沒有.txt"
+    assert message("GET", "drive/entries/家/文件/沒有.txt", login(web, OWNER)) == "找不到：家/文件/沒有.txt"
+
+
 def test_refused_requests_with_an_identity_do_not_flood_the_log(configured, photos):
     link = configured.links.create(("相片",), expires_at=None, actor="test")
     web = create_web_app(configured, rejections_per_minute=5).test_client()

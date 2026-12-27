@@ -228,7 +228,8 @@ def test_download_range_not_satisfiable(client, auth):
 
 
 def test_download_errors(client, auth):
-    assert client.get("/api/v1/content/missing.txt", headers=auth).status_code == 404
+    missing = client.get("/api/v1/content/missing.txt", headers=auth)
+    assert missing.status_code == 404 and missing.json["message"] == "找不到：missing.txt", "位置從程式的根資料夾寫起"
     upload(client, auth, "dir/a.txt", b"x")
     assert client.get("/api/v1/content/dir", headers=auth).status_code == 409
 

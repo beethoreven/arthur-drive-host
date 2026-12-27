@@ -46,7 +46,7 @@ from arthur_drive_host.access import (
     NoAccess,
     Principal,
 )
-from arthur_drive_host.api_common import error, etag_for, hold, install_common, read_json, send_file
+from arthur_drive_host.api_common import error, etag_for, hold, install_common, read_json, record_if_sent, send_file
 from arthur_drive_host.api_program import receive_upload
 from arthur_drive_host.auth_google import LoginRejected, LoginUnavailable
 from arthur_drive_host.awake import schedule_report
@@ -329,10 +329,12 @@ def create_web_app(
 
     def authorize(principal: Principal, space: str, relative: tuple[str, ...], action: str) -> Grant:
         try:
-            return access.authorize(principal, space, relative, action)
+            grant = access.authorize(principal, space, relative, action)
         except (Forbidden, BadRequest) as exc:
             refusals.record(principal.actor, f"{space}:{join_path(relative)}"[:300], reason=exc.code, attempted=action)
             raise
+        g.base = grant.base
+        return grant
 
     def schedule() -> dict[str, object]:
         return schedule_report(settings, now=service.clock())
@@ -665,9 +667,10 @@ def create_web_app(
         if target.size > rules.PREVIEW_LIMITS[kind[0]]:
             raise TooLarge("檔案太大，不能在網頁上預覽，請下載")
         heavy(principal, "preview")
-        handle = storage.open_read(target)
-        service.events.record_repeat(principal.actor, "preview", target.display, size=target.size)
-        return send_file(service, handle, name, mimetype=kind[1], attachment=False)
+        return record_if_sent(
+            send_file(service, storage.open_read(target), name, mimetype=kind[1], attachment=False),
+            lambda: service.events.record_repeat(principal.actor, "preview", target.display, size=target.size),
+        )
 
     @app.get("/web/v1/spaces/<space>/thumbnail/<path:subpath>")
     def thumbnail(space: str, subpath: str):
@@ -699,6 +702,7 @@ def create_web_app(
     # ------------------------------------------------------------ 打包下載（網頁一次下載很多個）
 
     def zip_name(principal: Principal, space: str, grant: Grant) -> str:
+        """好幾個一起打包時用所在資料夾的名稱（只打包一個資料夾時用它自己的，見 Archives.start）。"""
         if grant.relative:
             name = grant.relative[-1]
         elif space == OWNER_SPACE:
@@ -752,7 +756,11 @@ def create_web_app(
             )
         except OverflowError:
             raise RateLimited("下載的請求太多，稍後再試", retry_after=60) from None
-        return {"url": f"/web/v1/download/{code}", "expires_in": int(rules.TICKET_TTL.total_seconds())}
+        return {
+            "url": f"/web/v1/download/{code}",
+            "expires_in": int(rules.TICKET_TTL.total_seconds()),
+            "name": archive.zip_name,  # 畫面上說的檔名照這個，不用自己猜
+        }
 
     @app.post("/web/v1/spaces/<space>/tickets")
     def ticket(space: str):
@@ -819,21 +827,19 @@ def create_web_app(
                 handle.close()
                 archives.taken(archive)
                 raise TicketInvalid("這個下載不是你的")
-            try:
-                service.events.record(
+            return record_if_sent(
+                send_file(service, handle, archive.zip_name, mimetype="application/zip",
+                          on_close=lambda: archives.taken(archive)),
+                lambda: service.events.record(
                     principal.actor, "download_archive", join_path(grant.segments), count=archive.count, size=archive.total
-                )
-            except BaseException:
-                handle.close()
-                archives.taken(archive)
-                raise
-            return send_file(service, handle, archive.zip_name, mimetype="application/zip",
-                             on_close=lambda: archives.taken(archive))
+                ),
+            )
         target = storage.resolve(grant.segments)
-        handle = storage.open_read(target)
         with in_batch(ticket_info.batch):
-            service.events.record_repeat(principal.actor, "download", target.display, size=target.size)
-        return send_file(service, handle, target.segments[-1])
+            return record_if_sent(
+                send_file(service, storage.open_read(target), target.segments[-1]),
+                lambda: service.events.record_repeat(principal.actor, "download", target.display, size=target.size),
+            )
 
     def check_size_limit(principal: Principal, size: int) -> None:
         if not principal.is_owner and size > settings.others_file_limit_bytes:

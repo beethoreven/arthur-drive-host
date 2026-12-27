@@ -201,7 +201,8 @@ def install_common(app: Flask) -> None:
     @app.errorhandler(StorageError)
     def storage_error(exc: StorageError):
         # extra：可以照實告訴呼叫端的補充（例如救回時同名已存在，建議的新名稱）。
-        return error(exc.status, exc.code, exc.message, retry_after=exc.retry_after, extra=exc.extra)
+        # g.base：這個請求的起點（分享、連結、程式的根資料夾），說明裡的位置從那裡寫起。
+        return error(exc.status, exc.code, exc.message_from(g.get("base", ())), retry_after=exc.retry_after, extra=exc.extra)
 
     @app.errorhandler(PathError)
     def path_error(exc: PathError):
@@ -217,6 +218,18 @@ def install_common(app: Flask) -> None:
     def unexpected(exc: Exception):
         log.exception("處理 %s %s 時發生錯誤", request.method, request.path)
         return error(500, "internal", "服務內部錯誤，詳情在服務紀錄裡")
+
+
+def record_if_sent(response: Response, record: Callable[[], object]) -> Response:
+    """真的送出檔案內容時才記一筆。HEAD、304（內容沒變）、416（範圍不對）沒有送內容，不記；從中斷處續傳（206）
+    是又送了一次，照樣算。記不下來時把回應收掉：開著的檔案、占著的傳輸要放掉。"""
+    if request.method == "GET" and response.status_code in (200, 206):
+        try:
+            record()
+        except BaseException:
+            response.close()
+            raise
+    return response
 
 
 def send_file(

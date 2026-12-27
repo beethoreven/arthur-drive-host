@@ -258,7 +258,7 @@ App 傳大檔時網路常會斷，所以網頁入口另外有一套可以接續�
 | `GET /web/v1/spaces/<空間>/thumbnail/<路徑>` | 圖片的縮圖：WebP，長邊 320px。`ETag` 跟著原檔的大小與修改時間，帶 `If-None-Match` 對得上回 304；做不出來（不是圖片、太大、壞檔）回 415 `no_thumbnail`；同時要做的太多回 503 `busy`，稍後再要。不記活動紀錄。 |
 | `POST /web/v1/spaces/<空間>/archives` | 把 `base` 底下的 `names` 打包成 zip：先算總大小，超過「網頁打包下載的上限」回 413 `archive_too_large`（帶 `limit`、`size`），空間不夠回 `disk_full`，自己已經有一份在打包回 409 `archive_busy`；選的檔案太多（超過十萬個，或 15 秒內算不完）也回 413；擁有者以外的人加起來同時最多 2 份在打包，超過回 503 `busy`。通過回 202 與編號，在背景打包。 |
 | `GET /web/v1/archives/<編號>` | 打包的進度：`state`（`building`、`ready`、`failed`）、`done`、`total`。只有發起的人看得到。 |
-| `POST /web/v1/archives/<編號>/ticket` | 做好之後換一次性下載票，檔名是 `<base 的名稱>.zip`（根目錄是 `阿舍雲.zip`）。下載完就刪掉暫存，記一筆 `download_archive`。 |
+| `POST /web/v1/archives/<編號>/ticket` | 做好之後換一次性下載票，檔名（回應的 `name`）：只打包一個資料夾時是那個資料夾的名稱，其他是 `<base 的名稱>.zip`（根目錄是 `阿舍雲.zip`）。下載完就刪掉暫存，記一筆 `download_archive`。 |
 
 - 縮圖放在設定資料夾的 `thumbs\`，30 天沒用的刪掉，總共超過 500 MB 時從最久沒用的開始刪；硬碟空間低於下限時不存。超過一億像素的圖片不做（解開之前就先檢查）。
 - 打包的暫存放在 `.arthur-drive\tmp\archives`，開始前先預留整個大小，跟上傳一樣算進硬碟剩餘空間的檢查。zip 裡的檔名用 UTF-8（有 UTF-8 旗標），超過 4 GB 的檔案用 ZIP64；已經壓縮過的格式（相片、影片、zip）直接存，不再壓。不跟著捷徑與連結走。
@@ -332,7 +332,7 @@ App 傳大檔時網路常會斷，所以網頁入口另外有一套可以接續�
 
 ### 活動紀錄
 
-- 記下來的：上傳、刪除、建資料夾、改名、移動、救回、清除；下載與預覽（只記真的送出內容的；HEAD、304 不記，從中斷處續傳另記一筆）；網頁登入、連結被打開；被拒絕的請求；管理入口上的每一個變更（設定、程式、分享、連結、人員、清醒時段）。留 90 天，在阿舍雲管理的「紀錄」頁或 `arthur-drive-host events` 看。
+- 記下來的：上傳、刪除、建資料夾、改名、移動、救回、清除；下載與預覽（只記真的送出內容的；HEAD、304、416 不記，從中斷處續傳也算一次）；網頁登入、連結被打開；被拒絕的請求；管理入口上的每一個變更（設定、程式、分享、連結、人員、清醒時段）。留 90 天，在阿舍雲管理的「紀錄」頁或 `arthur-drive-host events` 看。
 - 從 App 來的請求（User-Agent 是 `ArthurDriveApp/<版本> (<Android|Windows|macOS|iOS> …)`），紀錄另外帶 `via=app` 與作業系統，阿舍雲管理顯示成「（App・Android）」等；紀錄頁的「從外面來的」只看網頁、連結與 App 的操作。
 - 為了不讓每個請求都寫磁碟：程式的「最後上線時間」最多每分鐘更新一次，登入憑證的「最後使用時間」最多每小時一次，連結的「最後被打開的時間」最多每分鐘一次；公開入口被拒絕的請求每分鐘最多記 30 筆。
 
@@ -907,7 +907,7 @@ Large uploads from the app often lose the connection, so the web entrance also o
 | `GET /web/v1/spaces/<space>/thumbnail/<path>` | An image's thumbnail: WebP, 320px on the long side. The `ETag` follows the original's size and modification time, and a matching `If-None-Match` gets 304; when no thumbnail can be made (not an image, too large, damaged) the answer is 415 `no_thumbnail`; with too many being made at once it is 503 `busy`, so ask again later. Not recorded in the activity log. |
 | `POST /web/v1/spaces/<space>/archives` | Pack `names` under `base` into a zip: the total size is counted first; over the "web zip download limit" the answer is 413 `archive_too_large` (with `limit` and `size`), without disk space `disk_full`, and with an archive of your own already being built 409 `archive_busy`; too many files (over 100,000, or more than can be counted in 15 seconds) also gets 413, and people other than the owner can have at most 2 archives being built at once between them (503 `busy` beyond that). Otherwise 202 with an ID, and packing runs in the background. |
 | `GET /web/v1/archives/<id>` | Packing progress: `state` (`building`, `ready`, `failed`), `done`, `total`. Visible only to the person who started it. |
-| `POST /web/v1/archives/<id>/ticket` | Once ready, exchange for a one-time download ticket; the file is named `<base name>.zip` (`阿舍雲.zip` for the root). After the download the temporary file is deleted and one `download_archive` entry is recorded. |
+| `POST /web/v1/archives/<id>/ticket` | Once ready, exchange for a one-time download ticket; the file name is in `name`: a single folder uses its own name, anything else is `<base name>.zip` (`阿舍雲.zip` for the root). After the download the temporary file is deleted and one `download_archive` entry is recorded. |
 
 - Thumbnails are kept in the settings folder's `thumbs\`; ones unused for 30 days are deleted, and beyond 500 MB in total the least recently used go first; nothing is stored while disk space is below the minimum. Images over 100 million pixels are skipped (checked before decoding).
 - Archives are built in `.arthur-drive\tmp\archives`; their whole size is reserved first and counts in the free disk space check like uploads. Names in the zip are UTF-8 (with the UTF-8 flag), files over 4 GB use ZIP64, and already compressed formats (photos, videos, zips) are stored rather than compressed again. Shortcuts and links are not followed.
@@ -981,7 +981,7 @@ Large uploads from the app often lose the connection, so the web entrance also o
 
 ### Activity log
 
-- What gets recorded: uploads, deletes, new folders, renames, moves, restores, purges; downloads and previews (only those that actually send content: HEAD and 304 are not recorded, and resuming an interrupted download is a record of its own); web sign-ins and links being opened; rejected requests; and every change made on the admin entrance (settings, programs, shares, links, people, the awake schedule). Kept for 90 days; see them on the manager's 紀錄 (log) page or with `arthur-drive-host events`.
+- What gets recorded: uploads, deletes, new folders, renames, moves, restores, purges; downloads and previews (only those that actually send content: HEAD, 304 and 416 are not recorded, and resuming an interrupted download counts as one more); web sign-ins and links being opened; rejected requests; and every change made on the admin entrance (settings, programs, shares, links, people, the awake schedule). Kept for 90 days; see them on the manager's 紀錄 (log) page or with `arthur-drive-host events`.
 - Requests from the app (User-Agent `ArthurDriveApp/<version> (<Android|Windows|macOS|iOS> …)`) carry `via=app` and the operating system in the record, shown by the manager as 「（App・Android）」 and so on; the log page's 「從外面來的」 (from outside) filter shows only web, link and app actions.
 - So that not every request writes to disk: a program's "last seen" time is updated at most once a minute, a session token's "last used" time at most once an hour, and a link's "last opened" time at most once a minute; rejected requests on the public entrance are recorded at most 30 per minute.
 

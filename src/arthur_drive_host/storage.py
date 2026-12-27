@@ -98,17 +98,32 @@ PURGING_PREFIX = ".purging-"
 
 
 class StorageError(Exception):
-    """可以照實告訴呼叫端的錯誤。status 與 code 對應到 API 的回應。"""
+    """可以照實告訴呼叫端的錯誤。status 與 code 對應到 API 的回應。
+
+    訊息要提到位置時寫 {where}，位置用 where 給（雲端資料夾裡的完整位置）。完整的位置會透露分享的上層
+    資料夾叫什麼，所以各入口用 message_from 換成從對方的起點看過去的位置。"""
 
     status = 500
     code = "internal"
     default_retry_after: int | None = None
 
-    def __init__(self, message: str, *, retry_after: int | None = None, **extra: object) -> None:
-        super().__init__(message)
-        self.message = message
+    def __init__(
+        self, message: str, *, retry_after: int | None = None, where: Sequence[str] | None = None, **extra: object
+    ) -> None:
+        self._template = message
+        self._where = None if where is None else tuple(where)
+        self.message = self.message_from(())
+        super().__init__(self.message)
         self.retry_after = retry_after if retry_after is not None else self.default_retry_after
         self.extra = extra
+
+    def message_from(self, base: Sequence[str]) -> str:
+        """從 base 這個資料夾看過去的說明。不在它底下的只寫名稱。"""
+        if self._where is None:
+            return self._template
+        inside = path_key(self._where[: len(base)]) == path_key(base)
+        shown = self._where[len(base) :] if inside else self._where[-1:]
+        return self._template.replace("{where}", join_path(shown) or "/")
 
 
 class BadRequest(StorageError):
@@ -520,7 +535,7 @@ class Storage:
 
     def describe(self, target: Resolved) -> dict[str, object]:
         if not target.exists:
-            raise NotFound(f"找不到：{target.display or '/'}")
+            raise NotFound("找不到：{where}", where=target.segments)
         entry: dict[str, object] = {
             "name": target.segments[-1] if target.segments else "",
             "path": target.display,
@@ -534,14 +549,14 @@ class Storage:
 
     def list_dir(self, target: Resolved) -> list[dict[str, object]]:
         if not target.exists:
-            raise NotFound(f"找不到：{target.display or '/'}")
+            raise NotFound("找不到：{where}", where=target.segments)
         if not target.is_dir:
             raise Conflict("這是檔案，不是資料夾")
         entries: list[dict[str, object]] = []
         try:
             iterator = os.scandir(target.path)
         except FileNotFoundError:
-            raise NotFound(f"找不到：{target.display or '/'}") from None
+            raise NotFound("找不到：{where}", where=target.segments) from None
         except PermissionError:
             raise Forbidden("沒有權限讀取這個資料夾") from None
         with iterator:
@@ -586,7 +601,7 @@ class Storage:
         掃超過 budget_s 秒就停，truncated 為真，數字是「至少」（畫面上要寫「至少…」）。
         """
         if not target.exists:
-            raise NotFound(f"找不到：{target.display or '/'}")
+            raise NotFound("找不到：{where}", where=target.segments)
         if not target.is_dir:
             return {"size": target.size, "folders": 0, "files": 1, "truncated": False}
         size = folders = files = 0
@@ -632,7 +647,7 @@ class Storage:
         回傳的 path 是相對於 target 的路徑。
         """
         if not target.exists:
-            raise NotFound(f"找不到：{target.display or '/'}")
+            raise NotFound("找不到：{where}", where=target.segments)
         if not target.is_dir:
             raise Conflict("這是檔案，不是資料夾")
         needle = unicodedata.normalize("NFC", query.strip()).casefold()
@@ -690,13 +705,13 @@ class Storage:
 
     def open_read(self, target: Resolved) -> BinaryIO:
         if not target.exists:
-            raise NotFound(f"找不到：{target.display}")
+            raise NotFound("找不到：{where}", where=target.segments)
         if not target.is_file:
             raise Conflict("這是資料夾，不是檔案")
         try:
             return _open_shared(target.path)
         except FileNotFoundError:
-            raise NotFound(f"找不到：{target.display}") from None
+            raise NotFound("找不到：{where}", where=target.segments) from None
         except PermissionError as exc:
             raise Busy("檔案正在被其他程式使用，稍後再試") from exc
 
@@ -848,7 +863,7 @@ class Storage:
         with self._locks.hold(path_key(segments)):
             target = self.root.resolve(segments)
             if not target.exists:
-                raise NotFound(f"找不到：{target.display}")
+                raise NotFound("找不到：{where}", where=target.segments)
             kind = "dir" if target.is_dir else "file"
             # 資料夾的大小在寫紀錄之前先算好：搬進垃圾桶的那一刻，資料夾的上限看到的是「垃圾桶裡多了這麼多」，
             # 不會有一段時間資料夾裡的東西不見了、垃圾桶卻記 0（那段時間可以多放一份進來）。
@@ -864,7 +879,7 @@ class Storage:
                 _rmdir_quietly(slot)
                 self._delete_trash_row(trash_id)
                 if isinstance(exc, FileNotFoundError):
-                    raise NotFound(f"找不到：{target.display}") from None
+                    raise NotFound("找不到：{where}", where=target.segments) from None
                 raise Busy("有檔案正在被其他程式使用，稍後再試") from exc
             if kind == "dir":
                 moved_size, _files, moved_cost = tree_stats(destination)
@@ -928,10 +943,10 @@ class Storage:
                 stack.enter_context(self._locks.hold(key))
             source = self.root.resolve(old)
             if not source.exists:
-                raise NotFound(f"找不到：{source.display}")
+                raise NotFound("找不到：{where}", where=source.segments)
             target = self.root.resolve(new)
             if target.exists and not same_item:
-                raise Exists(f"{target.display} 已經有同名的項目")
+                raise Exists("{where} 已經有同名的項目", where=target.segments)
             if not self.root.resolve(new[:-1]).is_dir:
                 raise NotFound("要放的資料夾不存在")
             self.own_writes.claim(old, subtree=True)
@@ -939,9 +954,9 @@ class Storage:
             try:
                 os.rename(source.path, target.path)
             except FileNotFoundError:
-                raise NotFound(f"找不到：{source.display}") from None
+                raise NotFound("找不到：{where}", where=source.segments) from None
             except FileExistsError:
-                raise Exists(f"{target.display} 已經有同名的項目") from None
+                raise Exists("{where} 已經有同名的項目", where=target.segments) from None
             except OSError as exc:
                 raise Busy("有檔案正在被其他程式使用，稍後再試") from exc
             self._forget_hashes(old)
@@ -1140,11 +1155,11 @@ class Storage:
     def file_hash(self, target: Resolved) -> str:
         """給 API 用的 SHA-256：讀不到時轉成可以告訴呼叫端的錯誤。"""
         if not target.is_file:
-            raise NotFound(f"找不到檔案：{target.display}")
+            raise NotFound("找不到檔案：{where}", where=target.segments)
         try:
             return self._known_hash(target)
         except FileNotFoundError:
-            raise NotFound(f"找不到：{target.display}") from None
+            raise NotFound("找不到：{where}", where=target.segments) from None
         except OSError as exc:
             raise Busy("檔案正在被其他程式使用，稍後再試") from exc
 
@@ -1235,7 +1250,7 @@ class Storage:
             with self._locks.hold(path_key(segments)):
                 target = self.root.resolve(segments)
                 if target.exists:
-                    raise Exists(f"{target.display} 已經有同名的項目，請指定其他位置")
+                    raise Exists("{where} 已經有同名的項目，請指定其他位置", where=target.segments)
                 self._ensure_parent_dirs(segments)
                 self.own_writes.claim(segments, subtree=True)
                 try:

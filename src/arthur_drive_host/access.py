@@ -399,7 +399,7 @@ class _Items(Listener):
     def _capture(self, segments: Sequence[str]) -> tuple[str, str]:
         target = self.root.resolve(segments)
         if not target.exists:
-            raise NotFound(f"找不到：{target.display or '/'}")
+            raise NotFound("找不到：{where}", where=target.segments)
         if not (target.is_dir or target.is_file):
             raise BadRequest("只能分享檔案或資料夾")
         return ("dir" if target.is_dir else "file"), item_id(target)
@@ -959,7 +959,7 @@ class Items(Listener):
                         )
                     return row["code"]
             if not target.exists or not (target.is_dir or target.is_file):
-                raise NotFound(f"找不到：{target.display or '/'}")
+                raise NotFound("找不到：{where}", where=target.segments)
             code = secrets.token_urlsafe(16)
             self.db.connection().execute(
                 "INSERT INTO items(code, path, path_key, kind, item_id, created_at) VALUES(?, ?, ?, ?, ?, ?)",

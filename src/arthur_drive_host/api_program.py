@@ -24,7 +24,7 @@ from flask import Flask, g, request
 from werkzeug.exceptions import ClientDisconnected
 
 from arthur_drive_host import PROTOCOL_VERSION, __version__
-from arthur_drive_host.api_common import error, hold, install_common, read_json, send_file
+from arthur_drive_host.api_common import error, hold, install_common, read_json, record_if_sent, send_file
 from arthur_drive_host.authz import relative_to, scope
 from arthur_drive_host.awake import schedule_report
 from arthur_drive_host.core import rules
@@ -104,6 +104,7 @@ def create_program_app(
                 "這個程式沒有被允許從網際網路連（在阿舍雲管理的「程式」頁打開「允許從網際網路連」）",
             )
         g.app = principal
+        g.base = principal.root
         service.apps.touch(principal, request.headers.get("User-Agent"))
         if public and request.endpoint != "hello":
             hold(service.public_slots, ("others", rules.OTHERS_CONCURRENT))
@@ -234,12 +235,10 @@ def create_program_app(
         target = storage.resolve(scope(g.app, relative))
         heavy("download")
         handle = storage.open_read(target)
-        response = send_file(service, handle, relative[-1])
-        # 只記真的送出內容的下載。HEAD、304（內容沒變）、416 沒有送內容，不記；
-        # 從中斷處續傳（206）是又送了一次內容，照樣算一次。
-        if request.method == "GET" and response.status_code in (200, 206):
-            service.events.record_repeat(g.app.actor, "download", target.display, size=target.size)
-        return response
+        return record_if_sent(
+            send_file(service, handle, relative[-1]),
+            lambda: service.events.record_repeat(g.app.actor, "download", target.display, size=target.size),
+        )
 
     return app
 

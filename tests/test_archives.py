@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import zipfile
+from urllib.parse import quote
 
 import pytest
 
@@ -67,10 +68,24 @@ def test_pack_download_and_check_the_zip(web, sync, folder):
     assert web.get(f"/web/v1/archives/{archive_id}", headers=headers).json["state"] == "taken"
 
 
-def test_root_archive_is_named_after_arthur_drive(web, sync, folder):
+@pytest.mark.parametrize(
+    ("base", "names", "expected"),
+    [
+        ("旅行", ["日本"], "日本.zip"),  # 只有一個資料夾：用它自己的名稱
+        ("", ["旅行"], "旅行.zip"),
+        ("旅行", ["日本", "相片.jpg"], "旅行.zip"),  # 好幾個：用所在資料夾的名稱
+        ("旅行", ["相片.jpg"], "旅行.zip"),
+        ("", ["旅行", "文件"], "阿舍雲.zip"),
+    ],
+)
+def test_archive_names(web, sync, folder, base, names, expected):
+    """換票時回的 name 就是存下來的檔名：畫面照它說，兩邊才會一樣。"""
+    (folder.parent / "文件").mkdir()
     headers = login(web, OWNER)
-    archive_id = start(web, headers, "", ["旅行"]).json["id"]
-    assert "%E9%98%BF%E8%88%8D%E9%9B%B2.zip" in fetch(web, headers, archive_id).headers["Content-Disposition"]
+    archive_id = start(web, headers, base, names).json["id"]
+    ticket = web.post(f"/web/v1/archives/{archive_id}/ticket", headers=headers).json
+    assert ticket["name"] == expected
+    assert f"UTF-8''{quote(expected)}" in web.get(ticket["url"], buffered=True).headers["Content-Disposition"]
 
 
 def test_too_large_is_refused_before_anything_happens(web, sync, folder):

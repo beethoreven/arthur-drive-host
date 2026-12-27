@@ -116,7 +116,8 @@ class Archives:
         place: tuple = (),
         by_owner: bool = False,
     ) -> Archive:
-        """base 是所在資料夾（雲端資料夾裡的完整位置），names 是裡面選的項目。by_owner：擁有者開的。"""
+        """base 是所在資料夾（雲端資料夾裡的完整位置），names 是裡面選的項目。by_owner：擁有者開的。
+        zip_name：好幾個一起打包時的檔名；只選一個資料夾時用那個資料夾的名稱。"""
         base = tuple(base)
         if not isinstance(names, (list, tuple)) or not names:
             raise BadRequest("names 要是不是空的清單")
@@ -139,6 +140,8 @@ class Archives:
             self._archives[archive_id] = archive  # 先占住位置，再去走資料夾
         try:
             files = self._plan(base, names)
+            if len(names) == 1 and self.storage.resolve((*base, names[0])).is_dir:
+                archive.zip_name = f"{names[0]}.zip"  # 只打包一個資料夾：用它自己的名稱
             total = sum(size for _arc, _path, size in files)
             limit = self._limit_bytes()
             if total > limit:
